@@ -1,11 +1,6 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-ja-dark.png">
-    <img alt="Oink — Oink Is Not only a KVM。あなたのパソコンを、ひとつに。" src=".github/assets/banner-ja-light.png" width="860">
-  </picture>
-</p>
+# Oink-H
 
-# Oink — Oink Is Not only a KVM
+**非公式の改変版です。** Hachiwii および貢献者による [Oink v0.3.8](https://github.com/oinkvm/oink/tree/28899575d79074fdd14900156616517710142b63) を基に、harryhuang0719 が 2026-12-28 から改変しています。原作者による推奨はありません。[著作権表示](NOTICE)と[追加条項](LICENSE-ADDITIONAL-TERMS.md)をご確認ください。以下のダウンロード、サポート、支援先は原作のものです。
 
 [English](README.md) | [简体中文](README.zh-CN.md) | **日本語** | [한국어](README.ko.md)
 

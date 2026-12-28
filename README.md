@@ -1,13 +1,14 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.png">
-    <img alt="Oink — Oink Is Not only a KVM. Your computers, working as one." src=".github/assets/banner-light.png" width="860">
-  </picture>
-</p>
-
-# Oink — Oink Is Not only a KVM
+# Oink-H
 
 **English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+
+**Independent modification, not an official release.** Based on [Oink v0.3.8](https://github.com/oinkvm/oink/tree/28899575d79074fdd14900156616517710142b63) by Hachiwii and contributors. Modified by harryhuang0719 starting 2026-12-28. The original authors do not endorse this fork.
+
+The source is licensed under [GPL-3.0-only](LICENSE) with [additional terms](LICENSE-ADDITIONAL-TERMS.md). Keep the original [attribution](NOTICE) and [third-party licenses](THIRD_PARTY_LICENSES.md). Report issues with this fork [here](https://github.com/harryhuang0719/Oink-H/issues).
+
+## Upstream documentation
+
+The installation, support and sponsorship links below refer to the original project, not builds of this fork.
 
 Oink, short for "Oink Is Not only a KVM", is modern software that builds a peer-to-peer sharing network across multiple Windows and Mac computers. Use the keyboard, mouse and trackpad of any device to control any nearby device, with the same native feel everywhere; play the audio of several devices through the speakers or headphones connected to one of them; share the clipboard and drag and drop between devices; discover devices on the local network automatically; all traffic is encrypted by default.
 

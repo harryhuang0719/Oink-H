@@ -1,13 +1,14 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-zh-CN-dark.png">
-    <img alt="Oink — Oink Is Not only a KVM。你的电脑，合而为一" src=".github/assets/banner-zh-CN-light.png" width="860">
-  </picture>
-</p>
-
-# Oink — Oink Is Not only a KVM
+# Oink-H
 
 [English](README.md) | **简体中文** | [日本語](README.ja.md) | [한국어](README.ko.md)
+
+**本仓库为独立修改版，并非官方发行版。** 基于 Hachiwii 及贡献者的 [Oink v0.3.8](https://github.com/oinkvm/oink/tree/28899575d79074fdd14900156616517710142b63)，由 harryhuang0719 自 2026-12-28 起修改。原作者未为此分支背书。
+
+源码采用 [GPL-3.0-only](LICENSE) 及[附加条款](LICENSE-ADDITIONAL-TERMS.md)。请保留[原作者署名](NOTICE)和[第三方许可](THIRD_PARTY_LICENSES.md)。本分支的问题请[在此反馈](https://github.com/harryhuang0719/Oink-H/issues)。
+
+## 上游项目说明
+
+以下安装、反馈和赞助链接均指向原项目。上游安装包不包含本分支的改动。
 
 Oink 是 Oink Is Not only a KVM 的缩写，是一款在多台 Windows 和 Mac 设备间建立对等共享网络的现代软件。同时使用任何设备的键盘、鼠标、触摸板操控任意邻近设备，保持统一、原生的操作手感；将多台设备的音频通过连接至一台设备的扬声器或耳机播放；支持剪贴板共享和跨设备拖拽；支持局域网设备自动发现；默认加密传输。
 
