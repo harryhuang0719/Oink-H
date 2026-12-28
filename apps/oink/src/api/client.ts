@@ -86,6 +86,7 @@ export const api = {
   clearCache: (device: T.DeviceKey | null = null) => call<T.CacheDeviceClear>("clear_cache", { device }),
   clipboardSettings: () => call<T.ClipboardSettings>("clipboard_settings"),
   setClipboardSettings: (settings: Partial<T.ClipboardSettings>) => call<null>("set_clipboard_settings", { settings }),
+  sendClipboardOnce: (device: T.DeviceKey) => call<null>("send_clipboard_once", { device }),
   clipboardActivity: () => call<T.ClipActivity[]>("clipboard_activity"),
 
   fileProviderStatus: () => call<T.FileProviderStatus>("file_provider_status"),

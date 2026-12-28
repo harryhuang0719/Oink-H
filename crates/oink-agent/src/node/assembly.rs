@@ -245,9 +245,7 @@ impl Node {
         // Native input must not use the layout catalog's retained disabled targets.
         self.refresh_active_input_displays()
             .context("read active input displays")?;
-        input.send(InputCommand::Hotkeys(crate::hotkeys::bindings(
-            &self.effective_hotkeys(),
-        )));
+        self.apply_hotkeys(&self.effective_hotkeys());
         input.send(InputCommand::LocalFeel(self.inner.input_backend.feel_profile()));
         input.send(InputCommand::EventFrequency(settings.event_frequency));
         let injection = self.inner.input_backend.injection_available();

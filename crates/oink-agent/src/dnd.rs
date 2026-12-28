@@ -39,7 +39,7 @@ pub(crate) mod timing;
 mod watchdog;
 pub(crate) mod wire;
 pub(crate) use files::DndFiles;
-pub(crate) use link::{Handle as LinkHandle, start_link_runtime};
+pub(crate) use link::{Handle as LinkHandle, start_link_runtime, work_mode_changed};
 
 pub(crate) struct DndGlue {
     data_dir: std::path::PathBuf,
@@ -856,14 +856,29 @@ impl DndGlue {
         report: Option<crate::telemetry::Stamp>,
         released: Option<&dyn Fn()>,
     ) -> Vec<DndEvent> {
-        let admission = if matches!(
+        // The main queue can still contain work admitted before a policy
+        // change. Keep cleanup commands flowing, but never start another drag.
+        let starts_drag = matches!(
             &cmd,
             DndCmd::Prepare { .. }
                 | DndCmd::Begin { .. }
                 | DndCmd::Probe { .. }
                 | DndCmd::HoldSource { .. }
                 | DndCmd::ExportSource { .. }
-        ) {
+        );
+        if self.files.paused()
+            && (starts_drag
+                || matches!(
+                    &cmd,
+                    DndCmd::PrepareDrop { .. }
+                        | DndCmd::ResumeSource { .. }
+                        | DndCmd::SetImage(_)
+                        | DndCmd::UpdateImage { .. }
+                ))
+        {
+            return Vec::new();
+        }
+        let admission = if starts_drag {
             let Some(lease) =
                 oink_foundation::maintenance::process().enter(oink_foundation::maintenance::ActivityKind::Drag)
             else {
@@ -1075,6 +1090,7 @@ impl DndGlue {
                         effect: DndSourceEffect::Finish,
                     }];
                 };
+                let accept = accept && !self.files.paused();
                 if let Some(geometry) = cancel_geometry {
                     self.backend.observe_source_cancel_geometry(operation, geometry);
                 }

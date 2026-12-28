@@ -101,7 +101,7 @@ export function usePreferences(): PrefsApi {
         ...(local?{notificationLevel:local.notification_level,showInMenuBar:local.show_status_icon,confirmQuit:local.confirm_quit,pasteAsFile:local.paste_as_file,language:local.ui_language,logLevel:local.log_level,logMaxMb:String(local.log_max_mb)}:{}),
         ...(state.input?{lowLatencyNetwork:state.input.low_latency_network??true,pollLimit:state.input.event_frequency==='unlimited'?'none':state.input.event_frequency.slice(2) as Prefs['pollLimit'],keepAwake:state.input.wake_displays_on_input,pointerTrail:!state.input.cursor_trail?'never':state.input.cursor_trail_always?'always':'circle',touchpadInject:state.input.touchpad_injection_enabled,nativeMultifinger:state.input.native_multifinger??true,macScrollFeel:state.input.mac_scroll_feel,forwardWheelByLines:state.input.forward_wheel_by_lines??true,forwardInjectedInput:state.input.forward_injected_input??true,takeForegroundOnLeave:state.input.take_foreground_on_leave??false,quickerCompat:state.input.quicker_compat??false,syncLock:state.input.sync_lock_others??false,syncUnlock:state.input.sync_unlock_others??false,pointerGain:state.input.device_gain,escStop:state.input.emergency_hold_ms!==0,
           shortcuts:{...Object.fromEntries(Object.entries(p.shortcuts).filter(([id])=>!id.startsWith('move:'))),...Object.fromEntries(state.input.hotkeys.filter(h=>shortcutId(h)).map(h=>[shortcutId(h),{on:h.enabled,keys:h.keys.map(k=>k==='Ctrl'?'Control':k).join('+')}]))}} as const:{}),
-        ...(state.clipboard?{clipReceive:state.clipboard.receive ?? true,clipSend:state.clipboard.send ?? true,clipDedupe:state.clipboard.dedupe ?? true,removeDsStore:state.clipboard.remove_ds_store ?? true}:{}),
+        ...(state.clipboard?{clipWorkMode:state.clipboard.work_mode ?? 'standard',clipReceive:state.clipboard.receive ?? true,clipSend:state.clipboard.send ?? true,clipDedupe:state.clipboard.dedupe ?? true,removeDsStore:state.clipboard.remove_ds_store ?? true}:{}),
         ...(state.audio?{audioEncodingQuality:state.audio.settings.quality??'quality',keepLocalPlayback:state.audio.settings.keep_local_playback,audioDevice:state.audio.settings.receive_output??'default'}:{}),
         ...(state.launch?{launchAtLogin:state.launch.state==='enabled'||state.launch.state==='requires_approval'}:{}),
         ...(state.diagnostics?{diagnostics:state.diagnostics.configured_enabled}:{}),
@@ -160,9 +160,22 @@ export function usePreferences(): PrefsApi {
           ...(changed('shortcuts')?{hotkeys:current.input.hotkeys.map(h=>{const key=shortcutId(h),shortcut=key?next.shortcuts[key]:null;return shortcut?{...h,enabled:shortcut.on,keys:shortcut.keys.split('+').filter(Boolean).map(k=>k==='Control'?'Ctrl':k)}:h;})}:{}),
         });
       }
-      if((['clipReceive','clipSend','clipDedupe','removeDsStore'] as const).some(changed)){
-        if(!current.clipboard)throw new Error('unavailable');
-        await api.setClipboardSettings({...(changed('clipReceive')?{receive:next.clipReceive}:{}),...(changed('clipSend')?{send:next.clipSend}:{}),...(changed('clipDedupe')?{dedupe:next.clipDedupe}:{}),...(changed('removeDsStore')?{remove_ds_store:next.removeDsStore}:{})});
+      if((['clipWorkMode','clipReceive','clipSend','clipDedupe','removeDsStore'] as const).some(changed)){
+        const clipboard=current.clipboard;
+        if(!clipboard)throw new Error('unavailable');
+        const patch={
+          ...(changed('clipWorkMode')?{work_mode:next.clipWorkMode}:{}),
+          ...(changed('clipReceive')?{receive:next.clipReceive}:{}),
+          ...(changed('clipSend')?{send:next.clipSend}:{}),
+          ...(changed('clipDedupe')?{dedupe:next.clipDedupe}:{}),
+          ...(changed('removeDsStore')?{remove_ds_store:next.removeDsStore}:{}),
+        };
+        // Keep the acknowledged mode visible even if the settings event comes later.
+        // query preserves any newer event that arrived during the write.
+        await agent.query('clipboard',async()=>{
+          await api.setClipboardSettings(patch);
+          return {...clipboard,...patch};
+        });
       }
       if(changed('audioEncodingQuality')||changed('keepLocalPlayback')||changed('audioDevice')){
         if(!current.audio)throw new Error('unavailable');

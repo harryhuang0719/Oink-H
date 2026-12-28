@@ -84,6 +84,35 @@ impl FileLinks {
         }
         state.local = Some(local_source::Source::new(device, registry, state.paused));
     }
+    pub(crate) fn clipboard_link(&self, peer: DeviceId) -> Option<LinkId> {
+        let table = self.links.links();
+        let entry = table.by_peer(peer)?;
+        if entry.state != oink_network::link::LinkState::Ready
+            || !entry.agreement.contains("oink.clipboard/1")
+            || entry.peer_formats.is_none()
+        {
+            return None;
+        }
+        // A paused peer normally keeps the most recent automatic announcement
+        // to apply on resume. Do not submit an explicit send to that queue.
+        if let Some(config) = self.log_config.lock().unwrap().as_ref() {
+            let members = config.members();
+            let member = members.members.iter().find(|m| m.device == peer && m.online)?;
+            if let Some(facts) = member.facts.as_ref() {
+                let paused = facts.pause().ok().flatten().and_then(|pause| pause.paused().ok());
+                let mode = facts
+                    .resources()
+                    .ok()
+                    .flatten()
+                    .and_then(|resources| resources.clipboard_mode().ok().flatten());
+                if paused == Some(true) || mode == Some(dto::SharingMode::Local) {
+                    return None;
+                }
+            }
+        }
+        let state = self.state.lock().unwrap();
+        (!state.paused && state.peers.get(&peer)?.link == entry.link).then_some(entry.link)
+    }
     pub(crate) fn peer_cloud_links(&self, peer: DeviceId, link: LinkId) -> bool {
         self.links
             .links()

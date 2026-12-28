@@ -106,6 +106,8 @@ pub(super) struct Driver {
     pairs: HashMap<DeviceId, Pair>,
     read_peers: Vec<DeviceId>,
     declarations: HashMap<Option<DeviceId>, super::drag::Declaration>,
+    dnd_available: bool,
+    dnd_allowed: bool,
     snapshots: InputSnapshots,
     layout: Arc<RouterLayout>,
     online: BTreeSet<DeviceId>,
@@ -292,6 +294,8 @@ impl Driver {
             pairs: HashMap::new(),
             read_peers: Vec::with_capacity(16),
             declarations: HashMap::new(),
+            dnd_available: false,
+            dnd_allowed: true,
             snapshots,
             layout,
             online,
@@ -839,6 +843,18 @@ impl Driver {
             stream,
         });
     }
+    fn drag_permitted(&self) -> bool {
+        self.dnd_allowed && self.settings.dnd && !self.paused && self.update_hold.is_none()
+    }
+    fn allows_packet(&self, message: &Message) -> bool {
+        // Caps is a mandatory I0 opening record. Keep processing it while
+        // restricted so restoring drag doesn't require an input reconnect.
+        match message {
+            Message::Dnd(DndMsg::Caps { .. }) => true,
+            Message::Dnd(_) => self.drag_permitted(),
+            _ => true,
+        }
+    }
     fn queued(&mut self, queued: super::drag::Queued) {
         if self.stopping {
             return;
@@ -859,10 +875,10 @@ impl Driver {
             _ => None,
         };
         match queued.declaration {
-            Ok(Some(declaration)) => {
+            Ok(Some(declaration)) if self.drag_permitted() => {
                 self.declarations.insert(owner, declaration);
             }
-            Ok(None) => {}
+            Ok(_) => {}
             Err(_) => {
                 match &queued.command {
                     InputCommand::DndItems { peer, notice, .. } => {
@@ -1350,6 +1366,10 @@ impl Driver {
                 diagnostic,
                 reply,
             } => {
+                if !self.drag_permitted() {
+                    let _ = reply.send(false);
+                    return;
+                }
                 let trace =
                     oink_foundation::drag_trace::Trace::new(oink_foundation::drag_trace::stage::AUTHORIZE, diagnostic);
                 let router = self.adapter.router_mut();
@@ -1382,7 +1402,7 @@ impl Driver {
                     ref grant, id, epoch, ..
                 } = command
                 {
-                    if grant.begin_current() {
+                    if self.drag_permitted() && grant.begin_current() {
                         self.dispatch_dnd(command);
                     } else {
                         // Up may arrive after the worker cached its result but
@@ -1417,7 +1437,30 @@ impl Driver {
                 }
                 self.adapter.router_mut().on_dnd_event(event);
             }
-            InputCommand::DndAvailable(available) => self.adapter.router_mut().set_dnd_available(available),
+            InputCommand::DndAvailable(available) => {
+                self.dnd_available = available;
+                self.adapter
+                    .router_mut()
+                    .set_dnd_available(available && self.dnd_allowed);
+            }
+            InputCommand::DndAllowed(allowed) => {
+                self.dnd_allowed = allowed;
+                if !allowed {
+                    self.declarations.clear();
+                }
+                self.adapter
+                    .router_mut()
+                    .set_dnd_available(self.dnd_available && allowed);
+            }
+            InputCommand::DndPolicyFence(reply) => {
+                // Wait behind native drag cancellation without requiring the
+                // user to release unrelated keys or mouse buttons.
+                let failures = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                self.inject
+                    .push_in_epoch(self.input_safety, InjectItem::OwnerBegin(failures.clone()));
+                self.owner_fence(reply, failures, false, None);
+                return;
+            }
             InputCommand::DndItems {
                 peer,
                 stream,
@@ -1425,7 +1468,7 @@ impl Driver {
                 incomplete,
             } => {
                 let now = self.micros();
-                let accepted = self.current_inbound(peer, stream);
+                let accepted = self.drag_permitted() && self.current_inbound(peer, stream);
                 if let Some(trace) = &self.inject.trace {
                     trace.dnd_items(
                         peer,
@@ -1450,7 +1493,7 @@ impl Driver {
                 }
             }
             InputCommand::PeerMessage { peer, stream, message } => {
-                if self.current_inbound(peer, stream) {
+                if self.current_inbound(peer, stream) && self.allows_packet(&message) {
                     if let Some(trace) = &self.inject.trace {
                         trace.dnd_message(peer, false, &message);
                     }
@@ -1716,7 +1759,7 @@ impl Driver {
     }
     fn received_declaration(&mut self, peer: DeviceId, message: oink_protocol::v1::Message) {
         use oink_protocol::v1::{self, dto};
-        if !self.adapter.attached(peer) || self.paused {
+        if !self.adapter.attached(peer) || !self.drag_permitted() {
             return;
         }
         let notice = match &message {
@@ -1898,6 +1941,9 @@ impl Driver {
             self.pairs.get_mut(&peer).unwrap().opening += 1;
         } else if matches!(message, Message::Control(ControlMsg::InputCapability { .. })) {
             self.fault(peer, Which::Inbound, false, StreamCode::Invalid);
+            return;
+        }
+        if !self.allows_packet(&message) {
             return;
         }
         if let Some(trace) = &self.inject.trace {
@@ -2433,6 +2479,9 @@ impl Driver {
         crate::auto_unlock::sync::record_diagnostic(2, epoch, peers.len() as u64);
     }
     fn send_from(&mut self, peer: DeviceId, message: Message, origin: Option<DeviceId>) {
+        if !self.allows_packet(&message) {
+            return;
+        }
         // Router outputs can include local modifier snapshots/releases triggered
         // by remote input, or another origin's forwarded release triggered locally.
         // The ambient capture time belongs only to the triggering source. Attaching

@@ -1028,6 +1028,21 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_work_mode_never_enables_automatic_sharing() {
+        let mut reader = read::Reader::default();
+        let settings = reader.settings(serde_json::json!({"clipboard":{"work_mode":"future","receive":false}}));
+        let clip = settings.clipboard.unwrap();
+        assert_eq!(clip.work_mode, oink_clipboard::policy::WorkMode::Private);
+        assert!(!clip.receive);
+        assert!(
+            reader
+                .issues
+                .iter()
+                .any(|issue| issue.path == "settings.clipboard.work_mode")
+        );
+    }
+
+    #[test]
     fn old_clipboard_format_keys_do_not_disable_formats_or_other_preferences() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = AgentConfig::load_from(dir.path()).unwrap();
@@ -1209,6 +1224,7 @@ mod tests {
                     crate::api::HotkeyAction::ToggleMicrophoneMute
                         | crate::api::HotkeyAction::OpenWindow
                         | crate::api::HotkeyAction::MovePointerNext
+                        | crate::api::HotkeyAction::SendClipboardOnce
                 )
         }));
         assert!(s.show_status_icon);

@@ -20,7 +20,9 @@ impl DndBackend for CancelGate {
     fn start(&self, _: DndSink, _: Injector) -> Result<(), ClipboardError> {
         Ok(())
     }
-    fn probe(&self, _: Point) {}
+    fn probe(&self, _: Point) {
+        self.phase.send("probe").unwrap();
+    }
     fn unprobe(&self) {}
     fn begin(&self, _: DragSpec) -> Result<(), ClipboardError> {
         Ok(())
@@ -41,6 +43,58 @@ impl DndBackend for CancelGate {
         self.ended.lock().unwrap().recv().unwrap();
         accepted
     }
+}
+
+#[test]
+fn late_backend_honors_saved_drag_mode_and_stale_native_probes_are_rejected() {
+    crate::test_watchdog::run(
+        module_path!(),
+        "late_backend_honors_saved_drag_mode_and_stale_native_probes_are_rejected",
+        Some(2),
+        async {
+            use oink_clipboard::policy::WorkMode;
+            let root = tempfile::tempdir().unwrap();
+            let node = Node::start_with_fake_platform(NodeOptions {
+                net: oink_test_support::network_config(root.path().into(), "drag-mode", 0),
+                input: Arc::new(oink_test_support::input::FakeInput::new()),
+                displays: vec![],
+                display_backend: None,
+                clipboard: None,
+                mode_switch_in_callback: true,
+                capture_reports_key_repeat: false,
+                cursor_trail: false,
+            })
+            .await
+            .unwrap();
+            let switch = |mode| {
+                node.update_settings(|settings| settings.clipboard.get_or_insert_default().work_mode = mode)
+                    .unwrap();
+                work_mode_changed(&node).unwrap();
+            };
+            switch(WorkMode::Manual);
+            let (phase, phases) = mpsc::channel();
+            node.start_dnd_backend(Box::new(CancelGate {
+                phase,
+                release: Mutex::new(mpsc::channel().1),
+                ended: Mutex::new(mpsc::channel().1),
+            }))
+            .unwrap();
+            let handle = node.inner.dnd.get().unwrap();
+            crate::test_watchdog::until("drag backend registered", || handle.glue.lock().unwrap().is_some()).await;
+            let probe = || {
+                handle.execute_reported(DndCmd::Probe { at: Point::default() }, None, None);
+                phases.try_recv().ok()
+            };
+            assert_eq!(probe(), None);
+            switch(WorkMode::Standard);
+            assert_eq!(probe(), Some("probe"));
+            switch(WorkMode::Private);
+            assert_eq!(probe(), None);
+            switch(WorkMode::Standard);
+            assert_eq!(probe(), Some("probe"));
+            node.shutdown().await;
+        },
+    );
 }
 
 #[test]

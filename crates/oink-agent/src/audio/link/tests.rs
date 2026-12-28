@@ -1,5 +1,6 @@
 use super::*;
 use crate::streams::lifecycle_tests::Fixture;
+use oink_clipboard::policy::WorkMode;
 use oink_protocol::v1::schema::{FixedBytes, WireValue};
 
 #[derive(Default)]
@@ -450,6 +451,13 @@ impl Running {
         this.until(Self::prepared_route_ready).await;
         this
     }
+    fn work_mode(&mut self, index: usize, mode: WorkMode) -> Result<(), String> {
+        let owner = &mut self.owners[index];
+        lock(&owner.store)
+            .update(|settings| settings.clipboard.get_or_insert_default().work_mode = mode)
+            .unwrap();
+        owner.work_mode_changed()
+    }
     fn prepared_route_ready(&self) -> bool {
         let source = &self.owners[0];
         let receiver = &self.owners[1];
@@ -814,6 +822,89 @@ async fn local_settings_off_restores_with_pause_once_and_in_order() {
             .collect();
         assert_eq!(events, ["pause", "probe-restore"]);
     }
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn private_mode_retires_live_media_at_either_end_and_manual_restores_the_claim() {
+    for index in [0, 1] {
+        let mut running = Running::start(true).await;
+        let stamp = running.owners[index].resolution.stamp();
+        let settings = running.owners[index].settings.clone();
+        running.work_mode(index, WorkMode::Private).unwrap();
+        for _ in 0..2 {
+            running.pump().await;
+            let owner = &running.owners[index];
+            assert_eq!(owner.phase(), AudioPhase::Paused);
+            assert!(!owner.group.applied().paused);
+            assert_eq!(owner.settings, settings);
+            assert_eq!(owner.resolution.stamp(), stamp);
+            assert!(owner.capture.is_none() && owner.held_mute.is_none());
+            assert!(owner.playback.is_none() && owner.receivers.is_empty());
+            assert!(owner.volume.load().is_none());
+            let table = owner.streams.forward_table().load();
+            assert!(table.to.is_empty() && table.from.is_empty());
+        }
+        running.work_mode(index, WorkMode::Manual).unwrap();
+        running.until(Running::prepared_route_ready).await;
+        assert_eq!(running.owners[index].resolution.stamp(), stamp);
+        running.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn leaving_private_mode_respects_pause_and_explicit_forwarding_off() {
+    let mut running = Running::start(true).await;
+    running.work_mode(0, WorkMode::Private).unwrap();
+    let group = running.owners[0].group.clone();
+    let facts = group.local_facts();
+    let pause = dto::LocalPauseState::from_raw(
+        [
+            (1, true.write()),
+            (2, dto::PauseReason::LocalUser.write()),
+            (3, (facts.pause().unwrap().unwrap().revision().unwrap() + 1).write()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    group
+        .publish_local_owner(facts.preferences().unwrap().unwrap().0, pause)
+        .unwrap();
+    running.until(|r| r.owners[0].group.applied().paused).await;
+    running.work_mode(0, WorkMode::Standard).unwrap();
+    assert_eq!(running.owners[0].phase(), AudioPhase::Paused);
+    assert!(running.owners[0].capture.is_none());
+
+    running.work_mode(1, WorkMode::Private).unwrap();
+    let mut disabled = running.owners[1].settings.clone();
+    disabled.forwarding_enabled = false;
+    running.owners[1].install_settings(disabled).unwrap();
+    running.work_mode(1, WorkMode::Standard).unwrap();
+    assert!(!running.owners[1].settings.forwarding_enabled);
+    assert!(!lock(&running.owners[1].store).settings.audio.forwarding_enabled);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn private_mode_reports_failed_mute_release_and_still_closes_the_media_gate() {
+    let mut running = Running::start(true).await;
+    let peer = running.owners[1].links.id();
+    let streams = &mut running.owners[0].streams;
+    streams.admit_microphone_source(peer, 17, StreamFormat::Opus5ms);
+    streams.admit_microphone_receiver(peer, 18, StreamFormat::Opus5ms);
+    let mic = streams.microphone_table();
+    assert_eq!(mic.load().to.len(), 1);
+    assert!(mic.load().from[0].playing);
+    lock(&running.platforms[0].0).cleanup_error = Some("synthetic restore failure".into());
+    assert_eq!(
+        running.work_mode(0, WorkMode::Private).unwrap_err(),
+        "synthetic restore failure"
+    );
+    let source = &running.owners[0];
+    assert!(source.capture.is_none());
+    assert!(source.streams.forward_table().load().to.is_empty());
+    assert!(mic.load().to.is_empty());
+    assert!(!mic.load().from.iter().any(|stream| stream.playing));
     running.stop().await;
 }
 

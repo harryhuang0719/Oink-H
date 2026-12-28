@@ -741,10 +741,12 @@ pub(crate) fn default_hotkeys() -> Vec<Hotkey> {
         device: None,
         profile: None,
         keys: keys.iter().map(|s| s.to_string()).collect(),
-        // Window opening, microphone mute and next-device movement are opt-in.
         enabled: !matches!(
             a,
-            HotkeyAction::OpenWindow | HotkeyAction::ToggleMicrophoneMute | HotkeyAction::MovePointerNext
+            HotkeyAction::OpenWindow
+                | HotkeyAction::ToggleMicrophoneMute
+                | HotkeyAction::MovePointerNext
+                | HotkeyAction::SendClipboardOnce
         ),
     };
     vec![
@@ -758,6 +760,7 @@ pub(crate) fn default_hotkeys() -> Vec<Hotkey> {
         k(HotkeyAction::ToggleGameMode, &["Ctrl", "Alt", "G"]),
         k(HotkeyAction::ToggleMicrophoneMute, &["Ctrl", "Alt", "M"]),
         k(HotkeyAction::MovePointerNext, &["Ctrl", "Alt", "N"]),
+        k(HotkeyAction::SendClipboardOnce, &["Ctrl", "Alt", "C"]),
     ]
 }
 
@@ -1463,7 +1466,7 @@ impl AgentApi for Node {
                 {
                     return Err(invalid("Layout profile no longer exists"));
                 }
-                if h.action == HotkeyAction::SwitchLayout
+                if matches!(h.action, HotkeyAction::SwitchLayout | HotkeyAction::SendClipboardOnce)
                     && !h.keys.is_empty()
                     && oink_routing::Chord::parse(&h.keys).ok()
                         == oink_routing::Chord::parse(&s.keyboard_release_keys).ok()
@@ -1620,18 +1623,46 @@ impl AgentApi for Node {
     }
 
     fn set_clipboard_settings(&self, patch: PreferencePatch<ClipboardSettings>) -> ApiResult<()> {
-        let _gate = self.owner_gate();
-        let s = patch.apply(&self.clipboard_settings()?)?;
+        let fields = patch.value();
+        let apply_mode = fields.get("work_mode").is_some();
+        let gate = self.owner_gate();
+        let previous = self.clipboard_settings()?;
+        let settings = patch.apply(&previous)?;
         lock(&self.inner.config)
-            .update_local(&serde_json::json!({"clipboard":patch.value()}), |settings| {
-                settings.clipboard = Some(s.into())
+            .update_local(&serde_json::json!({"clipboard":fields}), |current| {
+                current.clipboard = Some(settings.into())
             })
             .map_err(|error| unavailable(error.to_string()))?;
         if let Some(clipboard) = self.clipboard() {
-            clipboard.set_settings(s.into());
+            clipboard.set_settings(settings.into());
         }
-        self.emit(ApiEvent::ClipboardSettings(s));
-        Ok(())
+        if previous.work_mode != settings.work_mode || previous.send != settings.send {
+            self.apply_hotkeys(&self.effective_hotkeys());
+        }
+        // Audio reconciliation takes the owner gate. Both workers re-read the
+        // committed mode, including on an explicit retry of a previous choice.
+        drop(gate);
+        let result = if apply_mode {
+            let drag = crate::dnd::work_mode_changed(self);
+            let audio = crate::audio::work_mode_changed(self);
+            drag.and(audio)
+        } else {
+            Ok(())
+        };
+        let current = self.clipboard_settings()?;
+        if result.is_err() && current.work_mode != oink_clipboard::policy::WorkMode::Standard && !self.fully_paused() {
+            self.local_pause_control(crate::device_controls::runtime::fresh_request_id(), true);
+        }
+        self.emit(ApiEvent::ClipboardSettings(current));
+        result
+    }
+
+    fn send_clipboard_once(&self, device: DeviceKey) -> ApiResult<()> {
+        let clipboard = self
+            .clipboard()
+            .ok_or_else(|| unavailable("clipboard_unavailable"))?
+            .clone();
+        block(self, async move { clipboard.send_once(device.0).await })
     }
 
     fn clipboard_transfer(&self) -> ApiResult<Option<FileTransferStatus>> {

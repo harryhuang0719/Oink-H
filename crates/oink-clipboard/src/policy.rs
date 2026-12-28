@@ -15,9 +15,21 @@ use std::{
     time::Duration,
 };
 
+/// Local overlay on the saved channel permissions. Never sent to a peer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkMode {
+    #[default]
+    Standard,
+    Manual,
+    Private,
+}
+
 /// Device-local direction and source preferences. All format classes are shared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub work_mode: WorkMode,
     /// Device-local direction switches; omitted by pre-0.2 settings.
     #[serde(default = "enabled_by_default")]
     pub receive: bool,
@@ -37,6 +49,7 @@ fn enabled_by_default() -> bool {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            work_mode: WorkMode::Standard,
             receive: true,
             send: true,
             remove_ds_store: true,

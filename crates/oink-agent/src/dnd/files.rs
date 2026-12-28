@@ -6,6 +6,7 @@ type Receipts =
     std::collections::HashMap<oink_foundation::content::DeliveryId, (Option<[u8; 32]>, tokio::time::Instant)>;
 /// Shared by the platform glue and bulk server; pause retires a whole generation.
 pub(crate) struct DndFiles {
+    paused: std::sync::atomic::AtomicBool,
     pub(crate) native: Arc<oink_clipboard::content::Registry>,
     pub(crate) input: Mutex<Option<Arc<crate::threads::input::InputThread>>>,
     pub(super) receipts: tokio::sync::Mutex<Receipts>,
@@ -20,6 +21,9 @@ impl DndFiles {
         diagnostic: oink_foundation::drag_trace::Context,
     ) -> bool {
         use oink_clipboard::model::Demand;
+        if self.paused() {
+            return false;
+        }
         let (holder, commit) = match demand {
             Demand::Drop(holder) => (holder, true),
             Demand::Hover(holder) => (holder, false),
@@ -48,7 +52,7 @@ impl DndFiles {
             diagnostic: queue.context(),
             reply,
         });
-        let accepted = ready.await == Ok(true);
+        let accepted = ready.await == Ok(true) && !self.paused();
         queue.result(if accepted { 0 } else { -1 });
         tracing::info!(target: "oink_file_diagnostics", file_stage = 41_u8,
             file_offer = offer.clip.seq, file_generation = offer.generation, success = accepted,
@@ -90,6 +94,7 @@ impl DndFiles {
     }
     pub(super) fn new(grants: Option<oink_clipboard::content::grants::SourceGrants>) -> Self {
         Self {
+            paused: Default::default(),
             native: Arc::new(grants.map_or_else(
                 oink_clipboard::content::Registry::default,
                 oink_clipboard::content::Registry::with_source_grants,
@@ -136,7 +141,12 @@ impl DndFiles {
         true
     }
 
+    pub(super) fn paused(&self) -> bool {
+        self.paused.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, std::sync::atomic::Ordering::Release);
         if paused {
             self.native.cancel_all();
         }

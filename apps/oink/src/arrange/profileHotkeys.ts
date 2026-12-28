@@ -3,10 +3,11 @@ import type { ProfileSummary } from '../api/layoutProfiles';
 import { SHORTCUTS, shortcutId } from '../settings/Shortcuts';
 import { profileName } from './snapshot';
 import { tr } from '../i18n';
-const canonical = (keys: string[]) => keys.map(k => k === 'Control' ? 'Ctrl' : k).sort().join('+');
+export const canonicalChord = (keys: string[]) => keys.map(k => k === 'Control' ? 'Ctrl' : k).sort().join('+');
 export function profileHotkeyConflict(id: string, keys: string, hotkeys: Hotkey[], profiles: Pick<ProfileSummary, 'id' | 'name'>[], members: ReadonlyArray<{device:string;name:string}>): string | null {
   if (!keys) return null;
-  const clash = hotkeys.find(h => !(h.action === 'switch_layout' && h.profile === id) && h.keys.length && canonical(h.keys) === canonical(keys.split('+')));
+  const chord = canonicalChord(keys.split('+'));
+  const clash = hotkeys.find(h => !(h.action === 'switch_layout' && h.profile === id) && h.keys.length && canonicalChord(h.keys) === chord);
   if (!clash) return null;
   return hotkeyName(clash, profiles, members);
 }

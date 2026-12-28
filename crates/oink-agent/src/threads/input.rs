@@ -183,6 +183,10 @@ pub enum InputCommand {
         reply: tokio::sync::oneshot::Sender<bool>,
     },
     DndAvailable(bool),
+    /// Mode mask is independent of backend readiness and routing preferences.
+    DndAllowed(bool),
+    /// A non-coalesced acknowledgement after the reserved state update.
+    DndPolicyFence(OwnerApplyReply),
     DndItems {
         incomplete: bool,
         peer: DeviceId,

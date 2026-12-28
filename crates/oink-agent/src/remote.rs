@@ -842,6 +842,9 @@ impl AgentApi for RemoteApi {
     fn set_clipboard_settings(&self, settings: PreferencePatch<ClipboardSettings>) -> ApiResult<()> {
         self.call(Request::SetClipboardSettings { settings })
     }
+    fn send_clipboard_once(&self, device: DeviceKey) -> ApiResult<()> {
+        self.call(Request::SendClipboardOnce { device })
+    }
     fn clipboard_activity(&self) -> ApiResult<Vec<ClipActivity>> {
         self.call(Request::ClipboardActivity)
     }

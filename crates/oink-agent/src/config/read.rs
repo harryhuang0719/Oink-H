@@ -131,7 +131,15 @@ impl Reader {
             "settings.theme_accent" => {
                 serde_json::to_value(self.object(value, super::ThemeAccent::default(), path)).unwrap()
             }
-            "settings.clipboard" => self.optional_object(value, crate::clip::default_settings(), path),
+            "settings.clipboard" => {
+                let mut defaults = crate::clip::default_settings();
+                // An absent mode is a legacy configuration. A malformed explicit
+                // mode must not silently turn automatic sharing back on.
+                if value.get("work_mode").is_some() {
+                    defaults.work_mode = oink_clipboard::policy::WorkMode::Private;
+                }
+                self.optional_object(value, defaults, path)
+            }
             "settings.routing.damping" => {
                 serde_json::to_value(self.object(value, oink_routing::damping::DampingConfig::default(), path)).unwrap()
             }

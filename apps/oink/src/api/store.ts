@@ -119,6 +119,10 @@ export function createAgentStore() {
     if (publish) eventListeners.forEach(listener => { if (listener(event) === true) handled = true; });
     switch (event.type) {
       case 'no_shared_microphone': return void toast.info({title:tr('当前没有设备共享麦克风')});
+      case 'clipboard_shortcut':
+        if (event.data === 'submitted') return void toast.info({title:tr('已提交剪贴板发送请求')});
+        if (event.data === 'choose_device') return void toast.info({title:tr('请在设置 › 剪贴板中选择接收设备')});
+        return void toast.danger({title:tr('无法发送剪贴板，请检查手动模式和共享设置')});
       case 'device_cards': {
         const cards=acceptSnapshot(state.cards,event.data);
         if (cards === state.cards) return;

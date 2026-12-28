@@ -38,6 +38,7 @@ fn state_key(command: &InputCommand) -> Option<StateKey> {
         Hotkeys(_) => 12,
         EventFrequency(_) => 13,
         DndAvailable(_) => 14,
+        DndAllowed(_) => 20,
         // Shutdown must remain deliverable even when action admission is exhausted.
         Stop => 15,
         PeerFacts { boot, .. } => return Some((16, Some(boot.device_id))),
@@ -58,6 +59,7 @@ fn state_key(command: &InputCommand) -> Option<StateKey> {
         | Inbound { .. }
         | InboundGone { .. }
         | DndEvent(_)
+        | DndPolicyFence(_)
         | DndItems { .. }
         | DndRefused { .. }
         | PeerMessage { .. }
@@ -107,6 +109,7 @@ impl Clone for StateCommand {
             Hotkeys(v) => Hotkeys(v.clone()),
             EventFrequency(v) => EventFrequency(*v),
             DndAvailable(v) => DndAvailable(*v),
+            DndAllowed(v) => DndAllowed(*v),
             Stop => Stop,
             PeerFacts {
                 boot,

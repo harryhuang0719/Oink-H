@@ -60,6 +60,7 @@ enum Command {
         tokio::sync::oneshot::Sender<Result<bool, dto::ControlFailure>>,
     ),
     Configure(crate::api::PreferencePatch<Settings>, SyncSender<Result<(), String>>),
+    WorkModeChanged(SyncSender<Result<(), String>>),
     Refresh,
     RefreshPermission,
     PrepareUpdate(SyncSender<Result<(), String>>),
@@ -210,6 +211,31 @@ impl Handle {
     pub fn keep_local_snapshot(&self) -> Arc<AtomicBool> {
         self.keep_local.clone()
     }
+}
+
+/// Called outside the owner gate. Acknowledgement includes native capture
+/// retirement, not just enqueueing the new preference.
+pub(crate) fn work_mode_changed(node: &Node) -> crate::api::ApiResult<()> {
+    use crate::api::ApiError;
+    let Some(audio) = node.inner.audio.get() else {
+        return Ok(());
+    };
+    let (reply, wait) = mpsc::sync_channel(1);
+    audio
+        .commands
+        .send(Command::WorkModeChanged(reply))
+        .map_err(|_| ApiError::Unavailable {
+            message: "audio owner unavailable".into(),
+        })?;
+    wait.recv_timeout(Duration::from_secs(15))
+        .map_err(|error| ApiError::Unavailable {
+            message: format!("audio mode change: {error}"),
+        })?
+        .map_err(|message| ApiError::Internal { message })
+}
+
+fn private_audio(config: &AgentConfig) -> bool {
+    config.settings.clipboard.unwrap_or_default().work_mode == oink_clipboard::policy::WorkMode::Private
 }
 
 pub(crate) fn start_link_runtime(
@@ -501,6 +527,8 @@ struct Owner {
     bound_output: Option<String>,
     volume_published: Option<dto::ExitVolumeState>,
     published_observations: Option<PublishedObservations>,
+    private: bool,
+    // Effective media pause, never written back as the device's input pause.
     paused: bool,
     capture: Option<Box<dyn CaptureStream>>,
     held_mute: Option<Box<dyn HeldMute>>,
@@ -640,8 +668,10 @@ impl Owner {
         } = context;
         let forwarding_off_reason = settings.forwarding_off_reason;
         let local_boot = boot(links.boot());
-        let applied = group.applied();
-        let streams = AudioStreams::new(links.clone(), group.clone());
+        let private = private_audio(&lock(&store));
+        let paused = private || group.applied().paused;
+        let mut streams = AudioStreams::new(links.clone(), group.clone());
+        streams.pause_changed(paused);
         let wake = streams.wake();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake.notify_one());
         let mut discovery = DeviceDiscovery::with_wake(platform.clone(), wake.clone());
@@ -691,7 +721,8 @@ impl Owner {
             bound_output: None,
             volume_published: None,
             published_observations: None,
-            paused: applied.paused,
+            private,
+            paused,
             capture: None,
             held_mute: None,
             encoded: None,
@@ -817,6 +848,7 @@ impl Owner {
                     Some(Command::RefreshPermission) => self.permission_observer.request(),
                     Some(Command::Refresh) => { crate::microphone_plugin::devices_changed(); self.platform.invalidate_devices(); self.discovery.changed(); if !self.driver_change_active() { self.refresh_microphone(); } },
                     Some(Command::Configure(settings, reply)) => self.configure(settings, reply),
+                    Some(Command::WorkModeChanged(reply)) => { let _ = reply.send(self.work_mode_changed()); },
                     Some(Command::VolumeKey(code)) => self.volume_key(code),
                     Some(Command::SetOption(requester, group, option, expected, patch, defer_persistence, reply)) => { let result = self.set_option_with_persistence(&requester, group, option, expected, patch, defer_persistence); let _ = reply.send(result); },
                     Some(Command::SetClaim(requester, group, claimed, expected, reply)) => { let result = self.set_claim(&requester, group, claimed, expected); let _ = reply.send(result); },

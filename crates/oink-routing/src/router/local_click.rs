@@ -704,7 +704,7 @@ mod tests {
             )));
             assert_eq!(g[1].holder, target);
             assert_eq!(g[1].local_pointer(), Some(last));
-            assert_eq!(g[1].local_key(KeyCode::keyboard(4), true, 3), Disposition::Pass);
+            assert_eq!(g[1].local_key(KeyCode::keyboard(4), true, true), Disposition::Pass);
             assert!(g[1].buttons.is_empty());
             g[1].observe_local_touch(at, true);
             assert_eq!(g[1].local_pointer(), Some(at));

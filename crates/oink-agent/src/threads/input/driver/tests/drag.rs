@@ -85,6 +85,74 @@ fn focus(h: &Harness) -> Message {
     })
 }
 #[test]
+fn restricted_drag_keeps_input_attached_and_rejects_both_directions_until_unmasked() {
+    let mut h = Harness::new();
+    h.driver.command(InputCommand::DndAvailable(true));
+    let (mut read, _motion) = h.outbound(1);
+    let (write, _datagrams) = h.inbound(1);
+    opening(&write, &remote(), true);
+    h.attach();
+    drain(&mut read);
+    let session = h.driver.adapter.routing_session();
+    h.driver.command(InputCommand::DndAllowed(false));
+    assert!(drain(&mut read).contains(&Message::Dnd(DndMsg::Caps { enabled: false })));
+    while h._main.try_recv().is_ok() {}
+    let enter = Message::Dnd(DndMsg::Enter {
+        id: ClipId {
+            origin: peer(),
+            seq: oink_routing::dnd::DND_SEQ_BIT | 81,
+        },
+        epoch: 71,
+    });
+    write.post(encode(&enter).unwrap()).unwrap();
+    assert!(h.driver.read());
+    h.driver.send(peer(), offer(vec![]));
+    let next = focus(&h);
+    h.driver.send(peer(), next.clone());
+    assert_eq!(drain(&mut read), vec![next]);
+    assert!(h.driver.adapter.attached(peer()));
+    assert_eq!(h.driver.adapter.routing_session(), session);
+    assert!(!h.driver.adapter.router().paused());
+    h.driver.command(InputCommand::DndAllowed(true));
+    assert!(drain(&mut read).contains(&Message::Dnd(DndMsg::Caps { enabled: true })));
+}
+
+#[test]
+fn drag_mask_survives_late_backend_start_and_pause_without_overriding_user_settings() {
+    let mut h = Harness::new();
+    h.driver.command(InputCommand::DndAllowed(false));
+    h.driver.command(InputCommand::DndAvailable(true));
+    h.driver.command(InputCommand::Paused(true));
+    h.poll();
+    assert!(h.driver.adapter.router().paused());
+    h.driver.command(InputCommand::Paused(false));
+    // Consume the native safety-epoch change before attaching fresh streams.
+    // The driver cancels streams from the previous epoch on the first poll.
+    h.poll();
+    let (mut read, _motion) = h.outbound(2);
+    let (write, _datagrams) = h.inbound(2);
+    opening(&write, &remote(), true);
+    h.attach();
+    assert!(drain(&mut read).contains(&Message::Dnd(DndMsg::Caps { enabled: false })));
+    let mut settings = (*h.driver.snapshots.settings.load()).clone();
+    settings.dnd = false;
+    h.driver.snapshots.settings.publish(settings);
+    h.driver.refresh();
+    h.driver.command(InputCommand::DndAllowed(true));
+    assert!(
+        h.driver
+            .adapter
+            .opening_state(true)
+            .contains(&Message::Dnd(DndMsg::Caps { enabled: false }))
+    );
+    h.driver.command(InputCommand::DndAllowed(false));
+    h.driver.command(InputCommand::Paused(true));
+    h.driver.command(InputCommand::DndAllowed(true));
+    assert!(h.driver.adapter.router().paused());
+    assert!(!h.driver.drag_permitted());
+}
+
+#[test]
 fn prepared_large_drag_posts_head_before_focus_without_waiting_for_the_ordinary_consumer() {
     let mut h = Harness::new();
     let (mut read, _motion) = h.outbound(1);

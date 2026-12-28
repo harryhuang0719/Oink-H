@@ -13,10 +13,11 @@ impl super::link::Handle {
         oink_clipboard::dnd::set_source_observer(super::timing::observed);
         oink_routing::dnd::set_source_learned_observer(super::timing::learned);
         oink_clipboard::dnd::set_preparation_observer(crate::telemetry::projections::drag_preparation);
-        let files = Arc::new(DndFiles::new(node.link_config()?.source_grants()));
+        let group = node.link_config()?;
+        let files = Arc::new(DndFiles::new(group.source_grants()));
         *files.input.lock().unwrap() = Some(input.clone());
         backend.set_content_store(node.cache_dir());
-        files.set_paused(node.link_config()?.applied().paused);
+        files.set_paused(group.applied().paused || !link::drag_allowed(&node));
         let glue = Arc::new(DndGlue {
             me: node.id(),
             data_dir: node.cache_dir(),
@@ -106,7 +107,7 @@ impl super::link::Handle {
                     DndEvent::SourceImage { id, image }
                 }
                 PlatformDndEvent::Detected { operation, items, ops } => {
-                    if oink_foundation::maintenance::process().closed() {
+                    if glue.files.paused() || oink_foundation::maintenance::process().closed() {
                         return;
                     }
                     glue.detected(operation, items, ops)
@@ -120,6 +121,7 @@ impl super::link::Handle {
                         return;
                     }
                     *active = None;
+                    let dropped = dropped && !glue.files.paused();
                     if dropped {
                         crate::usage_days::mark(crate::usage_days::Feature::Drag);
                     }
@@ -227,10 +229,14 @@ impl super::link::Handle {
                     tokio::task::spawn_blocking(move || backend.start(sink, inject)).await,
                     Ok(Ok(()))
                 ) {
+                    // Registration can finish after a mode change or pause.
+                    // Serialize publication with the ordinary owner's cleanup.
+                    let mut destination = destination.lock().unwrap();
+                    files.set_paused(group.applied().paused || !link::drag_allowed(&node));
                     if let Some(clip) = node.clipboard() {
                         clip.set_dnd_files(files);
                     }
-                    *destination.lock().unwrap() = Some(glue);
+                    *destination = Some(glue);
                     input.send(crate::threads::input::InputCommand::DndAvailable(true));
                     return;
                 }

@@ -142,6 +142,23 @@ it.each(['zh-Hans','zh-Hant','en','ja','ko','pt-BR'] as const)('toasts a local n
  info.mockRestore();setLanguage('en');
 });
 
+it('distinguishes a submitted shortcut request from an ambiguous or unavailable target',()=>{
+  setLanguage('en');
+  const info=vi.spyOn(toast,'info'), danger=vi.spyOn(toast,'danger');
+  try {
+    const store=createAgentStore();
+    store.receive({type:'clipboard_shortcut',data:'choose_device'});
+    expect(info).toHaveBeenLastCalledWith({title:'Choose a device in Settings › Clipboard'});
+    store.receive({type:'clipboard_shortcut',data:'unavailable'});
+    expect(danger).toHaveBeenCalledWith({title:expect.stringContaining('Manual mode')});
+    store.receive({type:'clipboard_shortcut',data:'submitted'});
+    expect(info).toHaveBeenLastCalledWith({title:'Clipboard send request submitted'});
+  } finally {
+    info.mockRestore();
+    danger.mockRestore();
+  }
+});
+
 it('silences unowned unsupported-volume receipts and direct failures without clearing unrelated notices',()=>{
   const store=createAgentStore();
   store.fail('apply_failed');
