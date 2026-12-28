@@ -948,8 +948,6 @@ pub enum HotkeyAction {
     LockRemoteWindows,
     /// Move the pointer to the online device after the focus device, in group order.
     MovePointerNext,
-    /// Offer the current local clipboard to the sole connected peer in manual mode.
-    SendClipboardOnce,
 }
 
 impl HotkeyAction {
@@ -967,7 +965,6 @@ impl HotkeyAction {
         HotkeyAction::LockEscape,
         HotkeyAction::LockRemoteWindows,
         HotkeyAction::MovePointerNext,
-        HotkeyAction::SendClipboardOnce,
     ];
 
     /// 序列化时的名字（`"lock_focus"` 等），也是路由 `StatusEvent::Hotkey::action` 的写法。
@@ -985,7 +982,6 @@ impl HotkeyAction {
             HotkeyAction::LockEscape => "lock_escape",
             HotkeyAction::LockRemoteWindows => "lock_remote_windows",
             HotkeyAction::MovePointerNext => "move_pointer_next",
-            HotkeyAction::SendClipboardOnce => "send_clipboard_once",
         }
     }
 
@@ -1150,7 +1146,6 @@ pub struct CacheDeviceClear {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(from = "oink_clipboard::policy::Settings")]
 pub struct ClipboardSettings {
-    pub work_mode: oink_clipboard::policy::WorkMode,
     pub receive: bool,
     pub send: bool,
     pub remove_ds_store: bool,
@@ -1164,7 +1159,6 @@ impl Default for ClipboardSettings {
 impl From<oink_clipboard::policy::Settings> for ClipboardSettings {
     fn from(settings: oink_clipboard::policy::Settings) -> Self {
         Self {
-            work_mode: settings.work_mode,
             receive: settings.receive,
             send: settings.send,
             remove_ds_store: settings.remove_ds_store,
@@ -1175,7 +1169,6 @@ impl From<oink_clipboard::policy::Settings> for ClipboardSettings {
 impl From<ClipboardSettings> for oink_clipboard::policy::Settings {
     fn from(settings: ClipboardSettings) -> Self {
         Self {
-            work_mode: settings.work_mode,
             receive: settings.receive,
             send: settings.send,
             remove_ds_store: settings.remove_ds_store,
@@ -1186,8 +1179,7 @@ impl From<ClipboardSettings> for oink_clipboard::policy::Settings {
 impl Serialize for ClipboardSettings {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut fields = serializer.serialize_struct("ClipboardSettings", 10)?;
-        fields.serialize_field("work_mode", &self.work_mode)?;
+        let mut fields = serializer.serialize_struct("ClipboardSettings", 9)?;
         fields.serialize_field("receive", &self.receive)?;
         fields.serialize_field("send", &self.send)?;
         fields.serialize_field("text", &true)?;
@@ -1201,15 +1193,6 @@ impl Serialize for ClipboardSettings {
     }
 }
 pub use oink_clipboard::received::{Cleanup as ReceivedFilesCleanup, Usage as ReceivedFilesUsage};
-
-/// Local shortcut feedback. Submission is not a delivery receipt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClipboardShortcut {
-    Submitted,
-    ChooseDevice,
-    Unavailable,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1808,7 +1791,6 @@ pub enum ApiEvent {
     GameMode(GameModeStatus),
     /// Ephemeral feedback on the device where the hotkey was pressed.
     NoSharedMicrophone,
-    ClipboardShortcut(ClipboardShortcut),
     /// core
     Overview(Overview),
     Pause(PauseStatus),
@@ -2149,7 +2131,6 @@ pub trait AgentApi: Send + Sync {
     }
     fn clipboard_settings(&self) -> ApiResult<ClipboardSettings>;
     fn set_clipboard_settings(&self, settings: PreferencePatch<ClipboardSettings>) -> ApiResult<()>;
-    fn send_clipboard_once(&self, device: DeviceKey) -> ApiResult<()>;
     /// 最近的同步记录（新的在前，最多 50 条）。
     fn clipboard_activity(&self) -> ApiResult<Vec<ClipActivity>>;
     fn clipboard_transfer(&self) -> ApiResult<Option<FileTransferStatus>>;
@@ -2502,9 +2483,6 @@ pub enum Request {
     SetClipboardSettings {
         settings: PreferencePatch<ClipboardSettings>,
     },
-    SendClipboardOnce {
-        device: DeviceKey,
-    },
     ClipboardActivity,
     ClipboardTransfer,
     FetchClipboardFiles,
@@ -2813,7 +2791,6 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
         R::OpenReceivedFiles => unit(api.open_received_files()),
         R::ClipboardSettings => api.clipboard_settings().map(Reply::ClipboardSettings),
         R::SetClipboardSettings { settings } => unit(api.set_clipboard_settings(settings)),
-        R::SendClipboardOnce { device } => unit(api.send_clipboard_once(device)),
         R::ClipboardActivity => api.clipboard_activity().map(Reply::ClipboardActivity),
         R::ClipboardTransfer => api.clipboard_transfer().map(Reply::FileTransfer),
         R::FetchClipboardFiles => unit(api.fetch_clipboard_files()),

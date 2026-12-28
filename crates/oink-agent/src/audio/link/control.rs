@@ -113,57 +113,20 @@ impl Owner {
     pub(super) fn apply(&mut self) {
         let gate = self.gate.clone();
         let _guard = lock(&gate);
-        if let Err(reason) = self.reconcile_locked() {
+        if let Err(reason) = self.apply_locked() {
             tracing::warn!(reason = reason.number(), "audio owner reconciliation failed");
-        }
-    }
-    pub(super) fn work_mode_changed(&mut self) -> Result<(), String> {
-        let gate = self.gate.clone();
-        let _guard = lock(&gate);
-        let result = self.reconcile_locked().and_then(|()| self.publish_observations());
-        self.publish(self.phase());
-        if self.private
-            && let Some(error) = &self.mute_cleanup_error
-        {
-            return Err(error.clone());
-        }
-        result.map_err(|reason| format!("audio mode change failed: {}", reason.number()))
-    }
-    fn reconcile_locked(&mut self) -> Result<(), Failure> {
-        let result = self.apply_locked();
-        if result.is_err() {
             // A persistence or baseline failure never authorizes a guessed exit.
             self.microphone.resolution = Resolution::Unknown;
             self.stop_microphone();
             self.transition(Resolution::Unknown);
         }
-        result
     }
     pub(super) fn apply_locked(&mut self) -> Result<(), Failure> {
-        let (active_group, saved, private) = {
+        let (active_group, saved) = {
             let config = lock(&self.store);
             let group = config.owner().active_group();
-            (group, group.map(|id| config.owner().claims(id)), private_audio(&config))
+            (group, group.map(|id| config.owner().claims(id)))
         };
-        // Close both media tables before fallible claims reconciliation. An
-        // unchanged exit claim is not evidence that old sessions may survive.
-        self.paused = self.group.applied().paused || private;
-        self.streams.pause_changed(self.paused || self.update_suspended);
-        if self.private != private {
-            self.private = private;
-            self.retire_output();
-            if private {
-                self.stop_microphone();
-                self.stop_source();
-                // The peer still sees a live input session. Refuse its active
-                // route so it can restore local playback and offer again when
-                // this exit publishes a fresh output binding.
-                for (peer, offer) in std::mem::take(&mut self.offers) {
-                    self.refuse_offer(peer, offer, Failure::OutputUnavailable);
-                }
-                self.retire_sessions();
-            }
-        }
         if active_group != self.active_group {
             self.transition(Resolution::Unknown);
             self.active_group = active_group;
@@ -184,7 +147,9 @@ impl Owner {
                 Claims::default()
             };
         }
+        self.paused = self.group.applied().paused;
         self.apply_microphone()?;
+        self.streams.pause_changed(self.paused || self.update_suspended);
         let Some(group) = self.active_group else {
             self.transition(Resolution::Unknown);
             return Ok(());
@@ -593,10 +558,7 @@ impl Owner {
     }
     pub(super) fn volume_key(&mut self, code: oink_foundation::input::KeyCode) {
         // Modified volume applies only to a currently forwarding source.
-        if self.private
-            || !self.settings.forwarding_enabled
-            || self.resolution.owner().is_none_or(|owner| owner == self.links.id())
-        {
+        if !self.settings.forwarding_enabled || self.resolution.owner().is_none_or(|owner| owner == self.links.id()) {
             return;
         }
         let mut settings = self.settings.clone();
@@ -637,7 +599,7 @@ impl Owner {
         }
     }
     pub(super) fn refresh_exit_binding(&mut self, force: bool) -> Result<(), Failure> {
-        if self.private || self.driver_change_active() {
+        if self.driver_change_active() {
             return Ok(());
         }
         if self.resolution.owner() != Some(self.links.id()) {
@@ -732,7 +694,7 @@ impl Owner {
     pub(super) fn current_volume_context(&self) -> Option<Arc<dto::AudioSessionContext>> {
         // This snapshot authorizes the focus router's physical volume keys,
         // independently of explicit exit-volume controls or media activity.
-        if self.private || !self.settings.forwarding_enabled {
+        if !self.settings.forwarding_enabled {
             return None;
         }
         let state = self.resolved_volume()?;
@@ -836,8 +798,7 @@ impl Owner {
         result
     }
     fn selected_output_missing(&self) -> bool {
-        !self.private
-            && self.resolution.owner() == Some(self.links.id())
+        self.resolution.owner() == Some(self.links.id())
             && self.devices.iter().any(|device| device.device == self.links.id())
             && self.bound_output.is_none()
     }

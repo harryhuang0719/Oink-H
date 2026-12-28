@@ -3,8 +3,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { OinkProvider, Toaster, toast } from 'oink-ui';
 import { agent } from '../api/store';
-import type { DiagnosticRecorderStatus, InputSettings, Overview } from '../api/types';
-import { transport } from '../api/transport';
+import type { DiagnosticRecorderStatus, Overview } from '../api/types';
 import { ApiFailure, api as backend, shell } from '../api/client';
 import type { AutoUnlockStatus } from '../api/client';
 import { setLanguage, tr } from '../i18n';
@@ -24,154 +23,8 @@ beforeAll(() => {
 afterEach(() => { toast.dismiss(); cleanup(); vi.restoreAllMocks(); agent.adopt('overview', null); agent.adopt('receivedFiles',null); agent.adopt('diagnostics', null); });
 const prefs = { prefs: DEFAULT_PREFS, set() {}, canEdit: () => true } as unknown as PrefsApi;
 const perms: Record<PermissionId, PermState> = { accessibility: 'granted', input: 'granted', network: 'not_required', files: 'granted', audio: 'granted' };
-const view = (platform: 'mac' | 'win' = 'mac', query = '', settings = prefs) => <OinkProvider defaultMotion="reduced"><SettingsPage open platform={platform} api={settings} capsIme={false} query={query} jump={null} onActive={() => {}} version="test" upgrade={{available:false,next:''}} perms={perms} onGrant={() => {}} onLog={() => {}} onAbout={() => {}} onBlocklist={() => {}}/><Toaster/></OinkProvider>;
+const view = (platform: 'mac' | 'win' = 'mac', query = '') => <OinkProvider defaultMotion="reduced"><SettingsPage open platform={platform} api={prefs} capsIme={false} query={query} jump={null} onActive={() => {}} version="test" upgrade={{available:false,next:''}} perms={perms} onGrant={() => {}} onLog={() => {}} onAbout={() => {}} onBlocklist={() => {}}/><Toaster/></OinkProvider>;
 const usage = (total: number) => ({ categories: [], total_bytes: total, incomplete: true });
-
-describe('clipboard work modes', () => {
-  const manual: PrefsApi = {...prefs,prefs:{...DEFAULT_PREFS,clipWorkMode:'manual'}};
-  const overview = {this_device:{id:'self'},sharing_enabled:true,pause:{paused:false,emergency:false}} as Overview;
-  const roster = (...names: string[]) => ({
-    cards: [
-      {device:'self',name:'Local',isSelf:true,connection:{kind:'self'}},
-      {device:'away',name:'Offline',isSelf:false,connection:{kind:'offline'}},
-      ...names.map(name=>({device:`id-${name}`,name,isSelf:false,connection:{kind:'online'}})),
-    ],
-  } as DeviceCardsView);
-  afterEach(() => {
-    cleanup();
-    agent.adopt('cards',null);
-    agent.adopt('input',null);
-    agent.adopt('clipboard',null);
-  });
-
-  it.each(['mac','win'] as const)('shows all three choices and retains the original switches in Private on %s',platform=>{
-    setLanguage('en');
-    const set=vi.fn();
-    const page=render(view(platform,'Clipboard',{...prefs,set}));
-    const row=page.container.querySelector<HTMLElement>('[data-item="clipWorkMode"]')!;
-    const choices=within(row).getAllByRole('radio');
-    expect(choices).toHaveLength(3);
-    fireEvent.click(within(row).getByRole('radio',{name:'Private'}));
-    expect(set).toHaveBeenCalledExactlyOnceWith('clipWorkMode','private');
-    page.rerender(view(platform,'Clipboard',{...prefs,prefs:{...DEFAULT_PREFS,clipWorkMode:'private',clipSend:false}}));
-    expect(row.textContent).toContain('Keyboard and mouse only');
-    expect(within(row).queryByRole('button',{name:'Send once'})).toBeNull();
-    for (const id of ['clipReceive','clipSend','clipDedupe']) {
-      const control = within(page.container.querySelector<HTMLElement>(`[data-item="${id}"]`)!).getByRole('switch') as HTMLInputElement;
-      expect(control.disabled).toBe(true);
-      expect(control.checked).toBe(id!=='clipSend');
-    }
-  });
-
-  it('requires a named online target, submits only its key once, and never retargets on disconnect',async()=>{
-    setLanguage('en');
-    agent.adopt('overview',overview);
-    agent.adopt('cards',roster('Desk','Laptop'));
-    const page=render(view('mac','Work mode',manual));
-    const send=page.getByRole('button',{name:'Send once'}) as HTMLButtonElement;
-    expect(send.disabled).toBe(true);
-    fireEvent.click(page.getByRole('combobox'));
-    expect(page.getAllByRole('option').map(option=>option.textContent)).toEqual(['Desk','Laptop']);
-    fireEvent.click(page.getByRole('option',{name:'Laptop'}));
-    expect(send.disabled).toBe(false);
-    // The app targets ES2023, before Promise.withResolvers.
-    let finish!: () => void;
-    const request = new Promise<null>(resolve=>{finish=()=>resolve(null);});
-    const call=vi.spyOn(transport,'call').mockReturnValue(request);
-    const info=vi.spyOn(toast,'info');
-    fireEvent.click(send);
-    fireEvent.click(send);
-    expect(call).toHaveBeenCalledExactlyOnceWith({method:'send_clipboard_once',params:{device:'id-Laptop'}});
-    expect(info).not.toHaveBeenCalled();
-    await act(async()=>{finish();await request;});
-    expect(info).toHaveBeenCalledWith({title:'Clipboard send request submitted'});
-    act(()=>agent.adopt('cards',roster('Desk')));
-    expect(page.getByText(tr('设备已离线'))).toBeTruthy();
-    expect(send.disabled).toBe(true);
-  });
-
-  it('does not submit during a mode change, pause, send override, or loss of the only peer',()=>{
-    setLanguage('en');
-    agent.adopt('overview',overview);
-    agent.adopt('cards',roster('Desk'));
-    agent.adopt('clipboard',{work_mode:'manual',text:true,rich_text:true,images:true,files:true,custom:true});
-    const send=vi.spyOn(backend,'sendClipboardOnce').mockResolvedValue(null);
-    const page=render(view('win','Work mode',{...manual,pending:true,prefs:{...manual.prefs,clipWorkMode:'private'}}));
-    const button=page.getByRole('button',{name:'Send once'}) as HTMLButtonElement;
-    expect(button.disabled).toBe(true);
-    expect(page.getByRole('combobox').textContent).toContain('Desk');
-    fireEvent.click(button);
-    page.rerender(view('win','Work mode',{...manual,prefs:{...manual.prefs,clipSend:false}}));
-    expect(button.disabled).toBe(true);
-    expect(page.getByText(tr('请开启剪贴板共享和发送'))).toBeTruthy();
-    act(()=>agent.adopt('overview',{...overview,pause:{...overview.pause,emergency:true}}));
-    page.rerender(view('win','Work mode',manual));
-    expect(button.disabled).toBe(true);
-    expect(page.getByText(tr('共享已暂停'))).toBeTruthy();
-    act(()=>{agent.adopt('overview',overview);agent.adopt('cards',roster('Other'));});
-    expect(button.disabled).toBe(true);
-    fireEvent.click(button);
-    expect(send).not.toHaveBeenCalled();
-  });
-
-  it('respects the card clipboard master and peer pause without hiding the selected peer',()=>{
-    setLanguage('en');
-    agent.adopt('overview',overview);
-    const cards=roster('Desk');
-    const self=cards.cards[0], peer=cards.cards[2];
-    self.status={clipboard:{configuredMode:'local',condition:'ready'}} as NonNullable<typeof self.status>;
-    agent.adopt('cards',cards);
-    const page=render(view('mac','Work mode',manual));
-    const send=page.getByRole('button',{name:'Send once'}) as HTMLButtonElement;
-    expect(send.disabled).toBe(true);
-    expect(page.getByText(tr('{0} 未共享剪贴板','Local'))).toBeTruthy();
-    act(()=>agent.adopt('cards',{...cards,cards:[{...self,status:null},{...peer,pause:{paused:true} as NonNullable<typeof peer.pause>}]}));
-    expect(page.getByText(tr('{0}，已暂停','Desk'))).toBeTruthy();
-    expect(page.getByRole('combobox').textContent).toContain('Desk');
-    expect(send.disabled).toBe(true);
-  });
-
-  it.each([['clipboard_protected','无法发送受保护的剪贴板内容'],['sensitive native detail','系统权限被拒绝']] as const)(
-    'shows a safe explanation for a rejected manual send (%s)',async(message,key)=>{
-      setLanguage('en');
-      agent.adopt('overview',overview);
-      agent.adopt('cards',roster('Desk'));
-      const error=new ApiFailure({code:'unavailable',message,problem:{code:'permission_denied',unknownCode:null,nativeCode:null,retryAfterMs:null}});
-      vi.spyOn(backend,'sendClipboardOnce').mockRejectedValue(error);
-      const danger=vi.spyOn(toast,'danger');
-      const page=render(view('mac','Work mode',manual));
-      const send=page.getByRole('button',{name:'Send once'}) as HTMLButtonElement;
-      await act(async()=>{fireEvent.click(send);});
-      expect(danger).toHaveBeenCalledWith({title:tr('无法发送剪贴板'),description:tr(key)});
-      expect(page.container.textContent).not.toContain(message);
-      expect(send.disabled).toBe(false);
-    });
-
-  it('lets an off shortcut be rebound but rejects a disabled assignment or the recovery chord',()=>{
-    setLanguage('en');
-    agent.adopt('input',{keyboard_release_keys:['Ctrl','Alt','U'],hotkeys:[
-      {action:'send_clipboard_once',keys:['Ctrl','Alt','C'],enabled:false},
-      {action:'open_window',keys:['Alt','Ctrl','A'],enabled:false},
-    ]} as InputSettings);
-    const set=vi.fn();
-    const page=render(view('win','Send current clipboard',{...prefs,set}));
-    const row=within(page.container.querySelector<HTMLElement>('[data-item="sc-send_clipboard_once"]')!);
-    const toggle=row.getByRole('switch') as HTMLInputElement;
-    expect(toggle.checked).toBe(false);
-    const recorder=row.getByRole('button');
-    for (const key of ['A','U','Z']) {
-      fireEvent.click(recorder);
-      fireEvent.keyDown(recorder,{key,code:`Key${key}`,ctrlKey:true,altKey:true});
-      if (key!=='Z') {
-        expect(set).not.toHaveBeenCalled();
-        expect(recorder.getAttribute('aria-invalid')).toBe('true');
-      }
-    }
-    expect(set).toHaveBeenCalledExactlyOnceWith('shortcuts',expect.objectContaining({send_clipboard_once:{on:false,keys:'Control+Alt+Z'}}));
-    fireEvent.click(toggle);
-    expect(set).toHaveBeenLastCalledWith('shortcuts',expect.objectContaining({send_clipboard_once:{on:true,keys:'Control+Alt+C'}}));
-  });
-});
 
 it.each(['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko', 'pt-BR'] as const)('shows cached files without an incomplete note or an open-folder button in %s', async language => {
   setLanguage(language);

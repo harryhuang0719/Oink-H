@@ -1883,7 +1883,7 @@ impl Router {
                 }
                 let mut disposition = self
                     .caps_event(code, pressed, ev.physical, now)
-                    .unwrap_or_else(|| self.local_key(code, pressed, ev.physical));
+                    .unwrap_or_else(|| self.local_key(code, pressed, now));
                 if disposition == Disposition::Pass && self.cfg.os == Os::MacOS {
                     let repeat = pressed && self.local_mapped.contains_key(&code);
                     let mapped = if pressed {
@@ -2278,13 +2278,7 @@ impl Router {
         (repeat, mask)
     }
 
-    // Simulated input may be forwarded, but must not authorize a clipboard send.
-    // Check the modifiers too: a physical key can follow a synthetic Ctrl or Alt.
-    fn shortcut_allowed(&self, action: &str, held: Mods, physical: bool) -> bool {
-        action != "send_clipboard_once" || (physical && Mods::held(self.physical_keys.iter().copied()) == held)
-    }
-
-    fn local_key(&mut self, code: KeyCode, pressed: bool, physical: bool) -> Disposition {
+    fn local_key(&mut self, code: KeyCode, pressed: bool, _now: Micros) -> Disposition {
         if pressed {
             if let Some(ts) = self.keys.get(&code) {
                 if self.cfg.capture_reports_key_repeat {
@@ -2308,13 +2302,14 @@ impl Router {
                 self.keys.insert(code, vec![Target::Dropped]);
                 return Disposition::Swallow;
             }
-            let held = Mods::held(self.keys.keys().copied());
             if let Some(action) = self
                 .hotkeys
-                .matching(code, held)
-                .filter(|action| *action != "pause_all" && self.shortcut_allowed(action, held, physical))
+                .matching(code, Mods::held(self.keys.keys().copied()))
+                .filter(|action| *action != "pause_all")
                 .filter(|action| {
-                    *action != "lock_remote_windows" || code != KeyCode::keyboard(0x0f) || held != Mods::META
+                    *action != "lock_remote_windows"
+                        || code != KeyCode::keyboard(0x0f)
+                        || Mods::held(self.keys.keys().copied()) != Mods::META
                 })
                 .filter(|action| *action != "lock_remote_windows" || self.windows_lock_target().is_some())
             {

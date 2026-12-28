@@ -113,7 +113,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(applied).unwrap(),
             json!({
-                "work_mode":"standard","receive":false,"send":true,"remove_ds_store":false,"dedupe":true,
+                "receive":false,"send":true,"remove_ds_store":false,"dedupe":true,
                 "text":true,"rich_text":true,"images":true,"files":true,"custom":true
             })
         );
@@ -131,33 +131,6 @@ mod tests {
         );
         let local = AgentConfig::load_from(dir.path()).unwrap().settings.clipboard.unwrap();
         assert_eq!(ClipboardSettings::from(local), applied);
-    }
-
-    #[test]
-    fn work_mode_is_local_and_preserves_explicit_channel_choices() {
-        use crate::api::ClipboardSettings;
-        use oink_clipboard::policy::WorkMode;
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = AgentConfig::load_from(dir.path()).unwrap();
-        let original_owner = config.owner().clone();
-        let mut settings: ClipboardSettings = serde_json::from_value(json!({"send":false})).unwrap();
-        assert_eq!(settings.work_mode, WorkMode::Standard);
-        for mode in [WorkMode::Private, WorkMode::Manual, WorkMode::Standard] {
-            let patch: PreferencePatch<ClipboardSettings> = serde_json::from_value(json!({"work_mode":mode})).unwrap();
-            settings = patch.apply(&settings).unwrap();
-            assert!(!settings.send && settings.receive);
-            config
-                .update_local(&json!({"clipboard":settings}), |s| s.clipboard = Some(settings.into()))
-                .unwrap();
-            config = AgentConfig::load_from(dir.path()).unwrap();
-            assert_eq!(config.settings.clipboard.unwrap().work_mode, mode);
-            assert_eq!(*config.owner(), original_owner);
-        }
-        for invalid in [json!("public"), json!(null)] {
-            let patch: PreferencePatch<ClipboardSettings> =
-                serde_json::from_value(json!({"work_mode":invalid})).unwrap();
-            assert!(patch.apply(&settings).is_err());
-        }
     }
 
     #[test]

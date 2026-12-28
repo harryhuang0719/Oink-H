@@ -58,7 +58,6 @@ pub struct ClipboardStreams {
     wake: std::sync::Arc<tokio::sync::Notify>,
     peers: HashMap<DeviceId, Peer>,
     paused: bool,
-    private: bool,
     low: Vec<InboundLow>,
     closed: Vec<(DeviceId, StreamId)>,
     offer: Option<dto::ClipboardOffer>,
@@ -79,7 +78,6 @@ impl ClipboardStreams {
             wake: Default::default(),
             peers: HashMap::new(),
             paused,
-            private: false,
             low: Vec::new(),
             closed: Vec::new(),
             offer: None,
@@ -94,23 +92,6 @@ impl ClipboardStreams {
         self.wake.clone()
     }
 
-    /// Pause deliberately retains an inbound offer for resume. Private mode
-    /// instead consumes and discards it, including any partial attachment.
-    pub(crate) fn set_private(&mut self, private: bool) {
-        if self.private == private {
-            return;
-        }
-        self.private = private;
-        self.assemblies = Default::default();
-        self.low.clear();
-        for state in self.peers.values_mut() {
-            state.received = None;
-            state.early_tail = None;
-            if let Some(rx) = &mut state.rx {
-                while let Ok(Some(_)) = rx.take() {}
-            }
-        }
-    }
     /// Replace current state before the next open; no historical message is retained.
     pub fn set_opening(&mut self, peer: DeviceId, messages: Vec<Message>) {
         assert!(messages.iter().all(Self::valid), "message belongs to another stream");
@@ -141,7 +122,7 @@ impl ClipboardStreams {
         let Some(state) = self.peers.get_mut(&peer) else {
             return;
         };
-        let allowed = state.supported && !self.paused && !self.private;
+        let allowed = state.supported && !self.paused;
         let step = state.machine.poll(allowed, state.wanted, now);
         self.step(peer, step, now);
     }
@@ -191,22 +172,10 @@ impl ClipboardStreams {
     }
 
     fn post(&mut self, peer: DeviceId, message: &Message, now: Instant) -> Result<(), PostError> {
-        self.post_if(peer, message, now, || true)
-    }
-    fn post_if(
-        &mut self,
-        peer: DeviceId,
-        message: &Message,
-        now: Instant,
-        current: impl FnOnce() -> bool,
-    ) -> Result<(), PostError> {
         if !Self::valid(message) {
             return Err(PostError::TooLarge);
         }
         let bytes = v1::frame::encode(message, v1::limits::RELIABLE_FRAME).map_err(|_| PostError::TooLarge)?;
-        if !current() {
-            return Err(PostError::Closed);
-        }
         let state = self.peers.get_mut(&peer).ok_or(PostError::Closed)?;
         let result = state.tx.as_ref().ok_or(PostError::Closed)?.post(bytes);
         let failure = match result {
@@ -247,31 +216,6 @@ impl ClipboardStreams {
         self.advance(peer, now);
         self.post(peer, message, now)
     }
-    /// Submit to the existing link only. Neither the reliable packet nor its
-    /// optional descriptor tail becomes opening state for retries or new peers.
-    pub(crate) fn send_once(
-        &mut self,
-        peer: DeviceId,
-        link: LinkId,
-        offer: dto::ClipboardOffer,
-        current: impl FnOnce() -> bool,
-    ) -> Result<(), PostError> {
-        if self.paused || self.private || self.peers.get(&peer).is_none_or(|p| p.link != link || !p.supported) {
-            return Err(PostError::Closed);
-        }
-        let (message, tail) = self.split_offer(offer)?;
-        if self.files.clipboard_link(peer) != Some(link) {
-            return Err(PostError::Closed);
-        }
-        self.peers.get_mut(&peer).unwrap().wanted = true;
-        let now = Instant::now();
-        self.advance(peer, now);
-        self.post_if(peer, &message, now, current)?;
-        if let Some(tail) = tail {
-            self.dispatch_tail(peer, tail);
-        }
-        Ok(())
-    }
     /// Call on queue wake and at the earliest `deadline`. Only this module is serviced.
     pub fn poll(&mut self, now: Instant) -> Vec<(DeviceId, Message)> {
         self.poll_with_delivery(now, true)
@@ -297,15 +241,12 @@ impl ClipboardStreams {
         }
         let peers: Vec<_> = self.peers.keys().copied().collect();
         let mut delivered = Vec::new();
-        for peer in peers {
+        for &peer in &peers {
             self.advance(peer, now);
             let mut invalid = None;
             let state = self.peers.get_mut(&peer).unwrap();
             if let Some(rx) = state.rx.as_mut() {
                 while let Ok(Some(bytes)) = rx.take() {
-                    if self.private {
-                        continue;
-                    }
                     let message = match decode_reliable(&self.links, peer, state.link, &bytes) {
                         Ok(message) if Self::valid(&message) => message,
                         _ => {
@@ -357,7 +298,7 @@ impl ClipboardStreams {
                 }
             }
         }
-        for peer in self.peers.keys().copied().collect::<Vec<_>>() {
+        for peer in peers {
             self.accept_early_tail(peer);
         }
         if deliver {
@@ -382,6 +323,9 @@ impl ClipboardStreams {
 
     pub fn inbound_id(&self, peer: DeviceId) -> Option<StreamId> {
         self.peers.get(&peer)?.rx.as_ref().map(RecvStream::id)
+    }
+    pub(crate) fn has_peers(&self) -> bool {
+        !self.peers.is_empty()
     }
     pub fn deadline(&self) -> Option<Instant> {
         self.peers
@@ -512,8 +456,7 @@ impl StreamModule for ClipboardStreams {
     }
     fn inbound_low(&mut self, mut operation: InboundLow) {
         let peer = operation.stream.peer();
-        if self.private
-            || operation.stream.kind() != StreamKind::Clipboard
+        if operation.stream.kind() != StreamKind::Clipboard
             || !self.peers.get(&peer).is_some_and(|p| p.link == operation.stream.link())
         {
             operation.stream.cancel();
@@ -684,7 +627,11 @@ impl ClipboardStreams {
             }
             return;
         };
-        let Ok((message, tail)) = self.split_offer(offer) else {
+        self.next_attachment = self
+            .next_attachment
+            .checked_add(1)
+            .expect("attachment identity exhausted");
+        let Ok((message, tail)) = crate::attachment::split(self.next_attachment, Message::ClipboardOffer(offer)) else {
             return;
         };
         if let Some(state) = self.peers.get_mut(&peer) {
@@ -696,20 +643,11 @@ impl ClipboardStreams {
             state.wanted = true;
         }
     }
-    fn split_offer(&mut self, offer: dto::ClipboardOffer) -> Result<(Message, Option<Message>), PostError> {
-        self.next_attachment = self
-            .next_attachment
-            .checked_add(1)
-            .expect("attachment identity exhausted");
-        crate::attachment::split(self.next_attachment, Message::ClipboardOffer(offer)).map_err(|_| PostError::TooLarge)
-    }
     fn send_tail(&mut self, peer: DeviceId) {
-        if let Some(message) = self.peers.get(&peer).and_then(|state| state.tail.clone()) {
-            self.dispatch_tail(peer, message);
-        }
-    }
-    fn dispatch_tail(&mut self, peer: DeviceId, message: Message) {
         let Some(state) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        let Some(message) = state.tail.clone() else {
             return;
         };
         if self.paused || state.tx.is_none() {

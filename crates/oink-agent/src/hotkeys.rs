@@ -8,7 +8,7 @@ use oink_foundation::DeviceId;
 use oink_routing::{Chord, HotkeyBinding};
 use std::collections::BTreeMap;
 
-use crate::api::{AgentApi, ApiEvent, ClipboardShortcut, Hotkey, HotkeyAction};
+use crate::api::{AgentApi, ApiEvent, Hotkey, HotkeyAction};
 use crate::node::Node;
 
 /// Missing configuration uses defaults; saved overrides retain their exact list.
@@ -55,20 +55,14 @@ pub(crate) fn effective(saved: Option<Vec<Hotkey>>, slots: &BTreeMap<DeviceId, O
         HotkeyAction::ToggleMicrophoneMute,
         HotkeyAction::LockRemoteWindows,
         HotkeyAction::MovePointerNext,
-        HotkeyAction::SendClipboardOnce,
     ] {
         if !saved.iter().any(|h| h.action == action) {
-            let mut default = crate::agent_api::default_hotkeys()
-                .into_iter()
-                .find(|h| h.action == action)
-                .unwrap();
-            if action == HotkeyAction::SendClipboardOnce
-                && let Ok(chord) = Chord::parse(&default.keys)
-                && saved.iter().any(|h| Chord::parse(&h.keys).ok() == Some(chord))
-            {
-                default.keys.clear();
-            }
-            saved.push(default);
+            saved.push(
+                crate::agent_api::default_hotkeys()
+                    .into_iter()
+                    .find(|h| h.action == action)
+                    .unwrap(),
+            );
         }
     }
     let mut list: Vec<_> = saved
@@ -294,29 +288,14 @@ impl Node {
     /// 把快捷键交给路由（启动时、设置变化时），立即生效。
     pub(crate) fn apply_hotkeys(&self, list: &[Hotkey]) {
         if let Ok(input) = self.input_thread() {
-            // Keep the user's binding visible in settings without swallowing
-            // the application's shortcut outside manual mode.
-            let mut list = std::borrow::Cow::Borrowed(list);
-            if list
-                .iter()
-                .any(|h| h.action == HotkeyAction::SendClipboardOnce && h.enabled)
-            {
-                let clipboard = crate::node::lock(&self.inner.config)
-                    .settings
-                    .clipboard
-                    .unwrap_or_default();
-                if clipboard.work_mode != oink_clipboard::policy::WorkMode::Manual || !clipboard.send {
-                    list.to_mut().retain(|h| h.action != HotkeyAction::SendClipboardOnce);
-                }
-            }
             let mut applied = crate::node::lock(&self.inner.applied_hotkeys);
-            if applied.as_deref() == Some(list.as_ref()) {
+            if applied.as_deref() == Some(list) {
                 return;
             }
-            let b = bindings(&list);
+            let b = bindings(list);
             tracing::debug!(count = b.len(), "hotkeys applied");
             input.send(crate::threads::input::InputCommand::Hotkeys(b));
-            *applied = Some(list.into_owned());
+            *applied = Some(list.to_vec());
         }
     }
 
@@ -334,34 +313,6 @@ impl Node {
             .collect::<Vec<_>>();
         let current = status.group_focus.holder.unwrap_or(self.id());
         next_device(&online, &config.applied().device_order, current)
-    }
-
-    fn clipboard_shortcut(&self) {
-        let (Ok(group), Some(clipboard)) = (self.link_config(), self.clipboard()) else {
-            self.emit(ApiEvent::ClipboardShortcut(ClipboardShortcut::Unavailable));
-            return;
-        };
-        let members = group.members();
-        let mut peers = members.members.iter().filter(|m| !m.is_self && m.online);
-        let Some(peer) = peers.next() else {
-            self.emit(ApiEvent::ClipboardShortcut(ClipboardShortcut::Unavailable));
-            return;
-        };
-        // Never pick the first, most recent, or currently focused computer.
-        if peers.next().is_some() {
-            self.emit(ApiEvent::ClipboardShortcut(ClipboardShortcut::ChooseDevice));
-            return;
-        }
-        let target = peer.device;
-        let node = self.clone();
-        let clipboard = clipboard.clone();
-        self.inner.rt.spawn(async move {
-            let outcome = match clipboard.send_once(target).await {
-                Ok(()) => ClipboardShortcut::Submitted,
-                Err(_) => ClipboardShortcut::Unavailable,
-            };
-            node.emit(ApiEvent::ClipboardShortcut(outcome));
-        });
     }
 
     fn toggle_shared_microphone_mute(&self) -> crate::api::ApiResult<()> {
@@ -493,10 +444,6 @@ impl Node {
                     self.emit(ApiEvent::ShowWindow);
                     Ok(())
                 }
-            }
-            HotkeyAction::SendClipboardOnce => {
-                self.clipboard_shortcut();
-                Ok(())
             }
             HotkeyAction::ToggleMicrophoneMute => self.toggle_shared_microphone_mute(),
             HotkeyAction::ToggleGameMode => {
@@ -712,23 +659,6 @@ mod tests {
     }
 
     #[test]
-    fn manual_send_does_not_take_over_an_existing_chord() {
-        let saved = hk(HotkeyAction::OpenWindow, &["Alt", "Ctrl", "C"], true);
-        let effective = effective(Some(vec![saved.clone()]), &BTreeMap::new());
-        let send = effective
-            .iter()
-            .find(|h| h.action == HotkeyAction::SendClipboardOnce)
-            .unwrap();
-        assert!(!send.enabled && send.keys.is_empty());
-        assert!(effective.contains(&saved));
-        assert!(
-            !bindings(&effective)
-                .iter()
-                .any(|binding| binding.action == send.action.as_str())
-        );
-    }
-
-    #[test]
     fn microphone_hotkey_defaults_off_and_preserves_saved_choices() {
         let action = HotkeyAction::ToggleMicrophoneMute;
         for saved in [None, Some(vec![])] {
@@ -807,10 +737,7 @@ mod tests {
                 .filter(|h| {
                     !matches!(
                         h.action,
-                        HotkeyAction::ToggleMicrophoneMute
-                            | HotkeyAction::OpenWindow
-                            | HotkeyAction::MovePointerNext
-                            | HotkeyAction::SendClipboardOnce
+                        HotkeyAction::ToggleMicrophoneMute | HotkeyAction::OpenWindow | HotkeyAction::MovePointerNext
                     )
                 })
                 .all(|h| h.enabled)

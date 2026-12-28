@@ -92,8 +92,6 @@ mark.setp__hit { background: var(--ok-accent-tint); color: inherit; border-radiu
 .setp__sc-err { display: inline-flex; align-items: center; vertical-align: top; gap: 4px; color: var(--ok-danger-text); }
 .setp__sc-err .ok-icon { width: 14px; height: 14px; flex: none; }
 .setp__btns { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-.setp__clip-send { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ok-s-2); }
-.setp__clip-send > :first-child { flex: 1 1 12rem; min-width: 0; }
 .setp__size { margin-right: 4px; font: 400 13px/1 var(--ok-font); font-variant-numeric: tabular-nums; color: var(--ok-text-2); white-space: nowrap; }
 .setp__device-name.ok-input { width: 220px; }
 /* About as wide as the page's selects. */

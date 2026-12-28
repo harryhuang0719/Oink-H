@@ -74,7 +74,7 @@ impl DndGlue {
         let DndCmd::Begin { grant, id, epoch, .. } = command else {
             return false;
         };
-        if self.files.paused() || !grant.begin_current() {
+        if !grant.begin_current() {
             return false;
         }
         {

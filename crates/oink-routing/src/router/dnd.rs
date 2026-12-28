@@ -4190,11 +4190,11 @@ mod connection_tests {
         assert!(r.dnd_escape(r.me()), "Esc must not reach the still-held native source");
         r.holder = peer;
         assert_eq!(
-            r.local_key(oink_foundation::input::KeyCode::ESCAPE, true, true),
+            r.local_key(oink_foundation::input::KeyCode::ESCAPE, true, 6),
             oink_foundation::input::Disposition::Swallow,
             "the input device must consume Esc even while focus is remote"
         );
-        r.local_key(oink_foundation::input::KeyCode::ESCAPE, false, true);
+        r.local_key(oink_foundation::input::KeyCode::ESCAPE, false, 7);
         r.cancel_dnd();
         r.dnd_local_press();
         assert_eq!(r.dnd.sources[&offer].phase, source::Phase::Released);

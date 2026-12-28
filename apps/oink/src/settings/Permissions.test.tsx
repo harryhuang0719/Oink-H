@@ -449,7 +449,7 @@ it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('removes format toggles an
       const {container,unmount}=render(view(initial,'',vi.fn(),undefined,platform,settings));
       const section = sectionsFor(platform).find(section=>section.id==='clipboard')!;
       expect(section.items.map(item=>item.id)).toEqual([
-        'clipWorkMode','clipReceive','clipSend','clipDedupe','receivedFiles','receivedCleanup','cache',
+        'clipReceive','clipSend','clipDedupe','receivedFiles','receivedCleanup','cache',
         ...(platform==='mac'?['removeDsStore']:[]),
       ]);
       for (const key of ['clipText','clipRich','clipImage','clipFiles','clipPrivate']) {

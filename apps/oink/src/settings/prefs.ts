@@ -1,5 +1,4 @@
 import type { Platform } from '../window/DesktopWindow';
-import type { WorkMode } from '../api/types';
 import { DEFAULT_SHORTCUTS } from './Shortcuts';
 import type { ShortcutId, ShortcutPref } from './Shortcuts';
 export type MacKey = 'control' | 'option' | 'command' | 'shift' | 'caps';
@@ -62,7 +61,6 @@ export interface Prefs {
     syncUnlock: boolean;
     syncLock: boolean;
     pointerTrail: 'never' | 'circle' | 'always';
-    clipWorkMode: WorkMode;
     clipReceive: boolean;
     clipSend: boolean;
     clipDedupe: boolean;
@@ -105,7 +103,6 @@ export const DEFAULT_PREFS: Prefs = {
     syncUnlock: false,
     syncLock: false,
     pointerTrail: 'circle',
-    clipWorkMode: 'standard',
     clipReceive: true,
     clipSend: true,
     clipDedupe: true,

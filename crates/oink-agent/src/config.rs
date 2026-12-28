@@ -1028,18 +1028,32 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_work_mode_never_enables_automatic_sharing() {
-        let mut reader = read::Reader::default();
-        let settings = reader.settings(serde_json::json!({"clipboard":{"work_mode":"future","receive":false}}));
-        let clip = settings.clipboard.unwrap();
-        assert_eq!(clip.work_mode, oink_clipboard::policy::WorkMode::Private);
-        assert!(!clip.receive);
-        assert!(
-            reader
-                .issues
-                .iter()
-                .any(|issue| issue.path == "settings.clipboard.work_mode")
-        );
+    fn universal_sharing_retires_mode_and_shortcut_but_preserves_channels_and_device_options() {
+        for mode in ["standard", "private", "manual"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = AgentConfig::load_from(dir.path()).unwrap();
+            config.save().unwrap();
+            let mut raw = stored(dir.path());
+            let previous = raw["device_options_cbor"].clone();
+            let pause = serde_json::json!({"action":"toggle_sharing","keys":["Ctrl","Alt","P"],"enabled":true});
+            raw["local"]["clipboard"] = serde_json::json!({"work_mode":mode,"receive":false,"dedupe":false});
+            raw["local"]["hotkeys"] = serde_json::json!([
+                {"action":"send_clipboard_once","keys":["Ctrl","Alt","C"],"enabled":true}, pause
+            ]);
+            std::fs::write(config.settings_path(), serde_json::to_vec(&raw).unwrap()).unwrap();
+
+            let loaded = AgentConfig::load_from(dir.path()).unwrap();
+            assert!(loaded.settings_issues.is_empty());
+            let clipboard = loaded.settings.clipboard.unwrap();
+            assert!(clipboard.send && !clipboard.receive && !clipboard.dedupe);
+            let after = stored(dir.path());
+            assert_eq!(after["device_options_cbor"], previous);
+            assert_eq!(after["local"]["hotkeys"], serde_json::json!([pause]));
+            assert_eq!(
+                after["local"]["clipboard"],
+                serde_json::json!({"receive":false,"dedupe":false})
+            );
+        }
     }
 
     #[test]
@@ -1224,7 +1238,6 @@ mod tests {
                     crate::api::HotkeyAction::ToggleMicrophoneMute
                         | crate::api::HotkeyAction::OpenWindow
                         | crate::api::HotkeyAction::MovePointerNext
-                        | crate::api::HotkeyAction::SendClipboardOnce
                 )
         }));
         assert!(s.show_status_icon);

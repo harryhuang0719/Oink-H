@@ -102,7 +102,7 @@ pub(crate) fn forward(app: &AppHandle, event: &ApiEvent) {
     let demand = app.state::<Demand>();
     let mut delivery = demand.delivery.lock().unwrap();
     if matches!(event, ApiEvent::DeviceCards(_)) {
-        delivery.snapshot(Arc::new(event.clone()));
+        delivery.snapshot(|| Arc::new(event.clone()));
     }
     for label in app.webview_windows().keys() {
         if !delivery.visible(label)

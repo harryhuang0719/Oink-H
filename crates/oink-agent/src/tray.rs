@@ -62,14 +62,16 @@ pub struct TrayPresentation {
 
 impl TrayPresentation {
     pub fn update(&mut self, view: &DeviceCardsView) -> bool {
-        if self
-            .version
-            .as_ref()
-            .is_some_and(|(stream, revision)| stream == &view.stream && *revision >= view.revision.0)
+        if let Some((stream, revision)) = &mut self.version
+            && *stream == view.stream
         {
-            return false;
+            if *revision >= view.revision.0 {
+                return false;
+            }
+            *revision = view.revision.0;
+        } else {
+            self.version = Some((view.stream.clone(), view.revision.0));
         }
-        self.version = Some((view.stream.clone(), view.revision.0));
         let next = TrayLook::of_cards(view);
         let changed = next != self.look;
         self.look = next;

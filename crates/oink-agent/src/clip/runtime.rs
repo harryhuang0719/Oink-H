@@ -52,11 +52,9 @@ pub(crate) fn start_link_runtime(
     // device. Recovery must use the same durable token service locally: there
     // is deliberately no network peer/connection to ourselves. Transient Drop
     // authorization still belongs to DndFiles::local, not to this adapter.
-    let active = enabled && !paused && settings.work_mode != WorkMode::Private;
-    links.pause_changed(!active);
+    links.pause_changed(!enabled || paused);
     links.set_local_source(node.id(), native.clone());
     let shared = Arc::new(Shared {
-        backend: Arc::downgrade(&backend),
         _native_connection: node
             .native_services_enabled()
             .then(|| content::linked::native_connector().connect(links.clone(), tokio::runtime::Handle::current())),
@@ -64,8 +62,8 @@ pub(crate) fn start_link_runtime(
         native_target: Mutex::default(),
         links,
         settings: Mutex::new(settings),
-        policy: oink_clipboard::policy::SharingPolicy::new(active && settings.send),
-        receive_policy: oink_clipboard::policy::SharingPolicy::new(active && settings.receive),
+        policy: oink_clipboard::policy::SharingPolicy::new(enabled && !paused && settings.send),
+        receive_policy: oink_clipboard::policy::SharingPolicy::new(enabled && !paused && settings.receive),
         enabled: AtomicBool::new(enabled),
         paused: AtomicBool::new(paused),
         changes: Mutex::default(),
@@ -86,7 +84,7 @@ pub(crate) fn start_link_runtime(
             let _ = notify.send(Input::LocalChange(backend.change_count()));
         }
     }))?;
-    backend.set_watch_paused(!active)?;
+    backend.set_watch_paused(!enabled || paused)?;
     let weak = Arc::downgrade(&node.inner);
     let weak2 = weak.clone();
     let weak3 = weak.clone();
@@ -97,7 +95,6 @@ pub(crate) fn start_link_runtime(
         clock,
         fault: None,
         native_source: None,
-        configured: 0,
         capture: None,
         capture_again: false,
         backend,
@@ -174,10 +171,9 @@ impl Task {
             backend.initialize_store(data);
         })
         .await;
-        self.streams
-            .set_private(handle.settings().work_mode == WorkMode::Private);
         self.streams.pause_changed(!self.active());
         self.capture();
+        let mut configured = 0;
         let mut published = None;
         loop {
             let observation = (
@@ -201,13 +197,18 @@ impl Task {
                 .streams
                 .deadline()
                 .into_iter()
-                .chain(self.automatic().then(|| self.ordering.deadline()).flatten())
-                .min()
-                .unwrap_or(Instant::now() + Duration::from_millis(500));
+                .chain(self.sending().then(|| self.ordering.deadline()).flatten())
+                .min();
+            // With no streams or outstanding publication there is nothing to
+            // maintain. Link, pasteboard, configuration and stop events still wake us.
+            let maintain = self.streams.has_peers() || published != Some(observation);
             tokio::select! {
                 _=stop.changed()=>break,
                 _=wake.notified()=>{},
-                _=tokio::time::sleep_until(deadline.into())=>{},
+                _=async {
+                    let at = deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(500));
+                    tokio::time::sleep_until(at.into()).await;
+                }, if deadline.is_some() || maintain => {},
                 _=serving.join_next(),if !serving.is_empty()=>{},
                 _=maintaining.join_next(),if !maintaining.is_empty()=>{},
                 _=&mut expiry=>{},
@@ -226,7 +227,6 @@ impl Task {
                     Some(ModuleEvent::PathChanged{..})=>{},None=>break,
                 },
                 command=commands.recv()=>match command {
-                    Some(Input::SendOnce(send))=>self.send_once(send),
                     Some(Input::Captured(before,result,key,identity))=>{
                         oink_clipboard::copy_diagnostics::capture_handoff(
                             oink_clipboard::copy_diagnostics::Stage::CapturedReceived, before, 0, 0,
@@ -241,23 +241,15 @@ impl Task {
                         self.observe(count);
                         probe = true;
                     },
-                    Some(Input::Reconfigure { generation, private }) => {
-                        // Even a superseded trip through Private must discard
-                        // previously buffered inbound offers and file readers.
-                        serving.abort_all();
-                        if generation == self.shared.generation.load(Ordering::Acquire) {
-                            self.configured = generation;
-                            self.streams.set_private(private);
-                            self.reconfigure();
-                            if !self.active() && let Some(store) = &grants {
-                                // No watch while paused. End this clipboard owner
-                                // now; independent Drop deadlines remain armed.
-                                if let Err(error) = store.observe_clipboard(None) {
-                                    tracing::warn!(kind=?error.kind(), "source clipboard release failed");
-                                }
+                    Some(Input::Reconfigure(generation))=>if generation == self.shared.generation.load(Ordering::Acquire) {
+                        self.reconfigure();
+                        configured = generation;
+                        if !self.active() && let Some(store) = &grants {
+                            // No watch while paused. End this clipboard owner
+                            // now; independent Drop deadlines remain armed.
+                            if let Err(error) = store.observe_clipboard(None) {
+                                tracing::warn!(kind=?error.kind(), "source clipboard release failed");
                             }
-                        } else if private {
-                            self.streams.set_private(true);
                         }
                     },
                     Some(Input::FetchFiles)=>self.fetch(),
@@ -297,17 +289,8 @@ impl Task {
             // resume capture. Then, while the worker runs, Ordering has no
             // quiet-window deadline to keep a competing write from overwriting
             // the source we are about to announce. Both commands wake this loop.
-            let configured = self.configured == self.shared.generation.load(Ordering::Acquire);
-            if !configured {
-                // A wake or link notification can beat the policy command.
-                // Don't let a deferred stream retry post an old opening state.
-                self.streams.set_offer(None);
-            }
-            let ready = configured
-                && self.capture.as_ref().is_none_or(|capture| {
-                    capture.generation != self.configured
-                        || capture.manual.as_ref().is_some_and(|s| s.reply.is_closed())
-                });
+            let ready = configured == self.shared.generation.load(Ordering::Acquire)
+                && (self.capture.is_none() || !self.sending());
             let messages = self.streams.poll_with_delivery(Instant::now(), ready);
             for (peer, message) in messages {
                 let Message::ClipboardOffer(offer) = message else {
@@ -345,7 +328,7 @@ impl Task {
                     handle.serve_link(operation).await;
                 });
             }
-            if self.automatic() && self.ordering.capture_due(Instant::now()) {
+            if self.sending() && self.ordering.capture_due(Instant::now()) {
                 self.capture();
             }
         }
@@ -354,7 +337,7 @@ impl Task {
             remote.cancel();
         }
         if let Some(capture) = self.capture.take() {
-            capture.worker.abort();
+            capture.abort();
         }
         self.shared.native.cancel_all();
         self.shared.links.cancel_all();
@@ -365,34 +348,6 @@ impl Task {
     }
 }
 impl ClipHandle {
-    fn may_serve(&self, kind: StreamKind, peer: DeviceId, message: &ContentMsg) -> bool {
-        if kind == StreamKind::Dnd {
-            return self.settings().work_mode == WorkMode::Standard;
-        }
-        let sharing = self.shared.changes.lock().unwrap();
-        if kind != StreamKind::Clipboard || !self.shared.policy.enabled() {
-            return false;
-        }
-        match self.settings().work_mode {
-            WorkMode::Private => false,
-            WorkMode::Standard => true,
-            WorkMode::Manual => {
-                // The durable file token remains receiver-bound by Registry.
-                // Check its offer here too, before dispatch to that service.
-                let offer = match message {
-                    ContentMsg::TargetStored { delivery, .. } | ContentMsg::Failed { delivery, .. } => delivery.offer,
-                    ContentMsg::CloudLinkList { offer, .. }
-                    | ContentMsg::CloudLinkSelect { offer, .. }
-                    | ContentMsg::CloudLinkRead { offer, .. } => *offer,
-                    _ => match message.request() {
-                        Some((offer, Demand::Clipboard)) => offer,
-                        _ => return false,
-                    },
-                };
-                sharing.manual_offer == Some((offer, peer))
-            }
-        }
-    }
     pub(crate) async fn serve_link(&self, mut operation: InboundLow) {
         let Some(_activity) =
             oink_foundation::maintenance::process().enter(oink_foundation::maintenance::ActivityKind::FileTransfer)
@@ -411,10 +366,6 @@ impl ClipHandle {
             operation.stream.cancel();
             return;
         };
-        if !self.may_serve(kind, peer, &message) {
-            operation.stream.cancel();
-            return;
-        }
         let (offer, representation) = match &message {
             ContentMsg::ReadRepresentation {
                 offer, representation, ..
@@ -442,7 +393,9 @@ impl ClipHandle {
                 let persistent = request.persistent_request();
                 let registry = match kind {
                     StreamKind::Clipboard
-                        if persistent || request.request().is_some_and(|(_, demand)| demand == Demand::Clipboard) =>
+                        if self.shared.policy.enabled()
+                            && (persistent
+                                || request.request().is_some_and(|(_, demand)| demand == Demand::Clipboard)) =>
                     {
                         self.shared.native.clone()
                     }

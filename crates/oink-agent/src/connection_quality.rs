@@ -29,7 +29,14 @@ impl History {
             self.metadata.insert(peer, (name, path));
             current.push(peer);
             let samples = self.peers.entry(peer).or_default();
-            samples.retain(|s| at_ms.saturating_sub(s.at_ms) < WINDOW_MS);
+            // Samples are appended in source-clock order. Only the expired
+            // prefix can fall outside the window, even after a long sleep.
+            while samples
+                .front()
+                .is_some_and(|s| at_ms.saturating_sub(s.at_ms) >= WINDOW_MS)
+            {
+                samples.pop_front();
+            }
             if samples.len() >= SLOTS {
                 samples.pop_front();
             }
@@ -171,6 +178,20 @@ mod tests {
         assert_eq!(ipc["p90_ms"], 1500.);
         assert!(ipc.get("average_jitter_ms").is_none());
         assert!(ipc.get("max_jitter_ms").is_none());
+    }
+
+    #[test]
+    fn long_sleep_expires_the_entire_old_window_before_the_next_sample() {
+        let mut history = History::default();
+        let id = DeviceId([1; 32]);
+        for at in [0, 1_000, 2_000, WINDOW_MS + 2_000] {
+            history.record(at, [(id, "PC".into(), LinkKind::Direct, Some(at as f64))]);
+        }
+        assert_eq!(history.peers[&id].len(), 1);
+        assert_eq!(
+            history.view(WINDOW_MS + 2_000).peers[0].current_ms,
+            Some((WINDOW_MS + 2_000) as f64)
+        );
     }
 
     #[test]

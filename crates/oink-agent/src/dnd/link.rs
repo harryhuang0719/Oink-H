@@ -22,7 +22,6 @@ pub(crate) struct Handle {
     pub(super) files: Arc<crate::streams::clipboard::files::FileLinks>,
 }
 enum Command {
-    WorkModeChanged(crate::threads::input::OwnerApplyReply),
     Preview {
         peer: DeviceId,
         stream: StreamId,
@@ -88,32 +87,6 @@ struct Pending {
     key: oink_routing::dnd::DragKey,
     revision: u64,
 }
-pub(super) fn drag_allowed(node: &Node) -> bool {
-    let settings = crate::node::lock(&node.inner.config).settings.clipboard;
-    settings.unwrap_or_default().work_mode == oink_clipboard::policy::WorkMode::Standard
-}
-
-pub(crate) fn work_mode_changed(node: &Node) -> crate::api::ApiResult<()> {
-    use crate::api::ApiError;
-    let Some(dnd) = node.inner.dnd.get() else {
-        return Ok(());
-    };
-    let (reply, wait) = std::sync::mpsc::sync_channel(1);
-    dnd.send
-        .send(Command::WorkModeChanged(reply))
-        .map_err(|_| ApiError::Unavailable {
-            message: "drag owner unavailable".into(),
-        })?;
-    wait.recv_timeout(Duration::from_secs(15))
-        .map_err(|error| ApiError::Unavailable {
-            message: format!("drag mode change: {error}"),
-        })?
-        .map(|_| ())
-        .map_err(|reason| ApiError::Internal {
-            message: format!("drag mode change failed: {}", reason.number()),
-        })
-}
-
 pub(crate) fn start_link_runtime(
     node: Node,
     mut port: ModulePort,
@@ -123,9 +96,7 @@ pub(crate) fn start_link_runtime(
     let input = node.input_thread()?;
     let files = crate::streams::clipboard::files::FileLinks::new(links.clone(), StreamKind::Dnd);
     files.set_log_config(group.clone());
-    let mut allowed = drag_allowed(&node);
-    files.pause_changed(group.applied().paused || !allowed);
-    input.send(InputCommand::DndAllowed(allowed));
+    files.pause_changed(group.applied().paused);
     let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
     let handle = Handle {
         send,
@@ -135,7 +106,6 @@ pub(crate) fn start_link_runtime(
     let shared = handle.clone();
     let task = tokio::spawn(async move {
         let mut streams = DndStreams::new(links.clone(), group.clone());
-        streams.pause_changed(group.applied().paused || !allowed);
         let mut assemblies = Assemblies::default();
         let mut outgoing = HashMap::<(DeviceId, u64), Pending>::new();
         let mut pending = HashMap::<(DeviceId, u64), Pending>::new();
@@ -144,8 +114,6 @@ pub(crate) fn start_link_runtime(
         let mut changes = group.subscribe();
         let mut stop = node.stop_receiver();
         loop {
-            let mut reconfigure = false;
-            let mut reply = None;
             tokio::select! {
                 _=stop.changed()=>break,
                 _=input.status_changed()=>{},
@@ -161,12 +129,21 @@ pub(crate) fn start_link_runtime(
                     Some(ModuleEvent::PathChanged{..})=>{},None=>break,
                 },
                 change=changes.next()=>match change{
-                    Some(ConfigChange::State{..})=>reconfigure=true,
-                    Some(_)=>{},None=>break,
+                    Some(ConfigChange::State{..})=>{
+                        let paused=group.applied().paused;streams.pause_changed(paused);files.pause_changed(paused);
+                        if paused{pending.clear();outgoing.clear();files.cancel_all();}
+                        if let Some(glue)=shared.glue.lock().unwrap().as_ref(){
+                            glue.files.set_paused(paused);
+                            if paused {
+                                glue.cancel_targets();
+                                // The router may already be idle after failed source cleanup.
+                                // Local sharing-off must also retire an orphan native catcher.
+                                glue.backend.unprobe();
+                            }
+                        }
+                    },Some(_)=>{},None=>break,
                 },
                 command=receive.recv()=>match command{
-                    Some(Command::WorkModeChanged(done))=>{reconfigure=true;reply=Some(done);},
-                    Some(_) if !allowed=>{},
                     Some(Command::Preview{peer,stream,message})=>{
                         if let Ok(message)=wire::encode(&message){ let _=shared.send.send(Command::Low{peer,stream,message}); }
                     },
@@ -184,38 +161,6 @@ pub(crate) fn start_link_runtime(
                         }
                     },None=>break,
                 },
-            }
-            if reconfigure {
-                // Read on the owner, not the IPC caller: concurrent patches can
-                // have committed in a different order than their notifications.
-                allowed = drag_allowed(&node);
-                let paused = group.applied().paused || !allowed;
-                streams.pause_changed(paused);
-                files.pause_changed(paused);
-                input.send(InputCommand::DndAllowed(allowed));
-                if paused {
-                    pending.clear();
-                    outgoing.clear();
-                    assemblies = Assemblies::default();
-                    files.cancel_all();
-                }
-                if let Some(glue) = shared.glue.lock().unwrap().as_ref() {
-                    glue.files.set_paused(paused);
-                    if paused {
-                        glue.cancel_targets();
-                        // A failed native source cleanup can outlive the router.
-                        glue.backend.unprobe();
-                    }
-                }
-                if !allowed {
-                    // Unlike ordinary pause, a restricted mode also revokes
-                    // inbound durable reads that outlived their I0 drag.
-                    jobs.abort_all();
-                    while jobs.join_next().await.is_some() {}
-                }
-                if let Some(reply) = reply {
-                    input.send(InputCommand::DndPolicyFence(reply));
-                }
             }
             let status = input.status();
             for peer in &status.peers {
@@ -253,10 +198,6 @@ pub(crate) fn start_link_runtime(
                 }
             }
             for mut operation in streams.take_low() {
-                if !allowed {
-                    operation.stream.cancel();
-                    continue;
-                }
                 let peer = operation.stream.peer();
                 // File content is authorized by the source's retained offer and
                 // holder generation in serve_link. It can outlive an I0 pair or

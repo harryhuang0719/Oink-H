@@ -1,8 +1,8 @@
 # Oink-H privacy notice
 
-Work modes are local settings. In Manual, the clipboard does not automatically send new copies, but other devices may still send to you. An explicit send offers the current clipboard to the selected peer. Use it only for content you intend to share: not every sensitive item is marked as such by its source app. Other clipboard utilities can also transfer data independently.
+Sharing follows the individual controls on each device. When clipboard sharing and sending are enabled, copies can reach other paired computers automatically. Previous Manual and Private work modes no longer override these settings. Review the clipboard switches or pause sharing if you do not want automatic transfers.
 
-Private blocks clipboard exchange, cross-device drag and drop, audio and microphone sharing on this computer. It does not unpair devices, turn off keyboard and pointer control, or delete previously received copies and caches. Pause sharing to stop input control as well.
+Closing the window leaves the host running. Pausing sharing does not unpair devices or delete previously received files or caches. Audio and microphone routing still depend on the chosen devices and operating-system permissions.
 
 ## Original Oink reporting and services notice
 

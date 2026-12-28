@@ -39,68 +39,6 @@ fn button(r: &mut Router, button: MouseButton, pressed: bool) -> Disposition {
     event(r, InputEvent::Button { button, pressed })
 }
 #[test]
-fn sending_the_clipboard_requires_physical_input_for_the_whole_chord() {
-    for (key, trigger) in [
-        (
-            "Mouse4",
-            InputEvent::Button {
-                button: MouseButton::Back,
-                pressed: true,
-            },
-        ),
-        (
-            "C",
-            InputEvent::Key {
-                code: KeyCode::keyboard(6),
-                pressed: true,
-            },
-        ),
-    ] {
-        for (modifier, pressed) in [(false, true), (true, false), (false, false), (true, true)] {
-            let mut r = router(false);
-            r.set_hotkeys(vec![HotkeyBinding {
-                chord: crate::Chord::parse(&["Ctrl", key]).unwrap(),
-                action: "send_clipboard_once".into(),
-            }]);
-            for (physical, event) in [
-                (
-                    modifier,
-                    InputEvent::Key {
-                        code: KeyCode::LEFT_CTRL,
-                        pressed: true,
-                    },
-                ),
-                (pressed, trigger.clone()),
-            ] {
-                let source = if matches!(event, InputEvent::Button { .. }) {
-                    SourceKind::Mouse
-                } else {
-                    SourceKind::Keyboard
-                };
-                r.on_local_event(
-                    &CapturedEvent {
-                        physical,
-                        source,
-                        event,
-                        cursor: None,
-                        time_us: 1,
-                    },
-                    1,
-                );
-            }
-            let sent = r.drain_outputs().iter().any(
-                |o| matches!(o, Output::Status(StatusEvent::Hotkey { action }) if action == "send_clipboard_once"),
-            );
-            assert_eq!(
-                sent,
-                modifier && pressed,
-                "{key}: physical modifier={modifier}, trigger={pressed}"
-            );
-        }
-    }
-}
-
-#[test]
 fn mouse_hotkeys_swallow_both_edges_across_modifiers_focus_and_binding_changes() {
     for remote in [false, true] {
         for (name, b) in [

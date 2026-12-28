@@ -131,15 +131,7 @@ impl Reader {
             "settings.theme_accent" => {
                 serde_json::to_value(self.object(value, super::ThemeAccent::default(), path)).unwrap()
             }
-            "settings.clipboard" => {
-                let mut defaults = crate::clip::default_settings();
-                // An absent mode is a legacy configuration. A malformed explicit
-                // mode must not silently turn automatic sharing back on.
-                if value.get("work_mode").is_some() {
-                    defaults.work_mode = oink_clipboard::policy::WorkMode::Private;
-                }
-                self.optional_object(value, defaults, path)
-            }
+            "settings.clipboard" => self.optional_object(value, crate::clip::default_settings(), path),
             "settings.routing.damping" => {
                 serde_json::to_value(self.object(value, oink_routing::damping::DampingConfig::default(), path)).unwrap()
             }
@@ -153,11 +145,17 @@ impl Reader {
         self.object(value, Settings::default(), "settings")
     }
 
-    /// Parse local settings after removing exact duplicate hotkey records. The
-    /// raw object is edited in place so a damaged settings file is repaired on
-    /// this read and saved atomically by the caller, while unknown fields on the
-    /// surviving record remain intact.
+    /// Retire the old mode overlay without changing the user's underlying
+    /// per-channel preferences. Unrelated and future fields stay intact.
     pub fn settings_in_place(&mut self, value: &mut Value) -> Settings {
+        if let Some(clipboard) = value.get_mut("clipboard").and_then(Value::as_object_mut) {
+            self.repaired |= clipboard.remove("work_mode").is_some();
+        }
+        if let Some(keys) = value.get_mut("hotkeys").and_then(Value::as_array_mut) {
+            let before = keys.len();
+            keys.retain(|key| key.get("action").and_then(Value::as_str) != Some("send_clipboard_once"));
+            self.repaired |= keys.len() != before;
+        }
         self.dedupe_hotkeys(value);
         self.settings(value.clone())
     }

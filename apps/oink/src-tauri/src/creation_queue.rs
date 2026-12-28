@@ -20,6 +20,11 @@ impl<T> Default for CreationQueue<T> {
 }
 
 impl<T> CreationQueue<T> {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn idle(&self) -> bool {
+        !self.0.lock().unwrap().running
+    }
+
     /// True only for the caller responsible for starting a worker. A reentrant
     /// UI callback queues its request and returns without waiting for that worker.
     pub(crate) fn submit(&self, request: T) -> bool {
@@ -141,10 +146,16 @@ mod tests {
             done
         });
         started_receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            !queue.idle(),
+            "a constructor is still active even with no more requests in the queue"
+        );
         assert!(!queue.submit(View::Main));
         release_send.send(()).unwrap();
         assert_eq!(worker.join().unwrap(), [View::About, View::Main]);
+        assert!(queue.idle());
         assert!(queue.submit(View::Quit));
+        assert!(!queue.idle());
         let mut next = Vec::new();
         queue.drain(|view| next.push(view));
         assert_eq!(next, [View::Quit]);

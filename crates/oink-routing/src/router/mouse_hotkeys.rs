@@ -78,8 +78,7 @@ impl Router {
                     .iter()
                     .find(|b| b.action == "lock_escape" && b.chord.key == code)
                     .map(|b| b.action.as_str())
-            })
-            .filter(|action| self.shortcut_allowed(action, held, event.physical))?
+            })?
             .to_owned();
         if action == "lock_remote_windows" && self.windows_lock_target().is_none() {
             return None;

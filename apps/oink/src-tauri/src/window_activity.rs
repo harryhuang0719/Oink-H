@@ -32,20 +32,25 @@ impl<T: Clone> Activity<T> {
         window.visible = visible;
         let native = (changed && (visible || window.presented)).then_some(visible);
         window.presented |= visible;
-        let replay = if visible && window.dirty {
-            window.dirty = false;
-            self.latest.clone()
+        let replay = if visible && std::mem::take(&mut window.dirty) {
+            if self.windows.values().any(|other| other.dirty) {
+                self.latest.clone()
+            } else {
+                self.latest.take()
+            }
         } else {
             None
         };
         (native, replay)
     }
 
-    pub fn snapshot(&mut self, value: T) {
-        self.latest = Some(value);
+    pub fn snapshot(&mut self, capture: impl FnOnce() -> T) {
+        let mut needed = false;
         for window in self.windows.values_mut() {
             window.dirty = !window.visible;
+            needed |= window.dirty;
         }
+        self.latest = needed.then(capture);
     }
 
     pub fn visible(&self, label: &str) -> bool {
@@ -55,7 +60,7 @@ impl<T: Clone> Activity<T> {
 
     pub fn closed(&mut self, label: &str) {
         self.windows.remove(label);
-        if self.windows.is_empty() {
+        if !self.windows.values().any(|window| window.dirty) {
             self.latest = None;
         }
     }
@@ -70,7 +75,7 @@ mod tests {
         let mut state = Activity::<u32>::default();
         assert!(state.visible("main"));
         assert_eq!(state.visibility("main", false), (None, None));
-        state.snapshot(1);
+        state.snapshot(|| 1);
         assert_eq!(state.visibility("main", true), (Some(true), Some(1)));
         assert_eq!(state.visibility("main", true), (None, None));
     }
@@ -81,15 +86,34 @@ mod tests {
         state.visibility("main", true);
         assert_eq!(state.visibility("main", false), (Some(false), None));
         for value in 0..1000 {
-            state.snapshot(value);
+            state.snapshot(|| value);
         }
         assert!(!state.visible("main"));
         assert_eq!(state.visibility("main", false), (None, None));
         assert_eq!(state.visibility("main", true), (Some(true), Some(999)));
         assert_eq!(state.visibility("main", true), (None, None));
-        state.snapshot(1000);
+        state.snapshot(|| 1000);
         assert_eq!(state.visibility("main", false), (Some(false), None));
         assert_eq!(state.visibility("main", true), (Some(true), None));
+    }
+
+    #[test]
+    fn retain_one_replay_only_while_hidden_windows_need_it() {
+        let mut state = Activity::<u32>::default();
+        state.snapshot(|| panic!("no views"));
+        state.visibility("main", true);
+        state.snapshot(|| panic!("live delivery needs no replay"));
+        state.visibility("main", false);
+        state.visibility("about", false);
+        state.snapshot(|| 9);
+        assert_eq!(state.visibility("about", true).1, Some(9));
+        assert_eq!(state.visibility("main", true).1, Some(9));
+        assert!(state.latest.is_none());
+        state.visibility("main", false);
+        state.snapshot(|| 10);
+        state.closed("main");
+        assert!(state.latest.is_none());
+        assert_eq!(state.visibility("main", true).1, None);
     }
 
     #[test]
@@ -98,7 +122,7 @@ mod tests {
         state.visibility("main", true);
         state.visibility("about", true);
         state.visibility("main", false);
-        state.snapshot(4);
+        state.snapshot(|| 4);
         assert!(state.visible("about"));
         assert!(!state.visible("main"));
         assert_eq!(state.visibility("about", true), (None, None));

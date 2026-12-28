@@ -10,8 +10,6 @@ import type { ReceivedFilesCleanup } from '../api/types';
 import { ApiFailure, api as backend, shell } from '../api/client';
 import type { AutoUnlockFailure, AutoUnlockStatus, AutoUnlockSyncSkip } from '../api/client';
 import { agent, useAgent } from '../api/store';
-import { canonicalChord, hotkeyName } from '../arrange/profileHotkeys';
-import { ClipboardSend } from './ClipboardSend';
 import { MicrophoneInput } from './MicrophoneInput';
 import { useDeviceName } from './DeviceName';
 import { ScreenPointerGains } from './ScreenPointerGains';
@@ -28,7 +26,7 @@ import { useGrant } from './useGrant';
 import { UninstallControl } from './UninstallControl';
 import { AutoUnlockControl } from './AutoUnlock';
 import { UpdateChannel, UpdateCheck, UpdatePreferences, manualUpdates } from './UpdatePreferences';
-import { SHORTCUTS, deviceShortcuts, shortcutId, ShortcutRecorder, spokenKeys } from './Shortcuts';
+import { SHORTCUTS, deviceShortcuts, ShortcutRecorder, spokenKeys } from './Shortcuts';
 import type { ShortcutId } from './Shortcuts';
 import type { LogLevel, PermissionId, Prefs, PrefsApi } from './prefs';
 import { foldText, searchSections, sectionsFor, text } from './schema';
@@ -155,8 +153,6 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
     const [logDraft,setLogDraft] = useState(prefs.logMaxMb);
     useEffect(()=>setLogDraft(prefs.logMaxMb),[prefs.logMaxMb]);
     const agentState = useAgent();
-    // Don't present a pending preference as an active privacy boundary.
-    const workMode = agentState.clipboard ? agentState.clipboard.work_mode ?? 'standard' : prefs.clipWorkMode;
     const { theme, setTheme, accent, setAccent, motion, setMotion } = useOink();
     const scroller = useRef<HTMLDivElement | null>(null);
     const uid = useId();
@@ -345,33 +341,10 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
             case 'syncLock':
             case 'keepAwake':
             case 'keepLocalPlayback':
-                return sw(item.id);
-            case 'clipWorkMode': return {
-                stack: true,
-                desc: !api.canEdit('clipWorkMode') ? undefined
-                    : api.pending && workMode !== prefs.clipWorkMode ? tr('正在应用工作模式…')
-                    : workMode === 'private' ? tr('只共享键鼠。剪贴板收发、拖放、音频和麦克风共享均已暂停，原设置保留。')
-                    : workMode === 'manual' ? tr('本机复制的内容只在手动发送时共享。拖放已暂停，接收和音频仍按原设置运行。')
-                    : tr('按现有设置自动同步剪贴板。切换模式会保留原设置。'),
-                node: <>
-                    <Segmented<Prefs['clipWorkMode']> size="sm" block aria-label={label} value={workMode} disabled={api.pending}
-                        onChange={mode => set('clipWorkMode', mode)} options={[
-                            {value:'standard',label:tr('标准')}, {value:'manual',label:tr('手动')}, {value:'private',label:tr('私密')},
-                        ]}/>
-                    {workMode === 'manual' && <ClipboardSend state={agentState} enabled={prefs.clipSend} pending={api.pending}/>}
-                </>,
-            };
             case 'removeDsStore':
             case 'clipReceive':
             case 'clipSend':
             case 'clipDedupe':
-                if (workMode === 'private') return {
-                    desc: false,
-                    node: <Switch aria-label={label} checked={prefs[item.id]} disabled/>,
-                };
-                if (workMode === 'manual' && item.id === 'clipSend') return {
-                    ...sw(item.id), desc: tr('关闭后，发送按钮和快捷键均不可用'),
-                };
                 return sw(item.id);
             case 'touchpadInject': return {
                 desc: !contactsAvailable ? <>{text(item.desc, platform)} · {tr('原生触摸板注入暂不可用')}</> : undefined,
@@ -580,34 +553,14 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
                 : prefs.shortcuts[id] ?? {on:false, keys:''};
             const clash = !readOnly && sc.on && sc.keys ? shortcuts.find((o) => o.id !== id && prefs.shortcuts[o.id]?.on && prefs.shortcuts[o.id]?.keys === sc.keys) : undefined;
             const err = scError?.id === id ? scError.text : clash ? tr('和「{0}」的快捷键重复', clash.label) : null;
-            const clipboardShortcut = id === 'send_clipboard_once';
-            const setSc = (patch: Partial<typeof sc>) => {
-                const next = { ...sc, ...patch };
-                const input = agentState.input;
-                if (input && next.keys && patch.on !== false && id !== 'lockEscape') {
-                    // Disabled assignments also reserve their keys, including layout and device shortcuts.
-                    const chord = canonicalChord(next.keys.split('+'));
-                    const conflict = input.hotkeys.find(h => shortcutId(h) !== id && canonicalChord(h.keys) === chord);
-                    const name = canonicalChord(input.keyboard_release_keys ?? []) === chord
-                        ? tr('解除本机键盘和鼠标禁用')
-                        : conflict && hotkeyName(conflict, agentState.layoutProfiles?.profiles ?? [], agentState.cards?.cards ?? []);
-                    if (name) {
-                        setScError({ id, text: tr('和「{0}」的快捷键重复', name) });
-                        return;
-                    }
-                }
-                setScError(null);
-                set('shortcuts', { ...prefs.shortcuts, [id]: next });
-                onLog(patch.keys !== undefined ? tr('快捷键「{0}」→ {1}', label, spokenKeys(platform, next.keys))
-                    : tr('快捷键「{0}」：{1}', label, next.on ? tr('开') : tr('关')));
-            };
+            const setSc = (patch: Partial<typeof sc>) => set('shortcuts', { ...prefs.shortcuts, [id]: { ...sc, ...patch } });
             return {
                 desc: err
                     ? <span className="setp__sc-err"><Icon name="alert"/>{err}</span>
                     : hl(text(item.desc, platform), query),
                 node: (<span className="setp__sc">
-            <ShortcutRecorder singleKey={id === 'lockEscape'} platform={platform} label={label} value={sc.keys} disabled={readOnly || (!sc.on && !clipboardShortcut)} invalid={!!err} onChange={keys => setSc({ keys })} onReject={(reason) => setScError({ id, text: reason })}/>
-            <Switch disabled={readOnly || (clipboardShortcut && !sc.on && !sc.keys)} aria-label={tr('启用「{0}」快捷键', label)} checked={sc.on} onChange={readOnly ? undefined : on => setSc({ on })}/>
+            <ShortcutRecorder singleKey={id === 'lockEscape'} platform={platform} label={label} value={sc.keys} disabled={readOnly || !sc.on} invalid={!!clash} onChange={(v) => { setScError(null); setSc({ keys: v }); onLog(tr('快捷键「{0}」→ {1}', label, spokenKeys(platform, v))); }} onReject={(reason) => setScError({ id, text: reason })}/>
+            <Switch disabled={readOnly} aria-label={tr('启用「{0}」快捷键', label)} checked={sc.on} onChange={readOnly ? undefined : (v) => { setSc({ on: v }); onLog(tr('快捷键「{0}」：{1}', label, v ? tr('开') : tr('关'))); }}/>
           </span>),
             };
         }
@@ -628,11 +581,10 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
             return (<section key={s.id} className="setp__sec" data-section={s.id} aria-labelledby={`${uid}-${s.id}`}>
               <h2 className="setp__title" id={`${uid}-${s.id}`}>{hl(s.title, query)}</h2>
               {s.id === 'permissions' && <p className="setp__lead">{tr('Oink 需要这些系统权限。没有授权的，对应的共享功能不可用。')}</p>}
-              {s.id === 'audio' && workMode === 'private' && <p className="setp__lead">{tr('私密模式下，音频和麦克风共享已暂停。')}</p>}
               <Group className="setp__card" aria-busy={api.pending}>
                 {items.length === 0 && <p className="setp__none">{tr('暂无可调整的设置')}</p>}
                 {items.map((i) => {
-                    const label = i.id === 'clipSend' && workMode === 'manual' ? tr('允许手动发送剪贴板') : text(i.label, platform);
+                    const label = text(i.label, platform);
                     const c = control(i, label);
                     const desc = c.desc ?? (i.desc ? hl(text(i.desc, platform), query) : undefined);
                     const node = api.canEdit(i.id) || ['touchpadInject','nativeMultifinger','macScrollFeel'].includes(i.id) ? c.node : <span className="setp__note">{tr('不可用')}</span>;

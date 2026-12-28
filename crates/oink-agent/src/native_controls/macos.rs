@@ -36,11 +36,25 @@ impl std::fmt::Debug for Menu {
 }
 impl Menu {
     pub fn new(model: &super::Model, invoke: impl Fn(&str) + 'static, mtm: MainThreadMarker) -> Self {
-        let ids = model
-            .groups
+        Self::with_status(model, &[], invoke, mtm)
+    }
+
+    pub(crate) fn with_status(
+        model: &super::Model,
+        lines: &[String],
+        invoke: impl Fn(&str) + 'static,
+        mtm: MainThreadMarker,
+    ) -> Self {
+        let split = if lines.is_empty() {
+            0
+        } else {
+            model.tasks.iter().position(|item| item.id == "show").unwrap_or(0)
+        };
+        let (quick, remaining) = model.tasks.split_at(split);
+        let ids = quick
             .iter()
-            .flat_map(|g| &g.items)
-            .chain(&model.tasks)
+            .chain(model.groups.iter().flat_map(|g| &g.items))
+            .chain(remaining)
             .map(|i| i.id)
             .collect();
         let target = Target::alloc(mtm).set_ivars(Actions {
@@ -69,6 +83,21 @@ impl Menu {
             }
             menu.addItem(&native);
         };
+        for line in lines {
+            let row = NSMenuItem::new(mtm);
+            row.setTitle(&NSString::from_str(line));
+            row.setEnabled(false);
+            menu.addItem(&row);
+        }
+        if !lines.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
+        for item in quick {
+            append(&menu, item);
+        }
+        if !quick.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
         for group in &model.groups {
             let submenu = NSMenu::new(mtm);
             submenu.setAutoenablesItems(false);
@@ -81,7 +110,7 @@ impl Menu {
             menu.addItem(&parent);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        for item in &model.tasks {
+        for item in remaining {
             append(&menu, item);
         }
         Self { menu, _target: target }

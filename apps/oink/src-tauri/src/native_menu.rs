@@ -75,7 +75,7 @@ pub fn install(app: &AppHandle, language: UiLanguage) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "shell-quit", &labels.quit, true, Some("CmdOrCtrl+Q"))?;
     let product = Submenu::with_items(
         app,
-        "Oink",
+        "Oink-H",
         true,
         &[&about, &open, &PredefinedMenuItem::separator(app)?, &quit],
     )?;
@@ -126,12 +126,12 @@ mod tests {
 
     #[test]
     fn about_menu_uses_the_product_name_in_every_language() {
-        assert_eq!(super::labels(UiLanguage::English).about, "About Oink");
-        assert_eq!(super::labels(UiLanguage::SimplifiedChinese).about, "关于 Oink");
-        assert_eq!(super::labels(UiLanguage::TraditionalChinese).about, "關於 Oink");
-        assert_eq!(super::labels(UiLanguage::Japanese).about, "Oink について");
-        assert_eq!(super::labels(UiLanguage::Korean).about, "Oink에 관하여");
-        assert_eq!(super::labels(UiLanguage::BrazilianPortuguese).about, "Sobre o Oink");
+        assert_eq!(super::labels(UiLanguage::English).about, "About Oink-H");
+        assert_eq!(super::labels(UiLanguage::SimplifiedChinese).about, "关于 Oink-H");
+        assert_eq!(super::labels(UiLanguage::TraditionalChinese).about, "關於 Oink-H");
+        assert_eq!(super::labels(UiLanguage::Japanese).about, "Oink-H について");
+        assert_eq!(super::labels(UiLanguage::Korean).about, "Oink-H에 관하여");
+        assert_eq!(super::labels(UiLanguage::BrazilianPortuguese).about, "Sobre o Oink-H");
     }
 
     #[test]

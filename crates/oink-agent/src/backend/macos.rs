@@ -27,21 +27,27 @@ fn status_icon(look: crate::tray::TrayLook) -> Retained<NSImage> {
         image.addRepresentation(&rep);
     }
     image.setTemplate(true);
-    image.setAccessibilityDescription(Some(&NSString::from_str("Oink")));
+    image.setAccessibilityDescription(Some(&NSString::from_str("Oink-H")));
     image
 }
 
 pub(super) fn update_status_icon(view: &crate::device_cards::DeviceCardsView) {
-    let view = view.clone();
-    on_main(move || {
+    // Snapshots include per-device actions and tokens. Only enqueue a repaint
+    // when the icon actually changes, and render the latest accepted state.
+    static ICON: std::sync::LazyLock<std::sync::Mutex<crate::tray::TrayPresentation>> =
+        std::sync::LazyLock::new(Default::default);
+    if !crate::node::lock(&ICON).update(view) {
+        return;
+    }
+    on_main(|| {
+        let look = crate::node::lock(&ICON).look;
         MENU.with(|slot| {
-            if let Some(menu) = slot.borrow_mut().as_mut()
-                && menu.presentation.update(&view)
+            if let Some(menu) = slot.borrow().as_ref()
                 && let Some(button) = menu
                     .status_item
                     .button(MainThreadMarker::new().expect("AppKit main thread"))
             {
-                button.setImage(Some(&status_icon(menu.presentation.look)));
+                button.setImage(Some(&status_icon(look)));
             }
         })
     });
@@ -97,7 +103,6 @@ pub(super) fn request_window() {
 }
 struct Menu {
     status_item: Retained<NSStatusItem>,
-    presentation: crate::tray::TrayPresentation,
 }
 thread_local! {
     static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
@@ -196,8 +201,8 @@ define_class!(
         fn status_click(&self, sender: &objc2_app_kit::NSStatusBarButton) {
             let mtm = MainThreadMarker::new().expect("AppKit main thread");
             let app = NSApplication::sharedApplication(mtm);
-            let Some(event) = app.currentEvent() else { return };
-            if status_double_click(&event, sender) {
+            let event = app.currentEvent();
+            if event.as_ref().is_some_and(|e| status_double_click(e, sender)) {
                 let tracked = TRACKED_MENU.with(|slot| slot.borrow().clone());
                 if let Some(menu) = tracked {
                     // A reentrant button action must finish native tracking
@@ -214,7 +219,12 @@ define_class!(
                 let system = objc2_foundation::NSLocale::preferredLanguages().firstObject().map_or_else(String::new, |s|s.to_string());
                 let language = node.ui_preferences().map(|p|p.ui_language).unwrap_or(crate::config::UiLanguage::Auto).resolve(&system);
                 let model = crate::native_controls::model(&view, language);
-                let menu = crate::native_controls::macos::Menu::new(&model, |id| {
+                let links = node.links().ok().map(|layer| layer.links());
+                let lines = crate::native_controls::status_lines(&view, language, |peer| {
+                    let link = links.as_ref()?.by_peer(peer.0)?;
+                    (link.state == oink_network::link::LinkState::Ready).then_some((link.path, link.rtt))
+                });
+                let menu = crate::native_controls::macos::Menu::with_status(&model, &lines, |id| {
                     let id = id.to_owned();
                     std::thread::spawn(move || {
                         let result = super::node().and_then(|node| crate::native_controls::dispatch(&node, &id));
@@ -240,8 +250,8 @@ define_class!(
                 // native closing event as well, after tracking has ended, so
                 // opening the main window cannot leave this menu tracking.
                 TRACKED_MENU.with(|slot| slot.borrow_mut().take());
-                let closing_double = app.currentEvent().is_some_and(|closing|
-                    closing.timestamp() > event.timestamp() && status_double_click(&closing, sender));
+                let closing_double = event.as_ref().is_some_and(|opening| app.currentEvent().is_some_and(|closing|
+                    closing.timestamp() > opening.timestamp() && status_double_click(&closing, sender)));
                 if SHOW_AFTER_MENU.replace(false) || closing_double {
                     request_window();
                 }
@@ -282,12 +292,7 @@ impl Delegate {
                 button.setAction(Some(sel!(statusClick:)));
             }
         }
-        MENU.with(|slot| {
-            *slot.borrow_mut() = Some(Menu {
-                status_item,
-                presentation: crate::tray::TrayPresentation::default(),
-            })
-        });
+        MENU.with(|slot| *slot.borrow_mut() = Some(Menu { status_item }));
     }
 }
 
@@ -472,7 +477,7 @@ mod tests {
                             .all(|rep| rep.pixelsWide() > 0 && rep.pixelsHigh() > 0)
                     );
                     assert_eq!(image.size(), objc2_foundation::NSSize::new(16.0, 16.0));
-                    assert_eq!(image.accessibilityDescription().unwrap().to_string(), "Oink");
+                    assert_eq!(image.accessibilityDescription().unwrap().to_string(), "Oink-H");
                 }
             }
         });

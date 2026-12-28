@@ -1,15 +1,14 @@
 //! Native clipboard ownership, copy ordering and delivery lifetime.
-use crate::api::{ApiError, ApiResult, ClipActivity, ClipKind, ClipOutcome, FileTransferPhase, FileTransferStatus};
+use crate::api::{ClipActivity, ClipKind, ClipOutcome, FileTransferPhase, FileTransferStatus};
 use crate::streams::StreamModule;
 use oink_clipboard::{
     ClipboardBackend,
     content::{self, Provider},
-    model::{ClipId, Demand, Inventory, OfferId, Unavailable},
-    policy::{Settings as ClipboardSettings, WorkMode},
+    model::{ClipId, Demand, Inventory, Unavailable},
+    policy::Settings as ClipboardSettings,
 };
 use oink_foundation::DeviceId;
 use oink_foundation::clipboard_dedupe::{self as dedupe, Fingerprint, Identity, Source};
-use oink_network::link::LinkId;
 use oink_protocol::v1::dto;
 use std::{
     collections::VecDeque,
@@ -113,29 +112,8 @@ impl Publication {
         }
     }
 }
-struct ManualSend {
-    peer: DeviceId,
-    link: LinkId,
-    count: u64,
-    generation: u64,
-    reply: oneshot::Sender<ApiResult<()>>,
-}
-struct Capture {
-    worker: tokio::task::JoinHandle<()>,
-    generation: u64,
-    manual: Option<ManualSend>,
-}
-fn unavailable(message: &'static str) -> ApiError {
-    ApiError::Unavailable {
-        message: message.into(),
-    }
-}
 enum Input {
-    Reconfigure {
-        generation: u64,
-        private: bool,
-    },
-    SendOnce(ManualSend),
+    Reconfigure(u64),
     LocalChange(u64),
     Captured(
         u64,
@@ -178,17 +156,7 @@ struct Recent {
     identity: Option<Identity>,
 }
 const RECENT_CLIPS: usize = 8;
-#[derive(Default)]
-struct Sharing {
-    // The slot present at the last transition back to automatic sharing must
-    // stay local even across a delayed watch event, resume or settings edit.
-    local_slot: Option<u64>,
-    // Only an explicitly submitted offer is readable in Manual, and only by
-    // the authenticated peer it was submitted to.
-    manual_offer: Option<(OfferId, DeviceId)>,
-}
 struct Shared {
-    backend: std::sync::Weak<dyn ClipboardBackend>,
     _native_connection: Option<content::linked::Connection>,
     native: Arc<content::Registry>,
     native_target: Mutex<Option<(ClipId, content::Remote)>>,
@@ -201,27 +169,11 @@ struct Shared {
     // Serialize a policy change with publication of its generation. The
     // actor must skip superseded notifications: applying the same resumed
     // state twice cancels native writes started by the first notification.
-    changes: Mutex<Sharing>,
+    changes: Mutex<()>,
     generation: AtomicU64,
     activity: Mutex<VecDeque<ClipActivity>>,
     transfer: Mutex<Option<FileTransferStatus>>,
     dnd_files: Mutex<Option<Arc<crate::dnd::DndFiles>>>,
-}
-impl Shared {
-    fn active(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
-            && !self.paused.load(Ordering::Acquire)
-            && self.settings.lock().unwrap().work_mode != WorkMode::Private
-    }
-    fn manual_allowed(&self) -> ApiResult<()> {
-        if self.settings.lock().unwrap().work_mode != WorkMode::Manual {
-            return Err(unavailable("clipboard_manual_required"));
-        }
-        if !self.enabled.load(Ordering::Acquire) || self.paused.load(Ordering::Acquire) || !self.policy.enabled() {
-            return Err(unavailable("clipboard_send_disabled"));
-        }
-        Ok(())
-    }
 }
 #[derive(Clone)]
 pub struct ClipHandle {
@@ -238,7 +190,7 @@ impl ClipHandle {
         *self.shared.settings.lock().unwrap()
     }
     pub fn set_settings(&self, settings: ClipboardSettings) {
-        let mut change = self.shared.changes.lock().unwrap();
+        let _change = self.shared.changes.lock().unwrap();
         let mut current = self.shared.settings.lock().unwrap();
         if *current == settings {
             return;
@@ -252,30 +204,27 @@ impl ClipHandle {
         if !dedupe_only {
             self.shared.generation.fetch_add(1, Ordering::AcqRel);
         }
-        if current.work_mode != WorkMode::Standard && settings.work_mode == WorkMode::Standard {
-            change.local_slot = self.shared.backend.upgrade().map(|backend| backend.change_count());
-        }
         *current = settings;
         drop(current);
         if !dedupe_only {
-            self.reconfigure(&mut change);
+            self.reconfigure();
         }
     }
     /// The caller durably commits owner option3 before applying it here.
     pub fn set_enabled(&self, enabled: bool) {
-        let mut change = self.shared.changes.lock().unwrap();
+        let _change = self.shared.changes.lock().unwrap();
         if self.shared.enabled.load(Ordering::Acquire) != enabled {
             self.shared.generation.fetch_add(1, Ordering::AcqRel);
             self.shared.enabled.store(enabled, Ordering::Release);
-            self.reconfigure(&mut change);
+            self.reconfigure();
         }
     }
     pub fn set_paused(&self, paused: bool) {
-        let mut change = self.shared.changes.lock().unwrap();
+        let _change = self.shared.changes.lock().unwrap();
         if self.shared.paused.load(Ordering::Acquire) != paused {
             self.shared.generation.fetch_add(1, Ordering::AcqRel);
             self.shared.paused.store(paused, Ordering::Release);
-            self.reconfigure(&mut change);
+            self.reconfigure();
         }
     }
     /// A group-state change (layout, members, this device's pause publication).
@@ -287,9 +236,8 @@ impl ClipHandle {
     pub(crate) fn config_state_changed(&self, node: &crate::node::Node) {
         self.set_paused(node.fully_paused());
     }
-    fn reconfigure(&self, change: &mut Sharing) {
-        change.manual_offer = None;
-        let active = self.shared.active();
+    fn reconfigure(&self) {
+        let active = self.shared.enabled.load(Ordering::Acquire) && !self.shared.paused.load(Ordering::Acquire);
         let settings = self.settings();
         self.shared.policy.update(active && settings.send);
         self.shared.receive_policy.update(active && settings.receive);
@@ -299,41 +247,9 @@ impl ClipHandle {
         }
         self.shared.links.cancel_all();
         self.shared.links.pause_changed(!active);
-        let _ = self.tx.send(Input::Reconfigure {
-            generation: self.shared.generation.load(Ordering::Acquire),
-            private: settings.work_mode == WorkMode::Private,
-        });
-    }
-    /// Pin both identities before queuing the command. A replacement link or a
-    /// new clipboard slot is never an implicit retry of this user gesture.
-    pub(crate) async fn send_once(&self, device: DeviceId) -> ApiResult<()> {
-        let generation = self.shared.generation.load(Ordering::Acquire);
-        self.shared.manual_allowed()?;
-        let link = self
-            .shared
-            .links
-            .clipboard_link(device)
-            .ok_or_else(|| unavailable("clipboard_peer_unavailable"))?;
-        let count = self
-            .shared
-            .backend
-            .upgrade()
-            .ok_or_else(|| unavailable("clipboard_unavailable"))?
-            .change_count();
-        let (reply, result) = oneshot::channel();
-        self.tx
-            .send(Input::SendOnce(ManualSend {
-                peer: device,
-                link,
-                count,
-                generation,
-                reply,
-            }))
-            .map_err(|_| unavailable("clipboard_unavailable"))?;
-        tokio::time::timeout(Duration::from_secs(5), result)
-            .await
-            .map_err(|_| unavailable("clipboard_busy"))?
-            .map_err(|_| unavailable("clipboard_unavailable"))?
+        let _ = self
+            .tx
+            .send(Input::Reconfigure(self.shared.generation.load(Ordering::Acquire)));
     }
     pub fn fetch_files(&self) {
         let _ = self.tx.send(Input::FetchFiles);
@@ -377,8 +293,7 @@ struct Task {
     clock: clock::Clock,
     fault: Option<dto::ResourceFaultCode>,
     native_source: Option<content::SourceLease>,
-    configured: u64,
-    capture: Option<Capture>,
+    capture: Option<tokio::task::JoinHandle<()>>,
     capture_again: bool,
     backend: Arc<dyn ClipboardBackend>,
     data_dir: PathBuf,
@@ -462,93 +377,33 @@ fn copy_event(id: Option<oink_clipboard::model::OfferId>, stage: oink_clipboard:
 }
 impl Task {
     fn active(&self) -> bool {
-        self.shared.active()
+        self.shared.enabled.load(Ordering::Acquire) && !self.shared.paused.load(Ordering::Acquire)
     }
-    fn automatic(&self) -> bool {
-        self.configured == self.shared.generation.load(Ordering::Acquire)
-            && self.shared.policy.enabled()
-            && self.shared.settings.lock().unwrap().work_mode == WorkMode::Standard
+    fn sending(&self) -> bool {
+        self.active() && self.shared.policy.enabled()
     }
     fn receiving(&self) -> bool {
-        self.configured == self.shared.generation.load(Ordering::Acquire)
-            && self.active()
-            && self.shared.receive_policy.enabled()
+        self.active() && self.shared.receive_policy.enabled()
     }
     fn capture(&mut self) {
-        if !self.automatic() {
-            return;
-        }
-        let local_slot = self.shared.changes.lock().unwrap().local_slot;
-        if let Some(slot) = local_slot
-            && slot == self.backend.change_count()
-        {
-            // Don't treat this slot as a new competing copy on receipt of the
-            // first remote offer after leaving Private.
-            self.observed = slot;
+        if !self.sending() {
             return;
         }
         if self.capture.is_some() {
             self.capture_again = true;
             return;
         }
-        self.start_capture(None);
-    }
-    fn validate_manual(&self, send: &ManualSend) -> ApiResult<()> {
-        self.shared.manual_allowed()?;
-        if send.generation != self.configured || send.generation != self.shared.generation.load(Ordering::Acquire) {
-            return Err(unavailable("clipboard_send_disabled"));
-        }
-        if send.reply.is_closed() || self.native_write.is_some() || self.queued_write.is_some() {
-            return Err(unavailable("clipboard_busy"));
-        }
-        if self.shared.links.clipboard_link(send.peer) != Some(send.link) {
-            return Err(unavailable("clipboard_peer_unavailable"));
-        }
-        if self.backend.change_count() != send.count {
-            return Err(unavailable("clipboard_changed"));
-        }
-        if send.count == 0 {
-            return Err(unavailable("clipboard_empty"));
-        }
-        if self.last_write == Some(send.count) || send.count <= self.ordering.written_count() {
-            return Err(unavailable("clipboard_protected"));
-        }
-        Ok(())
-    }
-    fn send_once(&mut self, send: ManualSend) {
-        if let Err(error) = self.validate_manual(&send) {
-            let _ = send.reply.send(Err(error));
-        } else if self.capture.is_some() {
-            let _ = send.reply.send(Err(unavailable("clipboard_busy")));
-        } else {
-            self.observe(send.count);
-            self.start_capture(Some(send));
-        }
-    }
-    fn start_capture(&mut self, manual: Option<ManualSend>) {
-        // Explicit sends need only the native inventory. In particular, don't
-        // read a protected or externally promised representation to compare it.
-        let expected = manual.as_ref().map(|send| send.count);
-        let known = manual.is_none().then(|| self.known_clips());
-        let compare = manual.is_none() && self.shared.settings.lock().unwrap().dedupe;
-        let generation = self.configured;
-        let shared = self.shared.clone();
+        let known = self.known_clips();
+        let compare = self.shared.settings.lock().unwrap().dedupe;
         let backend = self.backend.clone();
         let data = self.data_dir.clone();
         let tx = self.tx.clone();
-        let worker = tokio::task::spawn_blocking(move || {
+        self.capture = Some(tokio::task::spawn_blocking(move || {
             let count = backend.change_count();
             copy_event(None, oink_clipboard::copy_diagnostics::Stage::CaptureBegin, count);
             let started = Instant::now();
-            let current = || shared.generation.load(Ordering::Acquire) == generation;
-            let mut captured = if current() && expected.is_none_or(|expected| expected == count) {
-                backend.capture(&data)
-            } else {
-                Err(oink_clipboard::ClipboardError::Busy)
-            };
-            let identity = known
-                .filter(|_| current())
-                .and_then(|known| captured_identity(&mut captured, &known, compare));
+            let mut captured = backend.capture(&data);
+            let identity = captured_identity(&mut captured, &known, compare);
             oink_clipboard::copy_diagnostics::event(
                 None,
                 oink_clipboard::copy_diagnostics::Stage::CaptureEnd,
@@ -566,11 +421,7 @@ impl Task {
             use oink_clipboard::copy_diagnostics::{Stage, capture_handoff};
             capture_handoff(Stage::ClipboardKeyBegin, count, 0, 0);
             let key_started = Instant::now();
-            let key = if current() && captured.is_ok() {
-                backend.clipboard_key().ok()
-            } else {
-                None
-            };
+            let key = backend.clipboard_key().ok();
             capture_handoff(
                 Stage::ClipboardKeyEnd,
                 count,
@@ -581,12 +432,7 @@ impl Task {
             // The actor may consume the message before this event is emitted;
             // correlate by count, not by assuming stage 18 precedes stage 19.
             capture_handoff(Stage::CapturedSent, count, if sent { 1 } else { 2 }, 0);
-        });
-        self.capture = Some(Capture {
-            worker,
-            generation,
-            manual,
-        });
+        }));
     }
     fn observe(&mut self, count: u64) {
         if self
@@ -611,24 +457,20 @@ impl Task {
         self.copy_report = crate::telemetry::producer().and_then(|p| p.stamp());
         self.apply_report = None;
         copy_event(None, oink_clipboard::copy_diagnostics::Stage::Observed, count);
-        let automatic = self.automatic();
-        // Only automatic capture compares against the first replaced slot.
-        let base = (automatic && self.echo_base.is_none()).then(|| EchoBase {
+        let base = EchoBase {
             identity: self.identity.clone(),
             current: self.ordering.current_with_source(),
-        });
+        };
         if self.ordering.local_change(count, Instant::now()) {
-            if let Some(base) = base {
-                self.echo_base = Some(base);
-            }
+            // Keep the state from before the FIRST uncaptured change: the
+            // intermediate clipboards were never announced.
+            self.echo_base.get_or_insert(base);
             self.identity = None;
         }
-        if !automatic {
+        if !self.sending() {
             self.ordering.revoke_local();
-            // No automatic capture will settle this change.
+            // No capture will settle this change.
             self.echo_base = None;
-            self.native_source = None;
-            self.shared.changes.lock().unwrap().manual_offer = None;
         }
         self.streams.set_offer(None);
         self.set_transfer(None);
@@ -668,37 +510,10 @@ impl Task {
         captured_identity: Option<CapturedIdentity>,
     ) {
         use oink_clipboard::copy_diagnostics::CaptureDiscard as D;
-        let capture = self.capture.take();
-        let stale = capture
-            .as_ref()
-            .is_some_and(|capture| capture.generation != self.configured);
-        if let Some(send) = capture.and_then(|capture| capture.manual) {
-            let result = self.validate_manual(&send).and_then(|()| {
-                let captured = result.map_err(|error| match error {
-                    oink_clipboard::ClipboardError::Busy => unavailable("clipboard_busy"),
-                    _ => unavailable("clipboard_unavailable"),
-                })?;
-                if before != send.count || captured.snapshot.change_count != send.count {
-                    return Err(unavailable("clipboard_changed"));
-                }
-                self.publish(captured, native_key, None, None, Some(&send))
-            });
-            let _ = send.reply.send(result);
-            if std::mem::take(&mut self.capture_again) && self.ordering.deadline().is_none() {
-                self.capture();
-            }
-            return;
-        }
-        if stale {
-            self.capture_discard(D::Inactive, before);
-            if std::mem::take(&mut self.capture_again) && self.ordering.deadline().is_none() {
-                self.capture();
-            }
-            return;
-        }
+        self.capture = None;
         // Retries below keep the base; every other outcome settles it.
         let base = self.echo_base.take();
-        if !self.automatic() {
+        if !self.sending() {
             self.capture_discard(D::Inactive, before);
             return;
         }
@@ -758,88 +573,48 @@ impl Task {
             return;
         }
         self.observed = count;
-        let _ = self.publish(captured, native_key, captured_identity, base, None);
-    }
-    fn publish(
-        &mut self,
-        captured: oink_clipboard::CapturedClipboard,
-        native_key: Option<[u8; 32]>,
-        captured_identity: Option<CapturedIdentity>,
-        base: Option<EchoBase>,
-        manual: Option<&ManualSend>,
-    ) -> ApiResult<()> {
-        use oink_clipboard::copy_diagnostics::CaptureDiscard as D;
-        let count = captured.snapshot.change_count;
-        if manual.is_some()
-            && matches!(
-                captured.snapshot.sensitivity,
-                oink_clipboard::Sensitivity::Concealed | oink_clipboard::Sensitivity::Transient
-            )
-        {
-            return Err(unavailable("clipboard_protected"));
-        }
         let Some(provider) = captured.content else {
             self.capture_discard(D::MissingProvider, count);
-            if manual.is_none() {
-                self.fault = Some(dto::ResourceFaultCode::Unsupported);
-                self.ordering.revoke_local();
-                self.streams.set_offer(None);
-            }
-            return Err(unavailable("clipboard_empty"));
+            self.fault = Some(dto::ResourceFaultCode::Unsupported);
+            self.ordering.revoke_local();
+            self.streams.set_offer(None);
+            return;
         };
         self.fault = None;
         let identity_source = provider.namespace();
         let provider = self.shared.policy.provider(provider);
-        let inventory = provider.inventory();
-        if manual.is_some()
-            && (oink_clipboard::dedupe::external(&inventory)
-                || inventory
-                    .items
-                    .iter()
-                    .flat_map(|item| &item.representations)
-                    .any(|rep| oink_clipboard::dedupe::is_marker(&rep.format)))
-        {
-            return Err(unavailable("clipboard_protected"));
-        }
-        let Ok(wire) = oink_clipboard::wire::inventory(&inventory) else {
+        let Ok(inventory) = oink_clipboard::wire::inventory(&provider.inventory()) else {
             self.capture_discard(D::InvalidInventory, count);
-            return Err(unavailable("clipboard_unavailable"));
+            return;
         };
         let captured_identity = captured_identity.unwrap_or(CapturedIdentity {
             fingerprint: None,
             external: false,
             marker: None,
         });
-        if let Some(base) = base {
-            // A duplicate can rebind and re-announce its old source. Fence it
-            // against the same policy changes as a fresh registration.
-            let shared = self.shared.clone();
-            let sharing = shared.changes.lock().unwrap();
-            if !self.automatic() || sharing.local_slot == Some(count) {
-                return Err(unavailable("clipboard_send_disabled"));
-            }
-            if self.duplicate(base, &captured_identity, &provider, native_key) {
-                self.copy_report = None;
-                return Ok(());
-            }
+        if let Some(base) = base
+            && self.duplicate(base, &captured_identity, &provider, native_key)
+        {
+            // Nothing new was announced: no publish interval to report.
+            self.copy_report = None;
+            return;
         }
-        let offer =
-            match self
-                .ordering
-                .capture(wire, count, captured.snapshot.sensitivity, crate::layout_sync::now_ms())
-            {
-                Ok(offer) => offer,
-                Err(_) => {
-                    self.capture_discard(D::OrderingFailure, count);
-                    if manual.is_none() {
-                        self.shared.policy.update(false);
-                        self.shared.receive_policy.update(false);
-                        self.shared.native.cancel_all();
-                        self.streams.set_offer(None);
-                    }
-                    return Err(unavailable("clipboard_unavailable"));
-                }
-            };
+        let offer = match self.ordering.capture(
+            inventory,
+            count,
+            captured.snapshot.sensitivity,
+            crate::layout_sync::now_ms(),
+        ) {
+            Ok(offer) => offer,
+            Err(_) => {
+                self.capture_discard(D::OrderingFailure, count);
+                self.shared.policy.update(false);
+                self.shared.receive_policy.update(false);
+                self.shared.native.cancel_all();
+                self.streams.set_offer(None);
+                return;
+            }
+        };
         let Some(offer) = offer else {
             self.capture_discard(
                 if count != 0 && count <= self.ordering.written_count() {
@@ -850,26 +625,18 @@ impl Task {
                 count,
             );
             self.streams.set_offer(None);
-            return Err(unavailable("clipboard_empty"));
+            return;
         };
         if !self.persist() {
             self.capture_discard(D::PersistFailure, count);
-            return Err(ApiError::PersistenceFailed);
+            return;
         }
         let Ok(id) = offer.id().and_then(oink_clipboard::wire::local_offer_id) else {
             self.capture_discard(D::InvalidOfferId, count);
-            return Err(unavailable("clipboard_unavailable"));
+            return;
         };
         copy_event(Some(id), oink_clipboard::copy_diagnostics::Stage::OfferReady, count);
         let provider = content::identified(provider, id);
-        // Serialize admission with revocation. Never register a manual source
-        // in a later Standard generation, where all peers could request it.
-        let mut sharing = self.shared.changes.lock().unwrap();
-        if let Some(send) = manual {
-            self.validate_manual(send)?;
-        } else if !self.automatic() || sharing.local_slot == Some(count) {
-            return Err(unavailable("clipboard_send_disabled"));
-        }
         let lease = match self
             .shared
             .native
@@ -878,28 +645,9 @@ impl Task {
             Ok(lease) => lease,
             Err(_) => {
                 self.capture_discard(D::RegistrationFailure, count);
-                return Err(unavailable("clipboard_unavailable"));
+                return;
             }
         };
-        if let Some(send) = manual {
-            let sent = self.streams.send_once(send.peer, send.link, offer, || {
-                self.backend.change_count() == send.count && !send.reply.is_closed()
-            });
-            if let Err(error) = sent {
-                lease.cancel();
-                self.ordering.revoke_local();
-                self.validate_manual(send)?;
-                return Err(match error {
-                    oink_network::link::PostError::Full => unavailable("clipboard_busy"),
-                    oink_network::link::PostError::Closed => unavailable("clipboard_peer_unavailable"),
-                    oink_network::link::PostError::TooLarge => unavailable("clipboard_unavailable"),
-                });
-            }
-            sharing.manual_offer = Some((id, send.peer));
-        } else {
-            self.streams.set_offer(Some(offer));
-        }
-        drop(sharing);
         self.native_source = Some(lease);
         let identity = captured_identity.fingerprint.map(|fingerprint| Identity {
             fingerprint,
@@ -911,13 +659,17 @@ impl Task {
         });
         self.remember(id.clip, identity.clone());
         self.identity = identity;
-        self.record(id.clip.origin, &inventory, ClipOutcome::Synced);
+        self.record(
+            id.clip.origin,
+            &oink_clipboard::wire::local_inventory(&offer.inventory().unwrap()).unwrap(),
+            ClipOutcome::Synced,
+        );
+        self.streams.set_offer(Some(offer));
         if let Some(stamp) = self.copy_report.take()
             && let Some(p) = crate::telemetry::producer()
         {
             p.interval(stamp, oink_telemetry::Metric::ClipboardPublish, Instant::now());
         }
-        Ok(())
     }
     /// `clipboard_dedupe` on the sending side: a local change naming a known
     /// clip by its Oink marker, or (with deduplication on) a format subset of
@@ -1375,12 +1127,11 @@ impl Task {
         // A remote write replaces the local source. Withdraw its offer from
         // future stream openings at the same time.
         self.native_source = None;
-        self.shared.changes.lock().unwrap().manual_offer = None;
         self.streams.set_offer(None);
         self.cancelled = self.cancelled.filter(|old| *old != id);
     }
     fn fetch(&mut self) {
-        let Some(id) = self.current_id().filter(|id| self.receiving() && id.origin != self.me) else {
+        let Some(id) = self.current_id().filter(|_| self.active()) else {
             return;
         };
         self.fetch_requested = Some(id);
@@ -1473,7 +1224,6 @@ impl Task {
         }
     }
     fn reconfigure(&mut self) {
-        self.capture_again = false;
         self.echo_base = None;
         self.identity = None;
         self.cancel_native_write();

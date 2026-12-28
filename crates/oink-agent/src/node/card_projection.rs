@@ -113,10 +113,15 @@ impl Node {
                 }
             })
             .collect();
-        let resolution = self.inner.audio.get().map(|audio| audio.status().resolution);
+        let (resolution, microphone_resolution) = self
+            .inner
+            .audio
+            .get()
+            .map(|audio| audio.card_routes())
+            .unwrap_or_default();
         let (exit_baseline, selected_exit, exit_claim) = match resolution {
-            Some(oink_audio::claims::Resolution::None { .. }) => (true, None, None),
-            Some(oink_audio::claims::Resolution::Exit { stamp, .. }) => (
+            oink_audio::claims::Resolution::None { .. } => (true, None, None),
+            oink_audio::claims::Resolution::Exit { stamp, .. } => (
                 true,
                 Some(stamp.owner.into()),
                 Some((stamp.counter, stamp.owner.into())),
@@ -129,12 +134,7 @@ impl Node {
             screen_shared: screen_shared.into_iter().collect(),
             focus,
             exit_baseline,
-            microphone_resolution: self
-                .inner
-                .audio
-                .get()
-                .map(|audio| audio.status().microphone_resolution)
-                .unwrap_or_default(),
+            microphone_resolution,
             local_exit_selection_ready,
             selected_exit,
             exit_claim,

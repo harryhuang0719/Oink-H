@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { VisuallyHidden, animate } from 'oink-ui';
 import type { Platform } from '../window/DesktopWindow';
-export type ShortcutId = 'openWindow' | 'keyboardRelease' | 'remoteWindowsLock' | 'microphoneMute' | 'send_clipboard_once' | 'recall' | 'pointerNext' | 'lock' | 'lockEscape' | 'pauseSelf' | 'pauseAll' | 'game' | `move:${string}`;
+export type ShortcutId = 'openWindow' | 'keyboardRelease' | 'remoteWindowsLock' | 'microphoneMute' | 'recall' | 'pointerNext' | 'lock' | 'lockEscape' | 'pauseSelf' | 'pauseAll' | 'game' | `move:${string}`;
 export interface ShortcutPref {
     on: boolean;
     keys: string;
@@ -51,9 +51,6 @@ export const SHORTCUTS: Array<{
         }, get desc() {
             return tr('暂停设备组的共享');
         }, get keywords() { return tr('暂停 恢复 停止 全部 全组 设备组 所有可达设备 暂停全组共享'); } },
-    { id: 'send_clipboard_once', get label() { return tr('发送当前剪贴板'); },
-      get desc() { return tr('仅在手动模式下且只连接了一台其它设备时发送一次'); },
-      get keywords() { return tr('剪贴板'); } },
     { id: 'microphoneMute', get label() { return tr('静音共享麦克风'); },
       get desc() { return tr('切换设备组共享麦克风的静音状态'); },
       get keywords() { return tr('麦克风 静音'); } },
@@ -71,7 +68,6 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutId, ShortcutPref> = {
     keyboardRelease: { on: true, keys: '' },
     remoteWindowsLock: { on: true, keys: 'Meta+Shift+L' },
     microphoneMute: { on: false, keys: 'Control+Alt+M' },
-    send_clipboard_once: { on: false, keys: 'Control+Alt+C' },
     recall: { on: true, keys: 'Control+Alt+H' },
     pointerNext: { on: false, keys: 'Control+Alt+N' },
     lock: { on: true, keys: 'Control+Alt+L' },
@@ -80,7 +76,7 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutId, ShortcutPref> = {
     pauseAll: { on: true, keys: 'Control+Alt+Shift+P' },
     game: { on: true, keys: 'Control+Alt+G' },
 };
-const actions = {open_window:'openWindow',lock_remote_windows:'remoteWindowsLock',toggle_microphone_mute:'microphoneMute',send_clipboard_once:'send_clipboard_once',return_pointer_home:'recall',move_pointer_next:'pointerNext',lock_focus:'lock',lock_escape:'lockEscape',toggle_sharing:'pauseSelf',pause_all:'pauseAll',toggle_game_mode:'game'} as const;
+const actions = {open_window:'openWindow',lock_remote_windows:'remoteWindowsLock',toggle_microphone_mute:'microphoneMute',return_pointer_home:'recall',move_pointer_next:'pointerNext',lock_focus:'lock',lock_escape:'lockEscape',toggle_sharing:'pauseSelf',pause_all:'pauseAll',toggle_game_mode:'game'} as const;
 export function shortcutId(h: import('../api/types').Hotkey): ShortcutId | undefined {
     return h.action === 'move_pointer_to' && h.device ? `move:${h.device}` : actions[h.action as keyof typeof actions];
 }

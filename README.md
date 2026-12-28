@@ -6,21 +6,13 @@
 
 The source is licensed under [GPL-3.0-only](LICENSE) with [additional terms](LICENSE-ADDITIONAL-TERMS.md). Keep the original [attribution](NOTICE) and [third-party licenses](THIRD_PARTY_LICENSES.md). Report issues with this fork [here](https://github.com/harryhuang0719/Oink-H/issues).
 
-## Work modes in this fork
+## Using this fork
 
-Choose a mode in **Settings → Clipboard** on the computer whose sharing you want to change. Switching modes keeps your pairing and saved channel preferences.
+Keyboard, mouse, clipboard and file drag-and-drop work together without a mode switch. Each device keeps its own sharing preferences and OS permissions. Upgrading from the three-mode build removes the manual-send shortcut and restores the underlying channel settings. Copies can sync automatically again. [Sharing details](PRIVACY.md).
 
-| Mode | Clipboard | Cross-device drag | Audio and microphone |
-| --- | --- | --- | --- |
-| Standard | Existing send and receive settings | Existing settings | Existing settings |
-| Manual | Send the current copy once to a selected device; receiving follows your settings | Off | Existing settings |
-| Private | Off in both directions | Off | Off |
+On Mac, click the menu bar icon to see the connected devices, direct or relayed paths and current round-trip times. Bring the pointer home, lock it, or pause and resume sharing without opening a window. Double-click to open the main window.
 
-In Manual, copy locally, then select the recipient and send from Clipboard settings. The optional **Ctrl+Alt+C** shortcut sends only when exactly one other computer is online. It is off by default. Submission does not confirm a paste on the other computer.
-
-Private keeps keyboard and pointer control available. To stop input sharing too, pause sharing. Changing modes does not erase files or clipboard data already received. See [Privacy](PRIVACY.md).
-
-These controls require the modified client. The upstream installer does not add them. This source tree retains the upstream application identifiers and storage paths; do not install a test build over a working installation.
+Closing the last window releases the UI process after three seconds. The menu bar, device connections and sharing stay active. Use **Quit Oink-H** to stop the host.
 
 ## Upstream documentation
 

@@ -40,7 +40,7 @@ fn volume_transition_records_only_the_final_choice_with_source_provenance() {
                         target.set_diagnostics(evidence.clone());
                         target.set_volume_keep_local_probe(Arc::new(move || !keep_local));
                         if meta {
-                            source.local_key(KeyCode::LEFT_GUI, true, true);
+                            source.local_key(KeyCode::LEFT_GUI, true, 0);
                             for (_, msg) in messages(&mut source) {
                                 target.on_input(A, A, 0, msg, 0);
                             }
@@ -119,7 +119,7 @@ fn volume_transition_records_only_the_final_choice_with_source_provenance() {
                                 target.on_input(A, A, 0, msg, 2);
                             }
                         }
-                        source.local_key(KeyCode::keyboard(4), true, true);
+                        source.local_key(KeyCode::keyboard(4), true, 3);
                         for (_, msg) in messages(&mut source) {
                             assert!(
                                 !matches!(msg, InputMsg::VolumeKeyOrigin { .. }),
@@ -159,7 +159,7 @@ fn device_notification_context_and_key_origin_leave_volume_actions_unchanged() {
                                 source.set_volume_exit_probe(Arc::new(move || exit.map(|exit| volume_route(A, exit))));
                             }
                             if meta {
-                                source.local_key(KeyCode::LEFT_GUI, true, true);
+                                source.local_key(KeyCode::LEFT_GUI, true, 0);
                                 for (_, msg) in messages(&mut source) {
                                     target.on_input(A, A, 0, msg, 0);
                                 }
@@ -276,14 +276,14 @@ fn three_device_focus_table_uses_the_focus_source_even_with_windows_meta_remappi
             oink_foundation::input_transform::InputTransform::initial("windows"),
         );
         if meta {
-            source.local_key(KeyCode::LEFT_GUI, true, true);
+            source.local_key(KeyCode::LEFT_GUI, true, 0);
             for (to, msg) in messages(&mut source) {
                 assert_eq!(to, focus);
                 target.on_input(keyboard, keyboard, 0, msg, 0);
             }
         }
         target.out.clear();
-        source.local_key(UP, true, true);
+        source.local_key(UP, true, 1);
         for (to, msg) in messages(&mut source) {
             assert_eq!(to, focus);
             target.on_input(keyboard, keyboard, 0, msg, 1);
@@ -326,9 +326,9 @@ fn three_device_focus_table_uses_the_focus_source_even_with_windows_meta_remappi
             )));
             assert!(messages(&mut target).is_empty());
         }
-        source.local_key(UP, false, true);
+        source.local_key(UP, false, 2);
         if meta {
-            source.local_key(KeyCode::LEFT_GUI, false, true);
+            source.local_key(KeyCode::LEFT_GUI, false, 2);
         }
         for (_, msg) in messages(&mut source) {
             target.on_input(keyboard, keyboard, 0, msg, 2);
@@ -343,9 +343,9 @@ fn cmd_volume_action_is_pinned_across_repeat_and_mute_does_not_repeat_toggle() {
     for code in [UP, KeyCode::new(12, 0xea), KeyCode::new(12, 0xe2)] {
         let mut r = router(A, A, Some(E));
         r.cfg.os = Os::Windows;
-        r.local_key(KeyCode::LEFT_GUI, true, true);
+        r.local_key(KeyCode::LEFT_GUI, true, 0);
         r.out.clear();
-        assert_eq!(r.local_key(code, true, true), Disposition::Swallow);
+        assert_eq!(r.local_key(code, true, 1), Disposition::Swallow);
         assert!(
             r.out
                 .iter()
@@ -353,7 +353,7 @@ fn cmd_volume_action_is_pinned_across_repeat_and_mute_does_not_repeat_toggle() {
         );
         r.out.clear();
         r.set_volume_exit_probe(Arc::new(|| None));
-        assert_eq!(r.local_key(code, true, true), Disposition::Swallow);
+        assert_eq!(r.local_key(code, true, 2), Disposition::Swallow);
         let actions = r
             .out
             .iter()
@@ -361,8 +361,8 @@ fn cmd_volume_action_is_pinned_across_repeat_and_mute_does_not_repeat_toggle() {
             .count();
         assert_eq!(actions, usize::from(code != KeyCode::new(12, 0xe2)));
         assert!(messages(&mut r).is_empty());
-        assert_eq!(r.local_key(code, false, true), Disposition::Swallow);
-        assert_eq!(r.local_key(KeyCode::LEFT_GUI, false, true), Disposition::Pass);
+        assert_eq!(r.local_key(code, false, 3), Disposition::Swallow);
+        assert_eq!(r.local_key(KeyCode::LEFT_GUI, false, 3), Disposition::Pass);
         assert!(r.volume_targets.is_empty());
         assert!(r.keys.is_empty());
     }
@@ -372,13 +372,13 @@ fn cmd_volume_action_is_pinned_across_repeat_and_mute_does_not_repeat_toggle() {
 fn volume_press_after_focus_handoff_uses_the_new_focus_and_repeats_keep_the_original_exit() {
     let mut source = router(A, B, None);
     let mut b = router(B, B, Some(E));
-    source.local_key(UP, true, true);
+    source.local_key(UP, true, 0);
     for (_, msg) in messages(&mut source) {
         b.on_input(A, A, 0, msg, 0);
     }
     messages(&mut b);
     b.set_volume_exit_probe(Arc::new(|| None));
-    source.local_key(UP, true, true);
+    source.local_key(UP, true, 1);
     for (_, msg) in messages(&mut source) {
         b.on_input(A, A, 0, msg, 1);
     }
@@ -393,7 +393,7 @@ fn volume_press_after_focus_handoff_uses_the_new_focus_and_repeats_keep_the_orig
             }
         )]
     ));
-    source.local_key(UP, false, true);
+    source.local_key(UP, false, 2);
     for (_, msg) in messages(&mut source) {
         b.on_input(A, A, 0, msg, 2);
     }
@@ -404,7 +404,7 @@ fn volume_press_after_focus_handoff_uses_the_new_focus_and_repeats_keep_the_orig
     source.holder = E;
     source.claim = E;
     let mut e = router(E, E, None);
-    source.local_key(UP, true, true);
+    source.local_key(UP, true, 3);
     for (to, msg) in messages(&mut source) {
         assert_eq!(to, E);
         e.on_input(A, A, 0, msg, 3);
@@ -466,10 +466,10 @@ fn local_volume_is_swallowed_and_sent_to_nonfocus_exit_with_modifiers_and_repeat
         KeyCode::keyboard(0x80),
     ] {
         let mut r = router(A, A, Some(E));
-        r.local_key(KeyCode::LEFT_ALT, true, true);
-        r.local_key(KeyCode::LEFT_SHIFT, true, true);
+        r.local_key(KeyCode::LEFT_ALT, true, 0);
+        r.local_key(KeyCode::LEFT_SHIFT, true, 0);
         for (pressed, repeat) in [(true, false), (true, true), (false, false)] {
-            assert_eq!(r.local_key(code, pressed, true), Disposition::Swallow);
+            assert_eq!(r.local_key(code, pressed, 1), Disposition::Swallow);
             assert_eq!(
                 messages(&mut r),
                 vec![(
@@ -494,14 +494,14 @@ fn remote_focus_decides_using_its_own_audio_state() {
     let mut a = router(A, B, Some(E));
     let mut b = router(B, B, Some(E));
     for code in [KeyCode::LEFT_ALT, KeyCode::LEFT_SHIFT] {
-        a.local_key(code, true, true);
+        a.local_key(code, true, 0);
         for (_, msg) in messages(&mut a) {
             b.on_input(A, A, 0, msg, 0);
         }
     }
     b.out.clear();
     for (pressed, repeat) in [(true, false), (true, true), (false, false)] {
-        assert_eq!(a.local_key(UP, pressed, true), Disposition::Swallow);
+        assert_eq!(a.local_key(UP, pressed, 1), Disposition::Swallow);
         for (to, msg) in messages(&mut a) {
             assert_eq!(to, B);
             b.on_input(A, A, 0, msg, 1);
@@ -528,8 +528,8 @@ fn remote_focus_decides_using_its_own_audio_state() {
 fn inactive_or_self_exit_preserves_local_and_remote_behavior_and_playback_keys() {
     for exit in [None, Some(A)] {
         let mut a = router(A, A, exit);
-        assert_eq!(a.local_key(UP, true, true), Disposition::Pass);
-        assert_eq!(a.local_key(UP, false, true), Disposition::Pass);
+        assert_eq!(a.local_key(UP, true, 0), Disposition::Pass);
+        assert_eq!(a.local_key(UP, false, 1), Disposition::Pass);
         assert!(messages(&mut a).is_empty());
     }
     for exit in [None, Some(B)] {
@@ -555,10 +555,10 @@ fn inactive_or_self_exit_preserves_local_and_remote_behavior_and_playback_keys()
     }
     let mut a = router(A, A, Some(E));
     for usage in [0xcd, 0xb5, 0xb6] {
-        assert_eq!(a.local_key(KeyCode::new(12, usage), true, true), Disposition::Pass);
+        assert_eq!(a.local_key(KeyCode::new(12, usage), true, 0), Disposition::Pass);
     }
     a.test_disconnect(E, 1);
-    assert_eq!(a.local_key(UP, true, true), Disposition::Pass);
+    assert_eq!(a.local_key(UP, true, 2), Disposition::Pass);
 }
 
 #[test]
@@ -655,7 +655,7 @@ fn release_and_held_sync_follow_original_exit_after_audio_stops() {
 fn volume_repeat_and_release_keep_initial_claim_context_after_rebinding() {
     use oink_protocol::v1::schema::{WireDto, WireValue};
     let mut source = router(A, A, Some(E));
-    source.local_key(UP, true, true);
+    source.local_key(UP, true, 1);
     let first = messages(&mut source).pop().unwrap().1;
     let InputMsg::Volume {
         route: initial,
@@ -673,11 +673,11 @@ fn volume_repeat_and_release_keep_initial_claim_context_after_rebinding() {
     .unwrap();
     source.set_volume_exit_probe(Arc::new(move || Some(replacement.clone())));
     for pressed in [true, false] {
-        source.local_key(UP, pressed, true);
+        source.local_key(UP, pressed, 2);
         let message = messages(&mut source).pop().unwrap().1;
         assert!(matches!(message,InputMsg::Volume {route,press_id:found,..} if route==initial && found==press_id));
     }
-    source.local_key(UP, true, true);
+    source.local_key(UP, true, 3);
     assert!(matches!(messages(&mut source).pop().unwrap().1,InputMsg::Volume {press_id:next,..} if next>press_id));
 }
 

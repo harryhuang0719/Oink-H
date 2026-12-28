@@ -12,7 +12,25 @@ pub struct Shell {
     creation: crate::creation_queue::CreationQueue<WindowRequest>,
     window_ready: Mutex<crate::shell_policy::WindowReadyGate>,
     #[cfg(target_os = "macos")]
-    idle_exit: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    idle_exit: Mutex<IdleExit>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct IdleExit {
+    generation: u64,
+    task: Option<tauri::async_runtime::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "macos")]
+impl IdleExit {
+    fn cancel(&mut self) {
+        // Aborting a timer cannot retract its already queued AppKit callback.
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -63,7 +81,10 @@ struct WindowRequest(
 );
 
 fn enqueue(app: &AppHandle, request: WindowRequest) {
-    if !app.state::<Shell>().creation.submit(request) {
+    let shell = app.state::<Shell>();
+    #[cfg(target_os = "macos")]
+    shell.idle_exit.lock().unwrap().cancel();
+    if !shell.creation.submit(request) {
         return;
     }
     let handle = app.clone();
@@ -167,7 +188,7 @@ fn builder(app: &AppHandle, view: View) -> WebviewWindowBuilder<'_, tauri::Wry, 
     // App URLs preserve the query in both devUrl and the embedded asset protocol.
     let path = format!("index.html?view={}", view.label());
     let builder = WebviewWindowBuilder::new(app, view.label(), WebviewUrl::App(path.into()))
-        .title("Oink")
+        .title("Oink-H")
         .initialization_script(crate::app::ERROR_REPORTER)
         .initialization_script(crate::system_locale::initialization_script());
     #[cfg(target_os = "macos")]
@@ -450,16 +471,21 @@ pub fn sync_activation(app: &AppHandle) {
             tracing::error!(%error, "activation policy failed");
         }
         let shell = app.state::<Shell>();
-        let mut timer = shell.idle_exit.lock().unwrap();
-        if let Some(timer) = timer.take() {
-            timer.abort();
-        }
+        let mut idle = shell.idle_exit.lock().unwrap();
+        idle.cancel();
         if app.webview_windows().is_empty() {
             let app = app.clone();
-            *timer = Some(tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                crate::app::on_main(&app, |app| {
-                    if app.webview_windows().is_empty() {
+            let generation = idle.generation;
+            // Sharing and the status menu live in the backend. Keep a short
+            // grace period only for an immediate close/reopen.
+            idle.task = Some(tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                crate::app::on_main(&app, move |app| {
+                    let shell = app.state::<Shell>();
+                    if shell.idle_exit.lock().unwrap().generation == generation
+                        && shell.creation.idle()
+                        && app.webview_windows().is_empty()
+                    {
                         app.exit(0);
                     }
                 });

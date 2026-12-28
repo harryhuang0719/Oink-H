@@ -1,8 +1,8 @@
 {
   "en": {
-    "about": "About Oink",
-    "open": "Open Oink",
-    "quit": "Quit Oink",
+    "about": "About Oink-H",
+    "open": "Open Oink-H",
+    "quit": "Quit Oink-H",
     "edit": "Edit",
     "undo": "Undo",
     "redo": "Redo",
@@ -15,9 +15,9 @@
     "close_window": "Close Window"
   },
   "zh-Hans": {
-    "about": "关于 Oink",
-    "open": "打开 Oink",
-    "quit": "退出 Oink",
+    "about": "关于 Oink-H",
+    "open": "打开 Oink-H",
+    "quit": "退出 Oink-H",
     "edit": "编辑",
     "undo": "撤销",
     "redo": "重做",
@@ -30,9 +30,9 @@
     "close_window": "关闭窗口"
   },
   "zh-Hant": {
-    "about": "關於 Oink",
-    "open": "開啟 Oink",
-    "quit": "結束 Oink",
+    "about": "關於 Oink-H",
+    "open": "開啟 Oink-H",
+    "quit": "結束 Oink-H",
     "edit": "編輯",
     "undo": "還原",
     "redo": "重做",
@@ -45,9 +45,9 @@
     "close_window": "關閉視窗"
   },
   "ja": {
-    "about": "Oink について",
-    "open": "Oink を開く",
-    "quit": "Oink を終了",
+    "about": "Oink-H について",
+    "open": "Oink-H を開く",
+    "quit": "Oink-H を終了",
     "edit": "編集",
     "undo": "取り消す",
     "redo": "やり直す",
@@ -60,9 +60,9 @@
     "close_window": "ウインドウを閉じる"
   },
   "ko": {
-    "about": "Oink에 관하여",
-    "open": "Oink 열기",
-    "quit": "Oink 종료",
+    "about": "Oink-H에 관하여",
+    "open": "Oink-H 열기",
+    "quit": "Oink-H 종료",
     "edit": "편집",
     "undo": "실행 취소",
     "redo": "실행 복귀",
@@ -75,9 +75,9 @@
     "close_window": "윈도우 닫기"
   },
   "pt-BR": {
-    "about": "Sobre o Oink",
-    "open": "Abrir o Oink",
-    "quit": "Encerrar o Oink",
+    "about": "Sobre o Oink-H",
+    "open": "Abrir o Oink-H",
+    "quit": "Encerrar o Oink-H",
     "edit": "Editar",
     "undo": "Desfazer",
     "redo": "Refazer",

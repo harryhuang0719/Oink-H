@@ -188,7 +188,7 @@ export interface ScrollSettings { speed: number }
 export type PointerReference = { type: "last_screen" } | { type: "fixed"; display: string };
 export type PointerScaling = "physical" | "proportional";
 export interface PointerSettings { reference: PointerReference; scaling: PointerScaling; drag_across_devices: boolean }
-export type HotkeyAction = "switch_layout" | "lock_remote_windows" | "toggle_microphone_mute" | "send_clipboard_once" | "lock_escape" | "lock_focus" | "return_pointer_home" | "toggle_sharing" | "open_window" | "toggle_game_mode" | "pause_all" | "move_pointer_to" | "move_pointer_next";
+export type HotkeyAction = "switch_layout" | "lock_remote_windows" | "toggle_microphone_mute" | "lock_escape" | "lock_focus" | "return_pointer_home" | "toggle_sharing" | "open_window" | "toggle_game_mode" | "pause_all" | "move_pointer_to" | "move_pointer_next";
 export interface Hotkey { action: HotkeyAction; device?: DeviceKey; profile?: string; keys: string[]; enabled: boolean }
 export type EventFrequency = "hz125" | "hz250" | "hz500" | "unlimited";
 export interface KeySupport { macos: number[]; windows: number[] }
@@ -239,9 +239,7 @@ export interface CacheUsage { categories: { category: CacheCategory; bytes: numb
 export interface CacheDevice { device: DeviceKey; usage: CacheUsage }
 export interface CacheDeviceClear { device: DeviceKey; result: { removed_bytes: number; kept_bytes: number; usage: CacheUsage } }
 
-export type WorkMode = "standard" | "manual" | "private";
 export interface ClipboardSettings {
-  work_mode?: WorkMode;
   receive?: boolean; send?: boolean; remove_ds_store?: boolean; dedupe?: boolean;
   // Retained settings IPC fields; every format class is always enabled.
   text: true; rich_text: true; images: true; files: true; custom: true;
@@ -325,7 +323,6 @@ export interface GameModeStatus {
 export type ApiEvent =
   | { type: "mouse_shortcut_recorded"; data: { token: string; keys: string[] } }
   | { type: "no_shared_microphone" }
-  | { type: "clipboard_shortcut"; data: "submitted" | "choose_device" | "unavailable" }
   | import('./layoutProfiles').LayoutProfilesEvent
   | { type: "connection_quality"; data: ConnectionQuality }
   | { type: "audio_quality"; data: AudioQuality }

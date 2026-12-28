@@ -49,6 +49,33 @@ fn label(language: UiLanguage, id: &str) -> &'static str {
         "game-off" => ["Off", "关闭", "オフ", "끄기", "關閉", "Desativado"],
         "audio-forward" => ["Forward", "转发", "転送", "전달", "轉送", "Redirecionar"],
         "audio-exit" => ["Audio exit", "出口", "音声出力先", "오디오 출력", "出口", "Saída"],
+        "recall" => [
+            "Bring pointer back to this Mac",
+            "召回指针到本机",
+            "ポインタをこのMacに戻す",
+            "이 Mac으로 포인터 가져오기",
+            "將指標移回本機",
+            "Trazer o ponteiro para este Mac",
+        ],
+        "online" => ["Connected", "已连接", "接続中", "연결됨", "已連線", "Conectados"],
+        "waiting" => [
+            "Waiting for devices",
+            "等待设备连接",
+            "接続待ち",
+            "연결 대기 중",
+            "等待裝置連線",
+            "Aguardando dispositivos",
+        ],
+        "paused" => [
+            "Sharing paused",
+            "共享已暂停",
+            "共有を一時停止中",
+            "공유 일시 중지됨",
+            "共享已暫停",
+            "Compartilhamento pausado",
+        ],
+        "direct" => ["Direct", "直连", "直接接続", "직접 연결", "直連", "Direta"],
+        "relay" => ["Relayed", "中继", "リレー接続", "릴레이", "中繼", "Via retransmissão"],
         "lock" => [
             "Lock pointer",
             "锁定指针",
@@ -106,20 +133,20 @@ fn label(language: UiLanguage, id: &str) -> &'static str {
             "Mostrar janela principal",
         ],
         "about" => [
-            "About Oink",
-            "关于 Oink",
-            "Oink について",
-            "Oink 정보",
-            "關於 Oink",
-            "Sobre o Oink",
+            "About Oink-H",
+            "关于 Oink-H",
+            "Oink-H について",
+            "Oink-H 정보",
+            "關於 Oink-H",
+            "Sobre o Oink-H",
         ],
         "quit" => [
-            "Quit Oink",
-            "退出 Oink",
-            "Oink を終了",
-            "Oink 종료",
-            "結束 Oink",
-            "Encerrar o Oink",
+            "Quit Oink-H",
+            "退出 Oink-H",
+            "Oink-H を終了",
+            "Oink-H 종료",
+            "結束 Oink-H",
+            "Encerrar o Oink-H",
         ],
         _ => ["", "", "", "", "", ""],
     };
@@ -132,6 +159,57 @@ fn label(language: UiLanguage, id: &str) -> &'static str {
         UiLanguage::English | UiLanguage::Auto => 0,
     }]
 }
+
+/// Card snapshots omit timing-only changes. Read the current link table once
+/// when the menu opens, never subscribe the resident backend to UI telemetry.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn status_lines(
+    view: &DeviceCardsView,
+    language: UiLanguage,
+    mut lookup: impl FnMut(crate::api::DeviceKey) -> Option<(oink_network::link::LinkPath, Option<std::time::Duration>)>,
+) -> Vec<String> {
+    use oink_network::link::LinkPath;
+    use std::fmt::Write;
+
+    let mut lines = vec![String::new()];
+    let mut paused = false;
+    for card in &view.cards {
+        let suspended = card.pause.as_ref().is_some_and(|p| p.paused);
+        if card.is_self {
+            paused = suspended;
+            continue;
+        }
+        if !matches!(card.connection, CardConnection::Online { .. }) {
+            continue;
+        }
+        let Some((path, rtt)) = lookup(card.device) else {
+            continue;
+        };
+        let kind = match path {
+            LinkPath::Direct => "direct",
+            LinkPath::Relayed { .. } => "relay",
+        };
+        let name = card.name.replace(char::is_control, " ");
+        let mut line = format!("{} · {}", name.trim(), label(language, kind));
+        if let Some(rtt) = rtt {
+            let _ = write!(line, " · {:.0} ms", rtt.as_secs_f64() * 1000.);
+        }
+        if suspended {
+            let _ = write!(line, " · {}", label(language, "paused"));
+        }
+        lines.push(line);
+    }
+    let count = lines.len() - 1;
+    lines[0] = if paused {
+        format!("Oink-H · {}", label(language, "paused"))
+    } else if count == 0 {
+        format!("Oink-H · {}", label(language, "waiting"))
+    } else {
+        format!("Oink-H · {} ({count})", label(language, "online"))
+    };
+    lines
+}
+
 fn invokable(action: Option<&CardAction>) -> bool {
     matches!(action, Some(CardAction::Invoke { .. }))
 }
@@ -271,6 +349,8 @@ pub fn model(view: &DeviceCardsView, language: UiLanguage) -> Model {
             ),
         ],
         tasks: vec![
+            #[cfg(target_os = "macos")]
+            entry("recall", None, status.is_some() && !pause.is_some_and(|p| p.paused)),
             entry(
                 if locked { "unlock" } else { "lock" },
                 None,
@@ -365,6 +445,11 @@ pub fn dispatch(api: &dyn crate::api::AgentApi, id: &str) -> crate::api::ApiResu
         return Err(unavailable());
     }
     let card = view.cards.iter().find(|c| c.is_self).ok_or_else(unavailable)?;
+    #[cfg(target_os = "macos")]
+    if id == "recall" {
+        api.return_pointer_home()?;
+        return Ok(None);
+    }
     if id == "lock" {
         api.lock_focus_to(card.device)?;
         return Ok(None);
@@ -562,6 +647,12 @@ mod tests {
         assert_eq!(item(&model, "keyboard-local").checked, Some(false));
         assert!(item(&model, "mouse-disabled").enabled);
         assert_eq!(item(&model, "resume").label, "Resume sharing");
+        assert_eq!(
+            status_lines(&view, UiLanguage::English, |_| None),
+            ["Oink-H · Sharing paused"]
+        );
+        #[cfg(target_os = "macos")]
+        assert!(!item(&model, "recall").enabled);
     }
     #[test]
     fn native_menu_audio_forwarding_appears_only_with_a_group_exit() {
@@ -587,8 +678,39 @@ mod tests {
     }
 
     #[test]
+    fn status_uses_current_links_and_never_replays_stale_latency() {
+        use oink_network::link::LinkPath;
+        let mut view = cards();
+        let mut pc = view.cards[0].clone();
+        pc.is_self = false;
+        pc.device = oink_foundation::DeviceId([2; 32]).into();
+        pc.name = "Desk\nPC".into();
+        pc.connection = CardConnection::Online {
+            signal: Signal::online(Some(999.)),
+        };
+        view.cards.push(pc);
+        let en = UiLanguage::English;
+        assert_eq!(status_lines(&view, en, |_| None), ["Oink-H · Waiting for devices"]);
+        let current = status_lines(&view, en, |_| {
+            Some((LinkPath::Direct, Some(std::time::Duration::from_millis(17))))
+        });
+        assert_eq!(current, ["Oink-H · Connected (1)", "Desk PC · Direct · 17 ms"]);
+        let relay = LinkPath::Relayed {
+            via: oink_foundation::DeviceId([3; 32]),
+        };
+        let rows = status_lines(&view, UiLanguage::SimplifiedChinese, |_| Some((relay, None)));
+        assert_eq!(rows, ["Oink-H · 已连接 (1)", "Desk PC · 中继"]);
+    }
+
+    #[test]
     fn every_menu_label_is_translated_in_every_language() {
-        const IDS: [&str; 26] = [
+        const IDS: [&str; 32] = [
+            "recall",
+            "online",
+            "waiting",
+            "paused",
+            "direct",
+            "relay",
             "keyboard",
             "mouse",
             "game",
@@ -649,7 +771,7 @@ mod tests {
             menu.groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>()[..3],
             ["鍵盤", "滑鼠", "遊戲模式"]
         );
-        assert_eq!(item(&menu, "quit").label, "結束 Oink");
+        assert_eq!(item(&menu, "quit").label, "結束 Oink-H");
     }
 }
 

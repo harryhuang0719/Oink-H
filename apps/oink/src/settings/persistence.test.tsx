@@ -2,7 +2,6 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { usePreferences } from './model';
-import { agent } from '../api/store';
 import type { InputTransform } from '../api/types';
 const mocks=vi.hoisted(()=>({state:{} as Record<string,unknown>,call:vi.fn(),input:vi.fn(),audio:vi.fn(),clipboard:vi.fn(),login:vi.fn(),group:vi.fn(),transform:vi.fn(),listeners:new Set<()=>void>()}));
 vi.mock('../api/store',async()=>{
@@ -193,37 +192,6 @@ it('persists the native gesture child independently of its parent and scroll sib
   expect(mocks.input).toHaveBeenCalledExactlyOnceWith({native_multifinger:false});
   expect(result.current.prefs.touchpadInject).toBe(true);
   expect(result.current.prefs.macScrollFeel).toBe(true);
-});
-
-it('changes only work mode, retains disabled flows, and restores the applied mode after a failed save',async()=>{
-  mocks.state.clipboard={...(mocks.state.clipboard as object),send:false,receive:false,dedupe:false};
-  const mounted=renderHook(usePreferences);
-  expect(mounted.result.current.prefs.clipWorkMode).toBe('standard');
-  await act(async()=>mounted.result.current.set('clipWorkMode','private'));
-  expect(mocks.clipboard).toHaveBeenCalledExactlyOnceWith({work_mode:'private'});
-  mounted.unmount();
-  const {result}=renderHook(usePreferences);
-  expect(result.current.prefs).toMatchObject({clipWorkMode:'private',clipSend:false,clipReceive:false,clipDedupe:false});
-  mocks.clipboard.mockRejectedValueOnce({code:'persistence_failed',problem:{code:'persistence_failed'}});
-  await act(async()=>result.current.set('clipWorkMode','manual'));
-  expect(agent.fail).toHaveBeenCalledWith('persistence_failed',undefined);
-  expect(result.current.prefs.clipWorkMode).toBe('private');
-  await act(async()=>result.current.set('clipWorkMode','standard'));
-  expect(mocks.clipboard).toHaveBeenLastCalledWith({work_mode:'standard'});
-  expect(result.current.prefs).toMatchObject({clipWorkMode:'standard',clipSend:false,clipReceive:false,clipDedupe:false});
-  expect(mocks.input).not.toHaveBeenCalled();
-  expect(mocks.audio).not.toHaveBeenCalled();
-});
-
-it('records and enables a previously unassigned manual-send chord without changing other shortcuts',async()=>{
-  const manual={action:'send_clipboard_once',keys:[],enabled:false};
-  const move={action:'move_pointer_to',device:'peer',keys:['Ctrl','Alt','1'],enabled:true};
-  mocks.state.input={...(mocks.state.input as object),hotkeys:[manual,move]};
-  const {result}=renderHook(usePreferences);
-  expect(result.current.prefs.shortcuts.send_clipboard_once).toEqual({on:false,keys:''});
-  await act(async()=>result.current.set('shortcuts',{...result.current.prefs.shortcuts,send_clipboard_once:{on:true,keys:'Control+Shift+S'}}));
-  expect(mocks.input).toHaveBeenCalledExactlyOnceWith({hotkeys:[{...manual,keys:['Ctrl','Shift','S'],enabled:true},move]});
-  expect(mocks.clipboard).not.toHaveBeenCalled();
 });
 
 it('keeps per-device shortcut overrides in the local input settings API',async()=>{
