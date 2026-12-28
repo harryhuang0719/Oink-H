@@ -35,6 +35,38 @@ def run(*args, **kwargs):
     subprocess.run([str(a) for a in args], check=True, **kwargs)
 
 
+def prepare_msvc():
+    # Use existing MSVC build tools only. /MT avoids a VC runtime prerequisite.
+    if shutil.which('cl.exe'):
+        return
+    vswhere = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio/Installer/vswhere.exe'
+    location = subprocess.check_output([str(vswhere), '-latest', '-products', '*', '-requires',
+        'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'], text=True).strip()
+    devcmd = Path(location) / 'Common7/Tools/VsDevCmd.bat'
+    if not location or not devcmd.exists():
+        raise RuntimeError('MSVC x64 build tools are required')
+    environment = subprocess.check_output(f'cmd.exe /d /s /c ""{devcmd}" -arch=x64 >nul && set"', text=True)
+    for line in environment.splitlines():
+        key, separator, value = line.partition('=')
+        if separator and key:
+            os.environ[key] = value
+
+
+def run_native_tests(output):
+    prepare_msvc()
+    output.mkdir(parents=True, exist_ok=True)
+    for test in ('RecoveryTests', 'AuthorizationTests', 'QuiescenceTests', 'MaintenanceCleanupTests',
+                 'CloudFilesCleanupTests', 'FinishInstallTests', 'GracefulStopTests', 'RelaunchTests',
+                 'UserDataCleanupTests', 'EmbeddedPowerShellTests', 'MicrophoneRestartTests', 'ManualRecoveryTests'):
+        extra_libs = ('ole32.lib', 'oleaut32.lib', 'uuid.lib') if test == 'RecoveryTests' else ()
+        run('cl.exe', '/nologo', '/EHsc', '/std:c++17', '/W4', '/WX', '/MT', '/utf-8', ROOT / f'packaging/windows/{test}.cpp',
+            f'/Fo{output}/{test}.obj', f'/Fe{output}/{test}.exe', 'advapi32.lib', 'user32.lib', *extra_libs)
+        run(output / f'{test}.exe')
+    for test in ('MicrophoneTests', 'VerifyPeTests'):
+        run('powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+            ROOT / f'packaging/windows/{test}.ps1')
+
+
 def wix_tool(cache):
     """Unpack a hash-pinned CLI locally; no global tool/MSI installation."""
     cache.mkdir(parents=True, exist_ok=True)
@@ -242,19 +274,7 @@ def main():
         ''.join('    L' + json.dumps(name.replace('/', '\\')) + ',\n' for name in files) + '};\n')
     (a.output / 'identity.h').write_text(header)
     (a.output / 'microphone-cleanup.h').write_text(cleanup_header((ROOT / 'packaging/windows/Microphone.ps1').read_text()))
-    # Use existing MSVC build tools only. /MT avoids a VC runtime prerequisite.
-    if not shutil.which('cl.exe'):
-        vswhere = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio/Installer/vswhere.exe'
-        location = subprocess.check_output([str(vswhere), '-latest', '-products', '*', '-requires',
-            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'], text=True).strip()
-        devcmd = Path(location) / 'Common7/Tools/VsDevCmd.bat'
-        if not location or not devcmd.exists():
-            raise RuntimeError('MSVC x64 build tools are required')
-        environment = subprocess.check_output(f'cmd.exe /d /s /c ""{devcmd}" -arch=x64 >nul && set"', text=True)
-        for line in environment.splitlines():
-            key, separator, value = line.partition('=')
-            if separator and key:
-                os.environ[key] = value
+    prepare_msvc()
     # Version the DLL by the global build sequence, independently of display
     # semver. MSI can replace an installed versioned state handler on upgrades.
     (a.output / 'paste-menu-version.h').write_text(
@@ -315,13 +335,7 @@ def main():
     (symbols / 'manifest.json').write_text(json.dumps({'source_tree_sha256': a.source_tree_sha256,
                                                      'images': symbol_records}, indent=2) + '\n')
     if a.run_native_tests:
-        for test in ('RecoveryTests', 'AuthorizationTests', 'QuiescenceTests', 'MaintenanceCleanupTests', 'CloudFilesCleanupTests', 'FinishInstallTests', 'GracefulStopTests', 'RelaunchTests', 'UserDataCleanupTests', 'EmbeddedPowerShellTests', 'MicrophoneRestartTests', 'ManualRecoveryTests'):
-            extra_libs = ('ole32.lib', 'oleaut32.lib', 'uuid.lib') if test == 'RecoveryTests' else ()
-            run('cl.exe', '/nologo', '/EHsc', '/std:c++17', '/W4', '/WX', '/MT', '/utf-8', ROOT / f'packaging/windows/{test}.cpp',
-                f'/Fo{a.output}/{test}.obj', f'/Fe{a.output}/{test}.exe', 'advapi32.lib', 'user32.lib', *extra_libs)
-            run(a.output / f'{test}.exe')
-        run('powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ROOT / 'packaging/windows/MicrophoneTests.ps1')
-        run('powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ROOT / 'packaging/windows/VerifyPeTests.ps1')
+        run_native_tests(a.output)
     notices = a.output / 'notices.wxs'
     write_notices(notices, payload, notice_files)
     run('node', ROOT / 'build-support/check-package-licenses.mjs', payload, 'windows-x64', cwd=ROOT)

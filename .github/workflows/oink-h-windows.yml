@@ -95,6 +95,16 @@ jobs:
             ~/.cargo/bin/cargo-about*
             ~/.cargo/bin/cargo-deny*
           key: policy-tools-${{ runner.os }}-${{ runner.arch }}-rust1.99.0-about0.9.2-deny0.20.2
+      - name: Check installer, rollback and profile preservation before compiling
+        working-directory: packaging/windows
+        shell: pwsh
+        env:
+          # Recovery validates the exact opened path; do not use a short-name
+          # user TEMP alias or weaken the installer's directory checks.
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: |
+          python -B -c "import build, pathlib, sys; build.run_native_tests(pathlib.Path(sys.argv[1]))" "$env:RUNNER_TEMP/installer-tests"
       - name: Pin package tools
         shell: bash
         run: |
@@ -103,9 +113,10 @@ jobs:
       - name: Build, decompile and audit the unsigned MSI
         env:
           SEQUENCE: ${{ inputs.sequence }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '8'
         shell: pwsh
         run: |
-          python build-support/package.py --platform windows --sequence "$env:SEQUENCE" --source-commit "$env:GITHUB_SHA" --run-native-tests --output-root "$env:RUNNER_TEMP/packages"
+          python build-support/package.py --platform windows --sequence "$env:SEQUENCE" --source-commit "$env:GITHUB_SHA" --output-root "$env:RUNNER_TEMP/packages"
       - name: Verify the exact installer and stage only distribution files
         id: stage
         shell: pwsh
