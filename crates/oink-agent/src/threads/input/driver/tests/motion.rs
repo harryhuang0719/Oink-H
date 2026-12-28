@@ -82,37 +82,103 @@ fn handoff_and_key_edges_publish_current_heartbeat_after_reliable_posts() {
 }
 
 #[test]
-fn first_crossing_motion_has_one_budget_deadline_while_focus_is_unpaced() {
-    let mut h = Harness::new();
-    let (mut read, _) = h.outbound(1);
+fn first_crossing_motion_follows_the_old_tail_and_entry_without_the_old_budget_wait() {
+    for (frequency, ms) in [
+        (EventFrequency::Hz125, 8),
+        (EventFrequency::Hz250, 4),
+        (EventFrequency::Hz500, 2),
+    ] {
+        let (mut h, _, _writer) = target_cursor_fixture();
+        let mut read = h._target_outbound.take().unwrap();
+        drain(&mut read);
+        let now = h.driver.now;
+        let interval = Duration::from_millis(ms);
+        h.driver.command(InputCommand::EventFrequency(frequency));
+        for seq in 1..=4 {
+            h.driver.send(peer(), motion(seq, 1., -2.));
+        }
+        assert_eq!(drain(&mut read), [motion(1, 1., -2.), motion(2, 1., -2.)]);
+        h.driver.command(InputCommand::MovePointerTo(peer()));
+        let messages = drain(&mut read);
+        assert_eq!(messages[0], motion(4, 2., -4.));
+        assert!(
+            messages[1..]
+                .iter()
+                .any(|m| matches!(m, Message::Control(ControlMsg::FocusEnter { .. })))
+        );
+
+        // A capture 1 ms after that flush would ordinarily wait 7/3/1 ms.
+        let first = now + Duration::from_millis(1);
+        h.driver.now = first;
+        assert_eq!(h.driver.budget.ready_at(first), now + interval);
+        h.driver.input_time = Some(CaptureTime(1000));
+        h.driver.send(peer(), motion(5, 3., 2.));
+        h.driver.input_time = None;
+        assert_eq!(drain(&mut read), [timed(motion(5, 3., 2.), Some(CaptureTime(1000)))]);
+        h.driver.send(peer(), motion(6, 1., 2.));
+        h.driver.now = first + interval - Duration::from_nanos(1);
+        h.driver.send(peer(), motion(7, 3., 4.));
+        assert!(drain(&mut read).is_empty());
+        h.driver.poll(first + interval);
+        assert_eq!(drain(&mut read), [motion(7, 4., 6.)]);
+        assert!(h.driver.motion.is_none());
+    }
+}
+
+#[test]
+fn entry_repair_cannot_grant_another_move_and_fast_round_trips_share_one_advance() {
+    let (mut h, _, _writer) = target_cursor_fixture();
+    let mut read = h._target_outbound.take().unwrap();
     drain(&mut read);
-    let now = h.driver.now;
-    h.driver.budget.consume(now);
-    h.driver.budget.consume(now);
-    let focus = Message::Control(ControlMsg::FocusEnter {
-        epoch: 37,
-        display: "screen".into(),
-        pos: oink_foundation::Point::new(5., 5.),
-        scope: Some(oink_routing::control::FocusScope {
-            members: vec![(h.driver.local, h.driver.adapter.routing_session()), (peer(), [2; 16])],
-        }),
-        pointer_source: Some(h.driver.local),
-    });
-    h.driver.send(peer(), focus.clone());
-    assert_eq!(drain(&mut read), vec![focus]);
-    h.driver.now = now + Duration::from_millis(1);
-    h.driver.send(peer(), motion(7, 1., 2.));
+    h.driver.command(InputCommand::MovePointerTo(peer()));
+    let entry = drain(&mut read)
+        .into_iter()
+        .find(|m| matches!(m, Message::Control(ControlMsg::FocusEnter { .. })))
+        .unwrap();
+    // The initial entry has normal credit; replaying it cannot turn on the
+    // advance once that credit has been used up.
+    h.driver.send(peer(), motion(1, 2., 0.));
+    h.driver.send(peer(), motion(2, 2., 0.));
+    h.driver.send(peer(), entry.clone());
+    h.driver.send(peer(), motion(3, 2., 0.));
+    assert_eq!(drain(&mut read), [motion(1, 2., 0.), motion(2, 2., 0.), entry]);
+    h.driver.command(InputCommand::ReturnPointerHome);
+    h.driver.command(InputCommand::MovePointerTo(peer()));
+    drain(&mut read);
+    h.driver.send(peer(), motion(4, 2., 0.));
+    assert_eq!(drain(&mut read), [motion(4, 2., 0.)]);
+    h.driver.command(InputCommand::ReturnPointerHome);
+    h.driver.command(InputCommand::MovePointerTo(peer()));
+    drain(&mut read);
+    h.driver.send(peer(), motion(5, 2., 0.));
+    assert!(drain(&mut read).is_empty());
     assert_eq!(
         h.driver.motion.as_ref().unwrap().crossing.unwrap().0,
-        TimingToken { epoch: 37, sequence: 7 }
+        TimingToken {
+            epoch: h.driver.adapter.router().focus().epoch,
+            sequence: 5
+        }
     );
-    h.driver.now = now + Duration::from_millis(7);
-    h.driver.send(peer(), motion(8, 3., 4.));
-    assert!(drain(&mut read).is_empty());
-    assert_eq!(h.driver.input_deadline(), Some(now + Duration::from_millis(8)));
-    h.driver.poll(now + Duration::from_millis(8));
-    assert_eq!(drain(&mut read), vec![motion(8, 4., 6.)]);
-    assert!(h.driver.motion.is_none());
+    h.driver.poll(h.driver.now + Duration::from_millis(8));
+    assert_eq!(drain(&mut read), [motion(5, 2., 0.)]);
+}
+
+#[test]
+fn losing_the_input_pair_retires_a_paced_tail_even_if_the_writer_survives() {
+    let (mut h, _, _writer) = target_cursor_fixture();
+    let mut read = h._target_outbound.take().unwrap();
+    h.driver.command(InputCommand::MovePointerTo(peer()));
+    for seq in 1..=3 {
+        h.driver.send(peer(), motion(seq, 2., 0.));
+    }
+    assert!(h.driver.motion.is_some());
+    drain(&mut read);
+    let stream = h.driver.pairs[&peer()].inbound.as_ref().unwrap().0.id();
+    h.driver.command(InputCommand::InboundGone { peer: peer(), stream });
+    assert!(!h.driver.adapter.attached(peer()));
+    assert!(h.driver.pairs[&peer()].outbound.is_some());
+    h.driver.poll(h.driver.now + Duration::from_millis(8));
+    assert!(!drain(&mut read).iter().any(|m| cursor::pointer_motion(m, false)));
 }
 
 #[test]
@@ -143,6 +209,14 @@ fn pending_motion_precedes_buttons_keys_scroll_and_focus_handoff_without_waiting
         Message::Input(InputMsg::Button {
             button: MouseButton::Left,
             pressed: true,
+        }),
+        Message::Input(InputMsg::Button {
+            button: MouseButton::Left,
+            pressed: false,
+        }),
+        Message::Input(InputMsg::Key {
+            code: KeyCode::keyboard(4),
+            pressed: false,
         }),
         Message::Input(InputMsg::Key {
             code: KeyCode::keyboard(4),

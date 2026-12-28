@@ -30,7 +30,6 @@ pub(crate) const QUANTUM: usize = 16 * 1024;
 pub(crate) const MIN_RATE: f64 = 256.0 * 1024.0;
 const MAX_RATE: f64 = 1024.0 * 1024.0 * 1024.0;
 const START_RATE: f64 = 2.0 * 1024.0 * 1024.0;
-const BURST: f64 = 256.0 * 1024.0;
 const BASE_WINDOW: Duration = Duration::from_secs(60);
 
 fn target() -> Duration {
@@ -41,6 +40,7 @@ fn target() -> Duration {
 struct Waiter {
     waker: Waker,
     queued: bool,
+    retry: usize,
 }
 #[derive(Debug)]
 struct State {
@@ -48,7 +48,8 @@ struct State {
     tokens: f64,
     held: usize,
     last_fill: Instant,
-    last_adjust: Instant,
+    last_adjust: Option<Instant>,
+    last_send: Option<Instant>,
     base_prev: Option<Duration>,
     base_cur: Option<(Duration, Instant)>,
     observed: Option<(Duration, Instant)>,
@@ -61,10 +62,28 @@ struct State {
     ready: VecDeque<u64>,
 }
 impl State {
+    // Two grants absorb timer rounding without banking more than one queue
+    // target. Round down to a divisor of the 16 KiB transport chunk.
+    fn quantum(&self) -> usize {
+        let half_target = (self.rate * TARGET.as_secs_f64() * 0.5) as usize;
+        QUANTUM.min(1 << half_target.ilog2())
+    }
     fn fill(&mut self, now: Instant) {
-        self.tokens =
-            (self.tokens + now.duration_since(self.last_fill).as_secs_f64() * self.rate).min(BURST - self.held as f64);
+        let earned = now.duration_since(self.last_fill).as_secs_f64() * self.rate;
         self.last_fill = now;
+        self.tokens += earned;
+        self.trim_credit();
+    }
+    fn trim_credit(&mut self) {
+        let mut cap = 2 * self.quantum();
+        // A transport may have already encoded a larger slice before a
+        // rate/activity change. Allow only that head to earn its full retry.
+        if self.tokens + self.held as f64 > cap as f64 {
+            if let Some(id) = self.ready.front() {
+                cap = cap.max(self.waiters[id].retry);
+            }
+            self.tokens = self.tokens.min(cap.saturating_sub(self.held) as f64);
+        }
     }
     fn wake_front(&self) {
         if let Some(w) = self.ready.front().and_then(|id| self.waiters.get(id)) {
@@ -87,10 +106,11 @@ impl Pacer {
         Self {
             st: Mutex::new(State {
                 rate: START_RATE,
-                tokens: BURST,
+                tokens: 0.0,
                 held: 0,
                 last_fill: now,
-                last_adjust: now,
+                last_adjust: None,
+                last_send: None,
                 base_prev: None,
                 base_cur: None,
                 observed: None,
@@ -132,13 +152,17 @@ impl Pacer {
     }
     fn refresh_activity(&self, st: &mut State, now: Instant) -> crate::activity::Status {
         let activity = self.activity.status();
-        if activity.active() && !st.limited {
-            // Idle throughput never becomes a controller rate. Start below the
-            // previous working point and drain queues already filled by TCP.
+        if activity.active() && (!st.limited || st.last_send.is_some_and(|at| now.duration_since(at) >= PROBE_TIMEOUT))
+        {
+            // A blocked writer can keep receiving healthy probes even though
+            // its old working rate hasn't been exercised since the stall.
             st.rate = st.rate.min(START_RATE);
             st.tokens = 0.0;
             st.last_fill = now;
-            st.last_adjust = now;
+            // The first active probe may already see the idle transfer's
+            // backlog. Act on it even if the last idle sample was recent.
+            st.last_adjust = None;
+            st.last_send = None;
             st.busy = false;
         }
         st.limited = activity.active();
@@ -183,22 +207,26 @@ impl Pacer {
         }
     }
     pub(crate) fn observe(&self, rtt: Duration) {
-        let now = Instant::now();
         let mut st = self.state();
+        let now = Instant::now();
         if st.closed {
             return;
         }
         self.refresh_activity(&mut st, now);
-        let first = st.observed.is_none();
+        let stale = st.timed_out
+            || st
+                .observed
+                .is_some_and(|(_, at)| now.duration_since(at) >= PROBE_TIMEOUT);
         st.observed = Some((rtt, now));
         st.timed_out = false;
-        if first || now.duration_since(st.last_adjust) >= PERIOD {
+        if st.last_adjust.is_none_or(|at| now.duration_since(at) >= PERIOD) {
             st.fill(now);
-            st.last_adjust = now;
+            let restarting = st.last_adjust.is_none();
+            st.last_adjust = Some(now);
             st.base_cur = match st.base_cur {
                 Some((b, t)) if now.duration_since(t) < BASE_WINDOW => Some((b.min(rtt), t)),
-                Some((b, _)) => {
-                    st.base_prev = Some(b);
+                Some((b, t)) => {
+                    st.base_prev = (now.duration_since(t) < 2 * BASE_WINDOW).then_some(b);
                     Some((rtt, now))
                 }
                 None => Some((rtt, now)),
@@ -206,12 +234,17 @@ impl Pacer {
             let cur = st.base_cur.map_or(rtt, |(b, _)| b);
             let base = st.base_prev.map_or(cur, |p| p.min(cur));
             let queued = rtt.saturating_sub(base);
+            if st.limited && stale {
+                st.rate = st.rate.min(START_RATE);
+                st.busy = false;
+            }
             if st.limited && queued > target() {
                 let over = (queued.as_secs_f64() / target().as_secs_f64()).min(4.0);
                 st.rate = (st.rate * (1.0 - 0.125 * over)).max(MIN_RATE);
-            } else if st.limited && st.busy {
+            } else if st.limited && st.busy && !restarting {
                 st.rate = (st.rate * 1.1 + 64.0 * 1024.0).min(MAX_RATE);
             }
+            st.trim_credit();
             st.busy = false;
         }
         st.wake_front();
@@ -219,11 +252,13 @@ impl Pacer {
     }
     pub(crate) fn probe_timeout(&self) {
         let mut st = self.state();
-        self.refresh_activity(&mut st, Instant::now());
-        st.fill(Instant::now());
+        let now = Instant::now();
+        self.refresh_activity(&mut st, now);
+        st.fill(now);
         st.timed_out = true;
         if st.limited {
-            st.rate = (st.rate * 0.5).max(MIN_RATE);
+            st.rate = (st.rate * 0.5).clamp(MIN_RATE, START_RATE);
+            st.trim_credit();
         }
         st.busy = false;
         st.wake_front();
@@ -297,6 +332,7 @@ fn closed() -> io::Error {
 struct Turn {
     pacer: Arc<Pacer>,
     id: Option<u64>,
+    remaining: usize,
     timer: Option<Pin<Box<Sleep>>>,
 }
 impl Turn {
@@ -304,6 +340,7 @@ impl Turn {
         Self {
             pacer,
             id: None,
+            remaining: 0,
             timer: None,
         }
     }
@@ -322,6 +359,7 @@ impl Turn {
                 Waiter {
                     waker: cx.waker().clone(),
                     queued: false,
+                    retry: 0,
                 },
             );
             self.id = Some(id);
@@ -333,32 +371,54 @@ impl Turn {
         self.register(cx)?;
         let id = self.id.expect("registered");
         let mut st = self.pacer.state();
-        if !st.waiters[&id].queued {
-            st.waiters.get_mut(&id).expect("live turn").queued = true;
+        if st.closed {
+            return Poll::Ready(Err(closed()));
+        }
+        let waiter = st.waiters.get_mut(&id).expect("live turn");
+        if !waiter.queued {
+            waiter.queued = true;
+            waiter.retry = self.remaining;
             st.ready.push_back(id);
+        }
+        if st.ready.front() != Some(&id) {
+            return Poll::Pending;
         }
         let now = Instant::now();
         let activity = self.pacer.refresh_activity(&mut st, now);
-        if st.ready.front() != Some(&id)
-            || (st.limited && st.observed.is_none_or(|(_, at)| at.elapsed() >= PROBE_TIMEOUT) && !st.timed_out)
-        {
-            return Poll::Pending;
-        }
-        st.fill(now);
-        if st.limited && st.tokens < len as f64 {
-            let deadline =
-                now + Duration::from_secs_f64((len as f64 - st.tokens) / st.rate).max(Duration::from_micros(1));
-            let deadline = activity.expires.map_or(deadline, |expiry| expiry.min(deadline));
-            drop(st);
-            let timer = self
-                .timer
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
-            timer.as_mut().reset(deadline);
-            let _ = std::future::Future::poll(timer.as_mut(), cx);
-            return Poll::Pending;
-        }
         let charged = st.limited;
+        let len = if self.remaining != 0 {
+            self.remaining
+        } else if charged {
+            len.min(st.quantum())
+        } else {
+            len.min(QUANTUM)
+        };
         if charged {
+            let expiry = activity.expires.expect("active hold");
+            let stale = !st.timed_out
+                && st
+                    .observed
+                    .is_none_or(|(_, at)| now.duration_since(at) >= PROBE_TIMEOUT);
+            st.fill(now);
+            if stale || st.tokens < len as f64 {
+                // A stale probe can only be released by feedback or by the
+                // hold expiring. Don't strand the head if no probe arrives.
+                let deadline = if stale {
+                    expiry
+                } else {
+                    let wait = Duration::from_secs_f64((len as f64 - st.tokens) / st.rate);
+                    expiry.min(now + wait.max(Duration::from_micros(1)))
+                };
+                drop(st);
+                let timer = self
+                    .timer
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+                timer.as_mut().reset(deadline);
+                if timer.as_mut().poll(cx).is_ready() {
+                    cx.waker().wake_by_ref();
+                }
+                return Poll::Pending;
+            }
             st.tokens -= len as f64;
             st.held += len;
         }
@@ -379,12 +439,16 @@ impl Turn {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut permit = std::task::ready!(self.poll_grant(cx, data.len()))?;
-        match stream.poll_write_bytes(cx, data) {
+        // TCP/TLS may retain the encoded bytes across Pending. Always retry
+        // the identical slice, even if activity or the rate has since changed.
+        self.remaining = permit.len;
+        match stream.poll_write_bytes(cx, &data[..permit.len]) {
             Poll::Ready(Ok(0)) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "Low write made no progress",
             ))),
             Poll::Ready(Ok(n)) => {
+                self.remaining -= n;
                 permit.used = n;
                 Poll::Ready(Ok(n))
             }
@@ -397,11 +461,12 @@ impl Turn {
         self.register(cx)?;
         stream.poll_flush_bytes(cx)
     }
-    async fn write_all<S: RecordWrite>(&mut self, stream: &mut S, data: &[u8]) -> io::Result<()> {
-        for mut chunk in data.chunks(QUANTUM) {
-            while !chunk.is_empty() {
-                let n = poll_fn(|cx| self.poll_write(cx, stream, chunk)).await?;
-                chunk = &chunk[n..];
+    async fn write_all<S: RecordWrite>(&mut self, stream: &mut S, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            let n = poll_fn(|cx| self.poll_write(cx, stream, data)).await?;
+            data = &data[n..];
+            if self.remaining != 0 {
+                continue;
             }
             // A TLS buffer must not collect grants and flush them as a later
             // multi-stream burst. QUIC's adapter has no extra plaintext buffer.
@@ -432,8 +497,14 @@ impl Drop for Permit {
         let mut st = self.pacer.state();
         if self.charged {
             st.held -= self.len;
-            st.tokens = (st.tokens + (self.len - self.used) as f64).min(BURST - st.held as f64);
-            st.busy |= self.used > 0;
+            if self.used < self.len {
+                st.tokens += (self.len - self.used) as f64;
+                st.trim_credit();
+            }
+            if self.used > 0 {
+                st.last_send = Some(st.last_fill);
+                st.busy = true;
+            }
         }
         st.wake_front();
     }
@@ -522,6 +593,8 @@ mod tests {
         block_write: bool,
         block_flush: bool,
         partial: bool,
+        pending_len: Option<usize>,
+        recorded: Option<Vec<u8>>,
     }
     impl RecordWrite for Writer {
         async fn record(&mut self, _: &[u8], _: &[u8]) -> io::Result<()> {
@@ -531,10 +604,17 @@ mod tests {
             unreachable!()
         }
         fn poll_write_bytes(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+            if let Some(len) = self.pending_len.take() {
+                assert_eq!(data.len(), len, "transport already encoded the previous slice");
+            }
             if self.block_write {
+                self.pending_len = Some(data.len());
                 return Poll::Pending;
             }
             let n = if self.partial { data.len().min(257) } else { data.len() };
+            if let Some(bytes) = &mut self.recorded {
+                bytes.extend_from_slice(&data[..n]);
+            }
             self.bytes += n;
             Poll::Ready(Ok(n))
         }
@@ -557,7 +637,9 @@ mod tests {
     fn ready() -> Arc<Pacer> {
         let p = active_pacer();
         p.observe(Duration::from_millis(2));
-        p.state().tokens = BURST;
+        let mut st = p.state();
+        st.tokens = (2 * st.quantum()) as f64;
+        drop(st);
         p
     }
 
@@ -605,6 +687,150 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn stale_head_wakes_when_activity_expires_even_without_feedback() {
+        let p = active_pacer();
+        let start = Instant::now();
+        let mut writer = Writer::default();
+        tokio::time::timeout(
+            crate::activity::HOLD + PERIOD,
+            Paced { pacer: p.clone() }.write_all(&mut writer, &[0; QUANTUM]),
+        )
+        .await
+        .expect("no probe or activity callback to release the head")
+        .unwrap();
+        assert!(start.elapsed() >= crate::activity::HOLD);
+        assert_eq!(writer.bytes, QUANTUM);
+        assert_eq!(writer.flushes, 1);
+        assert!(!p.snapshot().limited);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_transport_retry_keeps_its_encoded_slice_and_pays_at_the_new_rate() {
+        let p = Arc::new(Pacer::new(Arc::default()));
+        let mut turn = Turn::new(p.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut writer = Writer {
+            block_write: true,
+            ..Writer::default()
+        };
+        let data = [0; QUANTUM];
+        assert!(turn.poll_write(&mut cx, &mut writer, &data).is_pending());
+        assert_eq!(writer.pending_len, Some(QUANTUM));
+        p.activity.note(crate::activity::Kind::Local);
+        p.state().rate = MIN_RATE;
+        p.observe(Duration::from_millis(2));
+        writer.block_write = false;
+        assert!(turn.poll_write(&mut cx, &mut writer, &data).is_pending());
+        // This old 16 KiB retry needs 62.5 ms. An intervening probe must
+        // not trim its accrued credit to the much smaller current burst.
+        tokio::time::advance(PERIOD).await;
+        p.observe(Duration::from_millis(2));
+        assert!(turn.poll_write(&mut cx, &mut writer, &data).is_pending());
+        tokio::time::advance(Duration::from_millis(13)).await;
+        assert!(matches!(
+            turn.poll_write(&mut cx, &mut writer, &data),
+            Poll::Ready(Ok(QUANTUM))
+        ));
+        assert_eq!(writer.bytes, QUANTUM);
+        assert!(turn.poll_write(&mut cx, &mut writer, &data).is_pending());
+        assert_eq!(p.state().held, 0);
+    }
+
+    // Drain grants shared by competing ready senders at one instant, before
+    // the simulated bottleneck can transmit any of the queued bytes.
+    fn burst_bytes(p: &Arc<Pacer>) -> usize {
+        let mut turns: [Turn; 4] = std::array::from_fn(|_| Turn::new(p.clone()));
+        let mut writer = Writer::default();
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..8 {
+            for turn in &mut turns {
+                match turn.poll_write(&mut cx, &mut writer, &[0; QUANTUM]) {
+                    Poll::Pending => return writer.bytes,
+                    Poll::Ready(result) => result.unwrap(),
+                };
+            }
+        }
+        panic!("unbounded Low burst")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_active_feedback_catches_idle_backlog_but_forgets_expired_baselines() {
+        let p = Arc::new(Pacer::new(Arc::default()));
+        p.observe(Duration::from_millis(2));
+        p.activity.note(crate::activity::Kind::Local);
+        p.activity_changed();
+        tokio::time::advance(PERIOD / 2).await;
+        p.observe(Duration::from_millis(22));
+        let reduced = p.snapshot().rate_bytes_per_second;
+        assert!(reduced < START_RATE as u64);
+        assert!(burst_bytes(&p) as f64 <= reduced as f64 * TARGET.as_secs_f64());
+        tokio::time::advance(2 * BASE_WINDOW).await;
+        p.activity.note(crate::activity::Kind::Local);
+        p.observe(Duration::from_millis(22));
+        assert_eq!(
+            p.snapshot().rate_bytes_per_second,
+            reduced,
+            "old minimum applied to a new window"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_feedback_resizes_stall_credit_before_the_next_grant() {
+        let p = active_pacer();
+        p.observe(Duration::from_millis(2));
+        // 200 ms of transport blockage used to bank the entire 256 KiB
+        // bucket: 250 ms of serialization on this 1 MiB/s FIFO.
+        tokio::time::advance(Duration::from_millis(200)).await;
+        p.observe(Duration::from_millis(102));
+        let link = 1024 * 1024;
+        assert_eq!(p.snapshot().rate_bytes_per_second, link);
+        let bytes = burst_bytes(&p);
+        let serialization = Duration::from_secs_f64(bytes as f64 / link as f64);
+        eprintln!("1 MiB/s simulated FIFO after 200 ms stall: {bytes} bytes, {serialization:?} serialization");
+        assert!(bytes > 0 && serialization <= TARGET, "{bytes} bytes, {serialization:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fresh_probes_cannot_bank_a_fast_rate_across_a_transport_stall() {
+        let p = ready();
+        p.state().rate = 32.0 * 1024.0 * 1024.0;
+        assert!(burst_bytes(&p) > 0);
+        for _ in 0..10 {
+            tokio::time::advance(PERIOD).await;
+            p.observe(Duration::from_millis(2));
+        }
+        assert!(p.snapshot().rate_bytes_per_second <= START_RATE as u64);
+        assert_eq!(burst_bytes(&p), 0);
+        tokio::time::advance(TARGET).await;
+        let bytes = burst_bytes(&p);
+        assert!(bytes > 0 && bytes as f64 <= START_RATE * TARGET.as_secs_f64());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_limits_catch_up_and_still_sustains_the_rate_floor() {
+        let p = active_pacer();
+        p.observe(Duration::from_millis(2));
+        p.state().rate = 32.0 * 1024.0 * 1024.0;
+        tokio::time::advance(PROBE_TIMEOUT).await;
+        assert_eq!(burst_bytes(&p), 0, "stale until explicit timeout");
+        p.probe_timeout();
+        assert!(p.snapshot().rate_bytes_per_second <= START_RATE as u64);
+        let bytes = burst_bytes(&p);
+        assert!(bytes > 0 && bytes as f64 <= START_RATE * TARGET.as_secs_f64());
+        for _ in 0..4 {
+            tokio::time::advance(PROBE_TIMEOUT).await;
+            p.probe_timeout();
+        }
+        assert_eq!(p.snapshot().rate_bytes_per_second, MIN_RATE as u64);
+        assert!(burst_bytes(&p) as f64 <= MIN_RATE * TARGET.as_secs_f64());
+        let mut writer = Writer::default();
+        let start = Instant::now();
+        Paced { pacer: p }.write_all(&mut writer, &[0; 65536]).await.unwrap();
+        assert_eq!(writer.bytes, 65536);
+        assert!((Duration::from_millis(250)..=Duration::from_millis(255)).contains(&start.elapsed()));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn four_streams_share_rate_and_do_not_get_new_bursts() {
         let p = ready();
         {
@@ -615,12 +841,13 @@ mod tests {
         }
         let start = Instant::now();
         let mut tasks = Vec::new();
+        let slice = p.state().quantum();
         for _ in 0..4 {
             let paced = Paced { pacer: p.clone() };
             tasks.push(tokio::spawn(async move {
                 let mut writer = Writer::default();
                 paced.write_all(&mut writer, &vec![0; 128 * 1024]).await.unwrap();
-                assert_eq!(writer.flushes, 8);
+                assert_eq!(writer.flushes * slice, writer.bytes);
                 writer.bytes
             }));
         }
@@ -642,6 +869,7 @@ mod tests {
     async fn ready_streams_rotate_and_blocked_transport_refunds_immediately() {
         let p = ready();
         p.state().tokens = 0.0;
+        let slice = p.state().quantum();
         let mut turns: Vec<_> = (0..4).map(|_| Turn::new(p.clone())).collect();
         let mut cx = Context::from_waker(Waker::noop());
         let mut writer = Writer::default();
@@ -649,7 +877,7 @@ mod tests {
             assert!(turn.poll_write(&mut cx, &mut writer, &[0; QUANTUM]).is_pending());
         }
         for expected in 0..16 {
-            p.state().tokens = QUANTUM as f64;
+            p.state().tokens = slice as f64;
             // Poll in adversarial order. Only the queue's head can spend.
             for offset in 1..4 {
                 assert!(
@@ -660,7 +888,7 @@ mod tests {
             }
             assert!(matches!(
                 turns[expected % 4].poll_write(&mut cx, &mut writer, &[0; QUANTUM]),
-                Poll::Ready(Ok(QUANTUM))
+                Poll::Ready(Ok(n)) if n == slice
             ));
             assert!(
                 turns[expected % 4]
@@ -669,7 +897,7 @@ mod tests {
             );
         }
         drop(turns);
-        p.state().tokens = QUANTUM as f64;
+        p.state().tokens = slice as f64;
         let mut blocked = Turn::new(p.clone());
         let mut blocked_writer = Writer {
             block_write: true,
@@ -680,12 +908,12 @@ mod tests {
                 .poll_write(&mut cx, &mut blocked_writer, &[0; QUANTUM])
                 .is_pending()
         );
-        assert_eq!(p.state().tokens, QUANTUM as f64);
+        assert_eq!(p.state().tokens, slice as f64);
         assert!(p.state().ready.is_empty());
         let mut fast = Turn::new(p.clone());
         assert!(matches!(
             fast.poll_write(&mut cx, &mut writer, &[0; QUANTUM]),
-            Poll::Ready(Ok(QUANTUM))
+            Poll::Ready(Ok(n)) if n == slice
         ));
         drop(blocked);
         drop(fast);
@@ -722,15 +950,22 @@ mod tests {
         let p = ready();
         let mut writer = Writer {
             partial: true,
+            recorded: Some(Vec::new()),
             ..Writer::default()
         };
+        let start = Instant::now();
+        let credit = p.state().tokens;
+        let body: Vec<u8> = (0..=255).cycle().take(65536).collect();
         Paced { pacer: p.clone() }
-            .record(&mut writer, &[0; 32], &[0; 65536])
+            .record(&mut writer, &[42; 32], &body)
             .await
             .unwrap();
-        assert_eq!(writer.bytes, 65568);
-        assert_eq!(writer.flushes, 5);
-        assert_eq!(p.state().tokens, BURST - 65568.0);
+        let bytes = writer.recorded.unwrap();
+        assert_eq!(&bytes[..32], &[42; 32]);
+        assert_eq!(&bytes[32..], &body);
+        assert_eq!(writer.flushes, bytes.len().div_ceil(p.state().quantum()));
+        let available = credit + start.elapsed().as_secs_f64() * START_RATE;
+        assert!((available - bytes.len() as f64 - p.state().tokens).abs() < 0.01);
         p.state().tokens = 0.0;
         let mut turn = Turn::new(p.clone());
         assert!(

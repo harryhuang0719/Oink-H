@@ -49,10 +49,17 @@ jobs:
             lazy_real_directory_publication_does_not_enumerate_children \
             placeholders_are_lazy_hydration_uses_whole_verified_stream_and_consumed_cleanup \
             empty_placeholders_verify_eof_before_publication
-      - name: Check wake recovery and refreshed addresses
+      - name: Check input pacing, menu actions, jitter and wake recovery
         shell: bash
         run: |
-          cargo test --locked -p oink-agent -p oink-network --lib -- wake_ member_candidates_merge
+          cargo test --locked -p oink-agent -p oink-network --lib -- \
+            pace::tests:: qos::priority::tests:: threads::input::rate_budget:: \
+            threads::input::driver::tests::motion:: coalesced_motion cursor_reconciliation target_cursor_ \
+            pointer_shortcut_command_reaches_hidden_target_over_the_input_wire \
+            inbound_replacement_does_not_replace_outbound_and_late_close_is_ignored \
+            source_press_discard_cannot_advance_virtual_motion_even_if_readback_times_out \
+            native_controls:: connection_quality:: wake_ member_candidates_merge
+          cargo test --locked -p oink-input --lib -- jitter:: cursor_reconciliation::
           cargo test --locked -p oink-network --test link_transport simultaneous_dials_and_all_direct_modes_have_complementary_roles
       - name: Copy a file and a folder via Shell from a private Cloud Files root
         shell: pwsh

@@ -217,12 +217,21 @@ define_class!(
             if let Ok(node) = super::node()
                 && let Ok(view) = node.device_cards() {
                 let system = objc2_foundation::NSLocale::preferredLanguages().firstObject().map_or_else(String::new, |s|s.to_string());
-                let language = node.ui_preferences().map(|p|p.ui_language).unwrap_or(crate::config::UiLanguage::Auto).resolve(&system);
-                let model = crate::native_controls::model(&view, language);
+                let (language, rate) = {
+                    let config = crate::node::lock(&node.inner.config);
+                    (config.settings.ui_language, config.settings.event_frequency)
+                };
+                let language = language.resolve(&system);
+                let model = crate::native_controls::model(&view, language, Some(rate));
                 let links = node.links().ok().map(|layer| layer.links());
+                let now = crate::connection_quality::now_ms_at(Instant::now());
                 let lines = crate::native_controls::status_lines(&view, language, |peer| {
                     let link = links.as_ref()?.by_peer(peer.0)?;
-                    (link.state == oink_network::link::LinkState::Ready).then_some((link.path, link.rtt))
+                    (link.state == oink_network::link::LinkState::Ready).then(|| crate::native_controls::MenuLink {
+                        path: link.path,
+                        rtt: link.rtt,
+                        slow_samples: crate::node::lock(&node.inner.quality).slow_samples(peer.0, now),
+                    })
                 });
                 let menu = crate::native_controls::macos::Menu::with_status(&model, &lines, |id| {
                     let id = id.to_owned();

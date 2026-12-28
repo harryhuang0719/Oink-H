@@ -255,12 +255,13 @@ pub enum Signal {
     },
 }
 impl Signal {
+    pub(crate) const SLOW_RTT_MS: f64 = 50.;
     pub fn online(rtt_ms: Option<f64>) -> Self {
         match rtt_ms.filter(|v| v.is_finite() && *v >= 0.) {
             Some(rtt_ms) => {
                 let (bars, colour) = if rtt_ms < 20. {
                     (3, SignalColour::Green)
-                } else if rtt_ms <= 50. {
+                } else if rtt_ms <= Self::SLOW_RTT_MS {
                     (2, SignalColour::Yellow)
                 } else {
                     (1, SignalColour::Red)

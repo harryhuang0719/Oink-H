@@ -2,7 +2,7 @@
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-use crate::{config::UiLanguage, device_cards::*};
+use crate::{api::EventFrequency, config::UiLanguage, device_cards::*};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -21,6 +21,19 @@ pub struct Group {
 pub struct Model {
     pub groups: Vec<Group>,
     pub tasks: Vec<Item>,
+}
+
+const POINTER_RATES: [(&str, EventFrequency); 4] = [
+    ("rate-125", EventFrequency::Hz125),
+    ("rate-250", EventFrequency::Hz250),
+    ("rate-500", EventFrequency::Hz500),
+    ("rate-unlimited", EventFrequency::Unlimited),
+];
+
+fn rate_command(id: &str) -> Option<EventFrequency> {
+    POINTER_RATES
+        .iter()
+        .find_map(|&(key, rate)| (id == key).then_some(rate))
 }
 
 fn label(language: UiLanguage, id: &str) -> &'static str {
@@ -49,6 +62,36 @@ fn label(language: UiLanguage, id: &str) -> &'static str {
         "game-off" => ["Off", "关闭", "オフ", "끄기", "關閉", "Desativado"],
         "audio-forward" => ["Forward", "转发", "転送", "전달", "轉送", "Redirecionar"],
         "audio-exit" => ["Audio exit", "出口", "音声出力先", "오디오 출력", "出口", "Saída"],
+        "pointer-rate" => [
+            "Pointer rate",
+            "指针发送频率",
+            "ポインタ送信頻度",
+            "포인터 전송 빈도",
+            "指標傳送頻率",
+            "Frequência do ponteiro",
+        ],
+        "rate-125" => ["125 Hz"; 6],
+        "rate-250" => ["250 Hz"; 6],
+        "rate-500" => ["500 Hz"; 6],
+        "rate-unlimited" => ["Unlimited", "不限制", "制限なし", "제한 없음", "不限制", "Sem limite"],
+        "minute" => [
+            "Last minute",
+            "近 1 分钟",
+            "過去 1 分",
+            "지난 1분",
+            "近 1 分鐘",
+            "Último minuto",
+        ],
+        #[cfg(windows)]
+        "recall" => [
+            "Bring pointer back to this PC",
+            "召回指针到本机",
+            "この PC にポインタを戻す",
+            "이 PC로 포인터 가져오기",
+            "將指標移回本機",
+            "Trazer o ponteiro para este PC",
+        ],
+        #[cfg(not(windows))]
         "recall" => [
             "Bring pointer back to this Mac",
             "召回指针到本机",
@@ -160,18 +203,26 @@ fn label(language: UiLanguage, id: &str) -> &'static str {
     }]
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct MenuLink {
+    pub path: oink_network::link::LinkPath,
+    pub rtt: Option<std::time::Duration>,
+    pub slow_samples: Option<(usize, usize)>,
+}
+
 /// Card snapshots omit timing-only changes. Read the current link table once
 /// when the menu opens, never subscribe the resident backend to UI telemetry.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn status_lines(
     view: &DeviceCardsView,
     language: UiLanguage,
-    mut lookup: impl FnMut(crate::api::DeviceKey) -> Option<(oink_network::link::LinkPath, Option<std::time::Duration>)>,
+    mut lookup: impl FnMut(crate::api::DeviceKey) -> Option<MenuLink>,
 ) -> Vec<String> {
     use oink_network::link::LinkPath;
     use std::fmt::Write;
 
     let mut lines = vec![String::new()];
+    let mut count = 0;
     let mut paused = false;
     for card in &view.cards {
         let suspended = card.pause.as_ref().is_some_and(|p| p.paused);
@@ -182,9 +233,15 @@ pub(crate) fn status_lines(
         if !matches!(card.connection, CardConnection::Online { .. }) {
             continue;
         }
-        let Some((path, rtt)) = lookup(card.device) else {
+        let Some(MenuLink {
+            path,
+            rtt,
+            slow_samples,
+        }) = lookup(card.device)
+        else {
             continue;
         };
+        count += 1;
         let kind = match path {
             LinkPath::Direct => "direct",
             LinkPath::Relayed { .. } => "relay",
@@ -198,8 +255,17 @@ pub(crate) fn status_lines(
             let _ = write!(line, " · {}", label(language, "paused"));
         }
         lines.push(line);
+        if !suspended
+            && rtt.is_some()
+            && let Some((slow, total)) = slow_samples
+        {
+            lines.push(format!(
+                "{} · {slow}/{total} > {:.0} ms",
+                label(language, "minute"),
+                Signal::SLOW_RTT_MS
+            ));
+        }
     }
-    let count = lines.len() - 1;
     lines[0] = if paused {
         format!("Oink-H · {}", label(language, "paused"))
     } else if count == 0 {
@@ -216,7 +282,7 @@ fn invokable(action: Option<&CardAction>) -> bool {
 
 /// The caller resolves Auto using the native process's preferred UI language.
 /// Unknown facts never imply a selected mode or an available mutation.
-pub fn model(view: &DeviceCardsView, language: UiLanguage) -> Model {
+pub fn model(view: &DeviceCardsView, language: UiLanguage, rate: Option<EventFrequency>) -> Model {
     let card = view.cards.iter().find(|c| c.is_self);
     let status = card.and_then(|c| c.status.as_ref());
     let entry = |id, checked, enabled| Item {
@@ -303,7 +369,7 @@ pub fn model(view: &DeviceCardsView, language: UiLanguage) -> Model {
     let locked = status.is_some_and(|s| s.cursor.locked_device.is_some());
     let hidden = status.is_some_and(|s| s.screen.configured_mode == Some(SharingMode::Local));
     let pause = card.and_then(|c| c.pause.as_ref());
-    Model {
+    let mut menu = Model {
         groups: vec![
             group(
                 "keyboard",
@@ -349,7 +415,6 @@ pub fn model(view: &DeviceCardsView, language: UiLanguage) -> Model {
             ),
         ],
         tasks: vec![
-            #[cfg(target_os = "macos")]
             entry("recall", None, status.is_some() && !pause.is_some_and(|p| p.paused)),
             entry(
                 if locked { "unlock" } else { "lock" },
@@ -380,7 +445,15 @@ pub fn model(view: &DeviceCardsView, language: UiLanguage) -> Model {
             entry("show", None, true),
             entry("quit", None, true),
         ],
+    };
+    if let Some(current) = rate {
+        let rates = POINTER_RATES
+            .iter()
+            .map(|&(id, rate)| entry(id, Some(rate == current), true))
+            .collect();
+        menu.groups.insert(2, group("pointer-rate", rates));
     }
+    menu
 }
 
 /// Stable argument values contain no device identity or revision token. A launch
@@ -394,29 +467,31 @@ pub fn launch_command(args: impl IntoIterator<Item = String>) -> Option<String> 
         return None;
     }
     let id = &args[1];
-    matches!(
-        id.as_str(),
-        "keyboard-disabled"
-            | "keyboard-local"
-            | "keyboard-shared"
-            | "mouse-disabled"
-            | "mouse-local"
-            | "mouse-shared"
-            | "game-auto"
-            | "game-on"
-            | "game-off"
-            | "audio-local"
-            | "audio-forward"
-            | "audio-exit"
-            | "microphone-local"
-            | "microphone-shared"
-            | "lock"
-            | "unlock"
-            | "show"
-            | "pause"
-            | "resume"
-            | "quit"
-    )
+    (rate_command(id).is_some()
+        || matches!(
+            id.as_str(),
+            "keyboard-disabled"
+                | "keyboard-local"
+                | "keyboard-shared"
+                | "mouse-disabled"
+                | "mouse-local"
+                | "mouse-shared"
+                | "game-auto"
+                | "game-on"
+                | "game-off"
+                | "audio-local"
+                | "audio-forward"
+                | "audio-exit"
+                | "microphone-local"
+                | "microphone-shared"
+                | "recall"
+                | "lock"
+                | "unlock"
+                | "show"
+                | "pause"
+                | "resume"
+                | "quit"
+        ))
     .then(|| id.clone())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,11 +506,17 @@ pub fn dispatch(api: &dyn crate::api::AgentApi, id: &str) -> crate::api::ApiResu
     if let Some(action) = shell_command(id) {
         return Ok(Some(action));
     }
+    if let Some(rate) = rate_command(id) {
+        api.set_input_settings(
+            serde_json::from_value(serde_json::json!({"event_frequency": rate})).expect("typed motion frequency"),
+        )?;
+        return Ok(None);
+    }
     let unavailable = || ApiError::Unavailable {
         message: "native control is unavailable".into(),
     };
     let mut view = api.device_cards()?;
-    let menu = model(&view, UiLanguage::English);
+    let menu = model(&view, UiLanguage::English, None);
     if !menu
         .tasks
         .iter()
@@ -445,7 +526,6 @@ pub fn dispatch(api: &dyn crate::api::AgentApi, id: &str) -> crate::api::ApiResu
         return Err(unavailable());
     }
     let card = view.cards.iter().find(|c| c.is_self).ok_or_else(unavailable)?;
-    #[cfg(target_os = "macos")]
     if id == "recall" {
         api.return_pointer_home()?;
         return Ok(None);
@@ -593,7 +673,7 @@ mod tests {
     }
     #[test]
     fn native_menu_keeps_unknown_modes_unchecked_and_unavailable() {
-        let model = model(&cards(), UiLanguage::English);
+        let model = model(&cards(), UiLanguage::English, None);
         assert_eq!(
             model.groups.iter().map(|g| g.id).collect::<Vec<_>>(),
             ["keyboard", "mouse", "game", "audio", "microphone"]
@@ -640,7 +720,7 @@ mod tests {
             reason: PauseReason::LocalUser,
             revision: DecimalU64(1),
         });
-        let model = model(&view, UiLanguage::English);
+        let model = model(&view, UiLanguage::English, None);
         for id in ["mouse-disabled", "keyboard-disabled", "game-off"] {
             assert_eq!(item(&model, id).checked, Some(true));
         }
@@ -651,7 +731,6 @@ mod tests {
             status_lines(&view, UiLanguage::English, |_| None),
             ["Oink-H · Sharing paused"]
         );
-        #[cfg(target_os = "macos")]
         assert!(!item(&model, "recall").enabled);
     }
     #[test]
@@ -668,7 +747,7 @@ mod tests {
             can_set: false,
             refusal: None,
         });
-        let menu = model(&view, UiLanguage::SimplifiedChinese);
+        let menu = model(&view, UiLanguage::SimplifiedChinese, None);
         assert_eq!(
             menu.groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>(),
             ["键盘", "鼠标", "游戏模式", "音频", "麦克风"]
@@ -692,19 +771,39 @@ mod tests {
         let en = UiLanguage::English;
         assert_eq!(status_lines(&view, en, |_| None), ["Oink-H · Waiting for devices"]);
         let current = status_lines(&view, en, |_| {
-            Some((LinkPath::Direct, Some(std::time::Duration::from_millis(17))))
+            Some(MenuLink {
+                path: LinkPath::Direct,
+                rtt: Some(std::time::Duration::from_millis(17)),
+                slow_samples: Some((4, 58)),
+            })
         });
-        assert_eq!(current, ["Oink-H · Connected (1)", "Desk PC · Direct · 17 ms"]);
+        assert_eq!(
+            current,
+            [
+                "Oink-H · Connected (1)",
+                "Desk PC · Direct · 17 ms",
+                "Last minute · 4/58 > 50 ms"
+            ]
+        );
         let relay = LinkPath::Relayed {
             via: oink_foundation::DeviceId([3; 32]),
         };
-        let rows = status_lines(&view, UiLanguage::SimplifiedChinese, |_| Some((relay, None)));
+        let rows = status_lines(&view, UiLanguage::SimplifiedChinese, |_| {
+            Some(MenuLink {
+                path: relay,
+                rtt: None,
+                slow_samples: Some((2, 6)),
+            })
+        });
         assert_eq!(rows, ["Oink-H · 已连接 (1)", "Desk PC · 中继"]);
     }
 
     #[test]
     fn every_menu_label_is_translated_in_every_language() {
-        const IDS: [&str; 32] = [
+        const IDS: [&str; 35] = [
+            "pointer-rate",
+            "rate-unlimited",
+            "minute",
             "recall",
             "online",
             "waiting",
@@ -739,7 +838,7 @@ mod tests {
             "show",
         ];
         // Every id the model can emit must be in the list above.
-        let menu = model(&cards(), UiLanguage::English);
+        let menu = model(&cards(), UiLanguage::English, None);
         for id in menu
             .groups
             .iter()
@@ -766,7 +865,7 @@ mod tests {
                 }
             }
         }
-        let menu = model(&cards(), UiLanguage::TraditionalChinese);
+        let menu = model(&cards(), UiLanguage::TraditionalChinese, None);
         assert_eq!(
             menu.groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>()[..3],
             ["鍵盤", "滑鼠", "遊戲模式"]
@@ -783,6 +882,11 @@ mod launch_tests {
         let command = |args: &[&str]| launch_command(args.iter().map(|s| s.to_string()));
         assert_eq!(command(&[ARGUMENT, "mouse-disabled"]), Some("mouse-disabled".into()));
         assert_eq!(command(&[ARGUMENT, "pause"]), Some("pause".into()));
+        assert_eq!(command(&[ARGUMENT, "recall"]), Some("recall".into()));
+        assert_eq!(command(&[ARGUMENT, "rate-1000"]), None);
+        for (id, _) in POINTER_RATES {
+            assert_eq!(command(&[ARGUMENT, id]).as_deref(), Some(id));
+        }
         for args in [
             vec![],
             vec![ARGUMENT],
@@ -804,6 +908,41 @@ mod dispatch_tests {
         snapshot_tests::{Displays, start_with_clip, until},
     };
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tray_rate_choices_preserve_other_input_settings_and_follow_external_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let net = oink_test_support::network_config(home.path().into(), "synthetic", 0);
+        let node = start_with_clip(&net, &Displays::new("screen"), None).await;
+        let n = node.clone();
+        tokio::task::spawn_blocking(move || {
+            n.set_input_settings(serde_json::from_value(serde_json::json!({"device_gain":1.25})).unwrap())
+                .unwrap();
+            for (id, rate) in POINTER_RATES.into_iter().rev() {
+                dispatch(&n, id).unwrap();
+                let settings = n.input_settings().unwrap();
+                assert_eq!(settings.event_frequency, rate);
+                assert_eq!(settings.device_gain, 1.25);
+                let view = n.device_cards().unwrap();
+                let menu = model(&view, UiLanguage::English, Some(settings.event_frequency));
+                for (action, _) in POINTER_RATES {
+                    assert_eq!(item_checked(&menu, action), action == id);
+                }
+            }
+            fn item_checked(menu: &Model, action: &str) -> bool {
+                menu.groups
+                    .iter()
+                    .flat_map(|g| &g.items)
+                    .find(|i| i.id == action)
+                    .unwrap()
+                    .checked
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        node.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_exit_choice_remains_checked_when_output_is_unavailable() {
         let home = tempfile::tempdir().unwrap();
         let net = oink_test_support::network_config(home.path().into(), "synthetic", 0);
@@ -816,7 +955,7 @@ mod dispatch_tests {
         .unwrap()
         .unwrap();
         until("exit action ready", || {
-            model(&node.device_cards().unwrap(), UiLanguage::English)
+            model(&node.device_cards().unwrap(), UiLanguage::English, None)
                 .groups
                 .iter()
                 .flat_map(|g| &g.items)
@@ -829,7 +968,7 @@ mod dispatch_tests {
             .unwrap()
             .unwrap();
         until("native exit selected", || {
-            model(&node.device_cards().unwrap(), UiLanguage::English)
+            model(&node.device_cards().unwrap(), UiLanguage::English, None)
                 .groups
                 .iter()
                 .flat_map(|g| &g.items)
@@ -838,7 +977,7 @@ mod dispatch_tests {
         .await;
         // This node deliberately has no native output. The durable exit choice
         // remains selected, while Local remains an available recovery action.
-        let menu = model(&node.device_cards().unwrap(), UiLanguage::English);
+        let menu = model(&node.device_cards().unwrap(), UiLanguage::English, None);
         let local = menu
             .groups
             .iter()
@@ -879,7 +1018,7 @@ mod dispatch_tests {
             "resume",
         ] {
             until("native action is available", || {
-                let menu = model(&node.device_cards().unwrap(), UiLanguage::English);
+                let menu = model(&node.device_cards().unwrap(), UiLanguage::English, None);
                 menu.tasks
                     .iter()
                     .chain(menu.groups.iter().flat_map(|g| &g.items))
@@ -906,7 +1045,7 @@ mod dispatch_tests {
                         done.result,
                     );
                 }
-                let menu = model(&node.device_cards().unwrap(), UiLanguage::English);
+                let menu = model(&node.device_cards().unwrap(), UiLanguage::English, None);
                 match id {
                     "pause" => menu.tasks.iter().any(|item| item.id == "resume"),
                     "resume" => menu.tasks.iter().any(|item| item.id == "pause"),

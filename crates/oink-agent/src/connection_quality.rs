@@ -50,6 +50,43 @@ impl History {
         self.sampled_at_ms = at_ms;
         self.revision += 1;
     }
+    /// Status only needs the raw samples, not two sorted percentile windows
+    /// and the full UI view for every peer.
+    pub(crate) fn rtt_history_ms(&self, peer: DeviceId, at_ms: u64) -> Vec<f64> {
+        let Some(samples) = self.peers.get(&peer) else {
+            return Vec::new();
+        };
+        let mut result = Vec::with_capacity(samples.len());
+        result.extend(
+            samples
+                .iter()
+                .filter(|s| at_ms.saturating_sub(s.at_ms) < WINDOW_MS)
+                .filter_map(|s| s.rtt_ms),
+        );
+        result
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn slow_samples(&self, peer: DeviceId, at_ms: u64) -> Option<(usize, usize)> {
+        let history = self.peers.get(&peer)?;
+        let last = history.back()?;
+        if last.rtt_ms.is_none() || at_ms.saturating_sub(last.at_ms) > 2_000 {
+            return None;
+        }
+        let mut slow = 0;
+        let mut count = 0;
+        for rtt in history
+            .iter()
+            .rev()
+            .take_while(|s| at_ms.saturating_sub(s.at_ms) < 60_000)
+            .filter_map(|s| s.rtt_ms)
+        {
+            count += 1;
+            slow += usize::from(rtt > crate::device_cards::Signal::SLOW_RTT_MS);
+        }
+        (count >= 5).then_some((slow, count))
+    }
+
     pub fn view(&self, at_ms: u64) -> ConnectionQuality {
         let mut peers: Vec<_> = self
             .peers
@@ -178,6 +215,27 @@ mod tests {
         assert_eq!(ipc["p90_ms"], 1500.);
         assert!(ipc.get("average_jitter_ms").is_none());
         assert!(ipc.get("max_jitter_ms").is_none());
+    }
+
+    #[test]
+    fn last_minute_counts_only_recent_measured_rtt_and_never_reports_stale_data() {
+        let peer = DeviceId([2; 32]);
+        let mut history = History::default();
+        for (i, rtt) in [Some(88.), Some(3.), None, Some(51.), Some(50.), Some(9.), Some(190.)]
+            .into_iter()
+            .enumerate()
+        {
+            history.record(i as u64 * 1000, [(peer, "Peer".into(), LinkKind::Direct, rtt)]);
+        }
+        assert_eq!(history.slow_samples(peer, 6_000), Some((3, 6)));
+        assert_eq!(history.slow_samples(peer, 9_000), None);
+        history.record(60_000, [(peer, "Peer".into(), LinkKind::Direct, Some(4.))]);
+        assert_eq!(history.slow_samples(peer, 60_000), Some((2, 6)));
+        assert_eq!(history.rtt_history_ms(peer, 300_000), [3., 51., 50., 9., 190., 4.]);
+        history.record(61_000, [(peer, "Peer".into(), LinkKind::Direct, None)]);
+        assert_eq!(history.slow_samples(peer, 61_000), None);
+        history.record(62_000, []);
+        assert!(history.rtt_history_ms(peer, 62_000).is_empty());
     }
 
     #[test]

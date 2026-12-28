@@ -6,11 +6,13 @@ use tauri::{AppHandle, Manager};
 struct Snapshot {
     view: Option<DeviceCardsView>,
     language: UiLanguage,
+    rate: Option<oink_agent::api::EventFrequency>,
     rendered: Option<oink_agent::native_controls::Model>,
 }
 static SNAPSHOT: Mutex<Snapshot> = Mutex::new(Snapshot {
     view: None,
     language: UiLanguage::Auto,
+    rate: None,
     rendered: None,
 });
 
@@ -21,6 +23,12 @@ pub fn cards(app: &AppHandle, view: &DeviceCardsView) {
 pub fn language(app: &AppHandle, language: UiLanguage) {
     SNAPSHOT.lock().unwrap().language = language;
     refresh(app);
+}
+#[cfg(windows)]
+pub fn pointer_rate(app: &AppHandle, rate: oink_agent::api::EventFrequency) {
+    if SNAPSHOT.lock().unwrap().rate.replace(rate) != Some(rate) {
+        refresh(app);
+    }
 }
 pub fn initialize(app: &AppHandle) {
     refresh(app);
@@ -110,7 +118,7 @@ fn refresh(app: &AppHandle) {
     };
     let model = snapshot.view.as_ref().map_or_else(
         || oink_agent::native_controls::disconnected_model(language),
-        |view| oink_agent::native_controls::model(view, language),
+        |view| oink_agent::native_controls::model(view, language, snapshot.rate),
     );
     if snapshot.rendered.as_ref() == Some(&model) {
         return;

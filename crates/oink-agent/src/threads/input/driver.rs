@@ -37,11 +37,12 @@ struct Pair {
     remote_fence: Option<(u64, Instant)>,
     wait_lock_ack: bool,
     legacy_barrier: Option<u64>,
-    first_motion_epoch: Option<u64>,
+    entry_epoch: u64,
+    first_motion: bool,
     admission: Option<wire::PeerAdmission>,
     outbound: Option<(SendStream, Option<DatagramSend>)>,
     inbound: Option<(RecvStream, Option<DatagramRecv>)>,
-    lookahead: Option<(Vec<u8>, Instant)>,
+    lookahead: Option<Lookahead>,
     opening: usize,
     attached: bool,
     peer_paused: bool,
@@ -64,6 +65,11 @@ impl Pair {
             (Which::Outbound, code)
         })
     }
+}
+struct Lookahead {
+    bytes: Vec<u8>,
+    at: Instant,
+    motion_scope: Option<u64>,
 }
 struct Motion {
     at: Instant,
@@ -193,7 +199,7 @@ impl Driver {
                 );
             }
             if let Some((stream, motion)) = &pair.inbound {
-                include(pair.lookahead.as_ref().map(|(_, at)| *at), "reliable lookahead");
+                include(pair.lookahead.as_ref().map(|next| next.at), "reliable lookahead");
                 include(stream.oldest_pending(), "reliable receive");
                 include(
                     motion.as_ref().and_then(DatagramRecv::oldest_pending),
@@ -366,6 +372,7 @@ impl Driver {
         // that stream. Only our own ticket must be renewed on reattachment.
         for peer in self.pairs.keys().copied().collect::<Vec<_>>() {
             self.release_input(peer);
+            self.pairs.get_mut(&peer).unwrap().entry_epoch = 0;
         }
         self.adapter.router_mut().begin_group_join();
     }
@@ -723,6 +730,13 @@ impl Driver {
         if self.cursor.pending.as_ref().is_some_and(|p| p.peer == peer) {
             self.cursor.pending = None;
         }
+        if pair.lookahead.as_ref().is_some_and(|next| next.motion_scope.is_some()) {
+            pair.lookahead = None;
+        }
+        pair.first_motion = false;
+        if self.motion.as_ref().is_some_and(|m| m.peer == peer) {
+            self.motion = None;
+        }
         if !pair.attached {
             return;
         }
@@ -824,9 +838,6 @@ impl Driver {
         let Some(stream) = stream else {
             return;
         };
-        if which == Which::Outbound && self.motion.as_ref().is_some_and(|m| m.peer == peer) {
-            self.motion = None;
-        }
         self.detach(peer);
         if which == Which::Inbound {
             self.adapter.clear_received(peer);
@@ -1287,7 +1298,6 @@ impl Driver {
                 if let Some(pair) = self.pairs.get_mut(&peer) {
                     pair.outbound = None;
                 }
-                self.motion = self.motion.take().filter(|m| m.peer != peer);
                 self.detach(peer);
             }
             InputCommand::Inbound {
@@ -1638,8 +1648,10 @@ impl Driver {
             let received = self.pairs.get_mut(&peer).and_then(|pair| {
                 let stream = &mut pair.inbound.as_mut()?.0;
                 Some(match pair.lookahead.take() {
-                    Some(next) => Ok(Some(next)),
-                    None => stream.take_timed(),
+                    Some(next) if next.motion_scope.is_none_or(|scope| scope == self.cursor.scope) => {
+                        Ok(Some((next.bytes, next.at)))
+                    }
+                    _ => stream.take_timed(),
                 })
             });
             match received {
@@ -2167,12 +2179,21 @@ impl Driver {
             self.adapter.router_mut().set_input_suspended(true);
             outputs.extend(self.adapter.router_mut().drain_outputs());
         }
-        // Before posting even the first focus entry. A received packet's
-        // transport ACK can already be in flight when we learn its source.
+        // A normal handoff still has final motion and focus frames to drain.
+        // Suspension and explicit pause are hard stops, never drain windows.
         #[cfg(target_os = "macos")]
-        self.snapshots
-            .priority
-            .set_input(!self.paused && self.update_hold.is_none() && self.adapter.router().forwarding_input());
+        if self.paused
+            || self.update_hold.is_some()
+            || self.stopping
+            || self.environment.system_sleeping
+            || self.adapter.router().paused()
+        {
+            self.snapshots.priority.set_input(false);
+        } else {
+            self.snapshots
+                .priority
+                .update_input(self.adapter.router().forwarding_input());
+        }
         // A plain local delta changes cursor coordinates, which are not in the
         // heartbeat. Keep all stateful callbacks, polls and reliable posts on
         // the refresh path, including a safety transition or closed writer.
@@ -2441,12 +2462,6 @@ impl Driver {
         let time = self.input_time.filter(|_| {
             crate::diagnostics::keyboard::message_source(self.local, &message) == Some(origin.unwrap_or(self.local))
         });
-        if let Message::Control(ControlMsg::FocusEnter { epoch, .. } | ControlMsg::MovePointerEnter { epoch, .. }) =
-            &message
-            && let Some(pair) = self.pairs.get_mut(&peer)
-        {
-            pair.first_motion_epoch = Some(*epoch);
-        }
         let Some(stream) = self
             .pairs
             .get(&peer)
@@ -2495,27 +2510,35 @@ impl Driver {
             self.flush_motion_for(crate::diagnostics::handoff::FlushReason::TargetChanged, Some(peer));
         }
         if let Message::Input(InputMsg::Motion { seq, dx, dy }) = message {
-            let due = self.budget.ready_at(self.now);
-            let crossing = self
-                .pairs
-                .get_mut(&peer)
-                .and_then(|pair| pair.first_motion_epoch.take())
-                .map(|epoch| {
-                    let token = TimingToken { epoch, sequence: seq };
-                    let mut event = TimingEvent::new(TimingStage::MotionPacing, token);
-                    event.elapsed_us = due.saturating_duration_since(self.now).as_micros() as u64;
-                    // Low 16 bits: Hz (0=unlimited); bit16: existing coalesced tail;
-                    // bit17: first motion must wait for the pacing deadline.
-                    event.code = match self.budget.frequency() {
-                        crate::api::EventFrequency::Hz125 => 125,
-                        crate::api::EventFrequency::Hz250 => 250,
-                        crate::api::EventFrequency::Hz500 => 500,
-                        crate::api::EventFrequency::Unlimited => 0,
-                    } | (u32::from(self.motion.is_some()) << 16)
-                        | (u32::from(due > self.now) << 17);
-                    handoff_timing::emit(event);
-                    (token, self.now)
-                });
+            let entry = self.pairs.get_mut(&peer).and_then(|pair| {
+                if !pair.first_motion || (dx == 0. && dy == 0.) {
+                    return None;
+                }
+                pair.first_motion = false;
+                let router = self.adapter.router();
+                (!router.paused() && router.focus_claim() == (pair.entry_epoch, peer)).then_some(pair.entry_epoch)
+            });
+            let due = if entry.is_some() {
+                self.budget.reserve_first_motion(self.now)
+            } else {
+                self.budget.ready_at(self.now)
+            };
+            let crossing = entry.map(|epoch| {
+                let token = TimingToken { epoch, sequence: seq };
+                let mut event = TimingEvent::new(TimingStage::MotionPacing, token);
+                event.elapsed_us = due.saturating_duration_since(self.now).as_micros() as u64;
+                // Low 16 bits: Hz (0=unlimited); bit16: existing coalesced tail;
+                // bit17: first motion must wait for the pacing deadline.
+                event.code = match self.budget.frequency() {
+                    crate::api::EventFrequency::Hz125 => 125,
+                    crate::api::EventFrequency::Hz250 => 250,
+                    crate::api::EventFrequency::Hz500 => 500,
+                    crate::api::EventFrequency::Unlimited => 0,
+                } | (u32::from(self.motion.is_some()) << 16)
+                    | (u32::from(due > self.now) << 17);
+                handoff_timing::emit(event);
+                (token, self.now)
+            });
             if self.motion.is_none() && due <= self.now {
                 self.budget.consume(self.now);
                 self.post(
@@ -2719,6 +2742,18 @@ impl Driver {
             trace.dnd_message(peer, true, &message);
         }
         if self.post_bytes(peer, &buffer[..len], datagram) {
+            // Only a committed entry arms the next movement. Repairing the
+            // same focus after a stream replacement must not grant it again.
+            if let Message::Control(ControlMsg::FocusEnter { epoch, .. } | ControlMsg::MovePointerEnter { epoch, .. }) =
+                &message
+                && self.adapter.router().focus_claim() == (*epoch, peer)
+                && let Some(pair) = self.pairs.get_mut(&peer)
+                && pair.attached
+                && *epoch > pair.entry_epoch
+            {
+                pair.entry_epoch = *epoch;
+                pair.first_motion = true;
+            }
             if let Message::Dnd(DndMsg::Notice(notice)) = &message
                 && notice.key.offer.clip.origin == self.local
             {

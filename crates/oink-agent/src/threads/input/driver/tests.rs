@@ -338,9 +338,18 @@ fn pointer_shortcut_command_reaches_hidden_target_over_the_input_wire() {
         .adapter
         .router_mut()
         .set_layout(Arc::new(oink_routing::TopologyLayout::from_layout(&layout, &owners)));
+    h.driver.budget.consume(h.driver.now);
+    h.driver.budget.consume(h.driver.now);
     h.driver.command(InputCommand::MovePointerTo(peer()));
     assert_eq!(h.driver.adapter.router().focus().holder, peer());
     assert!(drain(&mut read).iter().any(|m| matches!(m, Message::Control(ControlMsg::MovePointerEnter { display, pos, .. }) if display == "screen" && *pos == fixture_display().bounds.center())));
+    let movement = Message::Input(InputMsg::Motion {
+        seq: 1,
+        dx: 0.1,
+        dy: 0.,
+    });
+    h.driver.send(peer(), movement.clone());
+    assert_eq!(drain(&mut read), [movement]);
 }
 
 #[test]
@@ -2969,9 +2978,16 @@ fn target_cursor_local_revision_requires_fresh_read_without_consuming_delta_twic
 }
 #[test]
 fn target_cursor_game_roundtrip_discards_old_batch_even_with_same_focus() {
-    let (mut h, _, _) = target_cursor_fixture();
+    let (mut h, _, writer) = target_cursor_fixture();
     target_cursor_move(&mut h, 1);
     let tx = target_cursor_replace_read(&mut h);
+    let reversal = Message::Input(InputMsg::Motion {
+        seq: 2,
+        dx: -0.001,
+        dy: 0.,
+    });
+    writer.post(encode(&reversal).unwrap()).unwrap();
+    assert!(!h.driver.read());
     tx.send(target_cursor_sample(&h, 400.)).unwrap();
     let focus = h.driver.adapter.router().focus();
     h.driver.command(InputCommand::GameMode(GameMode::On));
@@ -2979,7 +2995,8 @@ fn target_cursor_game_roundtrip_discards_old_batch_even_with_same_focus() {
     h.driver.cursor_resume();
     assert!(h.driver.cursor.pending.is_none());
     assert_eq!(h.driver.adapter.router().focus(), focus);
-    target_cursor_move(&mut h, 2);
+    assert!(!h.driver.read(), "the split reversal must not enter the new scope");
+    target_cursor_move(&mut h, 3);
     let tx = target_cursor_replace_read(&mut h);
     tx.send(target_cursor_sample(&h, 500.)).unwrap();
     h.driver.cursor_resume();
@@ -3031,6 +3048,104 @@ fn target_cursor_no_reconciliation_for_game_relative_motion() {
         }),
         false
     ));
+}
+
+#[test]
+fn target_cursor_backlog_cannot_cancel_an_edge_crossing_with_the_next_reversal() {
+    let (mut h, _, writer) = target_cursor_fixture();
+    h.driver.message(
+        peer(),
+        Message::Input(InputMsg::Motion {
+            seq: 1,
+            dx: 0.05,
+            dy: 0.,
+        }),
+    );
+    let tx = target_cursor_replace_read(&mut h);
+    let reverse = Message::Input(InputMsg::Motion {
+        seq: 2,
+        dx: -0.05,
+        dy: 0.,
+    });
+    writer.post(encode(&reverse).unwrap()).unwrap();
+    assert!(!h.driver.read());
+    tx.send(target_cursor_sample(&h, 999.)).unwrap();
+    h.driver.cursor_resume();
+    assert_eq!(h.driver.adapter.router().focus().holder, peer());
+    assert!(!h.driver.read(), "do not replay old-scope movement after crossing");
+}
+
+#[test]
+fn target_cursor_wall_reversal_survives_backlog_and_precedes_the_button() {
+    use oink_foundation::input::MouseButton;
+    let (mut h, backend, writer) = target_cursor_fixture();
+    let step = target_cursor_step(&h);
+    // The horizontal direction is unchanged; only the vertical peak matters.
+    // The diagnostic seq may regress; reliable FIFO owns order.
+    h.driver.message(
+        peer(),
+        Message::Input(InputMsg::Motion {
+            seq: 9,
+            dx: 0.1,
+            dy: -0.05,
+        }),
+    );
+    let tx = target_cursor_replace_read(&mut h);
+    let mut sample = target_cursor_sample(&h, 100.);
+    sample.observation.position = Some(oink_foundation::Point::new(100., 0.));
+    for input in [
+        InputMsg::Motion {
+            seq: 8,
+            dx: 0.1,
+            dy: 0.05,
+        },
+        InputMsg::Button {
+            button: MouseButton::Left,
+            pressed: true,
+        },
+        InputMsg::Button {
+            button: MouseButton::Left,
+            pressed: false,
+        },
+    ] {
+        writer.post(encode(&Message::Input(input)).unwrap()).unwrap();
+    }
+    assert!(!h.driver.read());
+    tx.send(sample).unwrap();
+    h.driver.cursor_resume();
+    assert_eq!(h.driver.adapter.router().local_pointer().unwrap().y, 0.);
+    assert!(h.driver.read());
+    assert!(!h.driver.read(), "button cannot overtake the reverse move");
+    let _delayed = target_cursor_replace_read(&mut h);
+    h.driver.now += cursor::MAX_WAIT;
+    h.driver.cursor_resume();
+    let at = h.driver.adapter.router().local_pointer().unwrap();
+    assert!((at.y - 50. * step).abs() < 1e-8, "{at:?}");
+    assert!((at.x - 100. - 200. * step).abs() < 1e-8, "{at:?}");
+    assert!(h.driver.read());
+    assert!(h.driver.read());
+    h.driver
+        .inject
+        .read_cursor(0)
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    let events = backend.take_injected();
+    let reverse = events
+        .iter()
+        .position(|e| {
+            matches!(e,
+        InjectEvent::MoveTo { pos } | InjectEvent::MoveToWithDelta { pos, .. } if *pos == at)
+        })
+        .unwrap();
+    let down = events
+        .iter()
+        .position(|e| matches!(e, InjectEvent::Button { pressed: true, .. }))
+        .unwrap();
+    let up = events
+        .iter()
+        .position(|e| matches!(e, InjectEvent::Button { pressed: false, .. }))
+        .unwrap();
+    assert!(reverse < down && down < up);
 }
 
 #[test]

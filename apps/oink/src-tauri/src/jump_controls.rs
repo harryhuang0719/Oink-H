@@ -58,7 +58,12 @@ pub fn update(app: &tauri::AppHandle, model: &Model) -> Result<()> {
             let tasks: Vec<_> = model
                 .tasks
                 .iter()
-                .filter(|i| matches!(i.id, "lock" | "unlock" | "show" | "pause" | "resume" | "quit"))
+                .filter(|i| {
+                    matches!(
+                        i.id,
+                        "recall" | "lock" | "unlock" | "show" | "pause" | "resume" | "quit"
+                    )
+                })
                 .cloned()
                 .collect();
             let items = collection(&tasks, &executable, &[])?;

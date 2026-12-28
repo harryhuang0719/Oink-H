@@ -559,6 +559,7 @@ pub fn run() {
                         #[cfg(windows)]
                         if let Ok(settings) = remote.input_settings() {
                             crate::foreground_windows::configure(&connected, &settings.hotkeys);
+                            crate::native_controls::pointer_rate(&connected, settings.event_frequency);
                         }
                         if let Ok(preferences) = remote.ui_preferences() {
                             crate::app_icon::preferences(&connected, &preferences);
@@ -796,6 +797,7 @@ fn forward_events(app: &AppHandle) {
         #[cfg(windows)]
         if let ApiEvent::InputSettings(settings) = ev {
             crate::foreground_windows::configure(&handle, &settings.hotkeys);
+            crate::native_controls::pointer_rate(&handle, settings.event_frequency);
         }
         if let ApiEvent::UiPreferences(preferences) = ev {
             crate::app_icon::preferences(&handle, preferences);

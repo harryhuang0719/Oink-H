@@ -22,7 +22,7 @@ type Scope = (
 #[derive(Default)]
 pub(super) struct State {
     context: Option<Scope>,
-    scope: u64,
+    pub(super) scope: u64,
     pub revision: u64,
     pub pending: Option<Pending>,
     reconcile: Reconciler,
@@ -62,6 +62,12 @@ pub(super) fn pointer_motion(message: &Message, include_relative: bool) -> bool 
 fn merge_motion(head: &mut InputMsg, next: &InputMsg) -> bool {
     match (head, next) {
         (InputMsg::Motion { seq, dx, dy }, InputMsg::Motion { seq: s, dx: x, dy: y }) => {
+            // At a wall or handoff edge, out-and-back isn't a zero move. The
+            // actual base is still unknown until this native read completes.
+            let reverses = |a: f64, b: f64| (a > 0. && b < 0.) || (a < 0. && b > 0.);
+            if reverses(*dx, *x) || reverses(*dy, *y) {
+                return false;
+            }
             *seq = *s;
             *dx += x;
             *dy += y;
@@ -115,9 +121,13 @@ impl Driver {
                 return false;
             }
         };
+        let mut motion_scope = None;
         if let Ok(wire::Decoded::Packet(packet)) = wire::decode(&bytes, admission, false) {
-            if pointer_motion(&packet, false) && self.inject.discard_source_motion() {
-                return true;
+            if pointer_motion(&packet, false) {
+                if self.inject.discard_source_motion() {
+                    return true;
+                }
+                motion_scope = Some(pending.scope);
             }
             let (input, time) = match &packet {
                 Message::Input(input) => (Some(input), None),
@@ -143,9 +153,13 @@ impl Driver {
                 return true;
             }
         }
-        // Stop at the first edge (including control, malformed or retired frames).
-        // Normal dispatch processes it after this batch, under the same stream.
-        pair.lookahead = Some((bytes, at));
+        // Only the split motion belongs to this cursor scope. Control, releases
+        // and other barriers must survive a focus change and dispatch in order.
+        pair.lookahead = Some(Lookahead {
+            bytes,
+            at,
+            motion_scope,
+        });
         false
     }
     pub(super) fn cursor_diagnostics(&mut self) {

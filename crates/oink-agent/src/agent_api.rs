@@ -2012,7 +2012,7 @@ impl AgentApi for Node {
 
 pub(crate) fn peer_statuses(node: &Node) -> Vec<PeerStatus> {
     let me = node.id();
-    let quality = lock(&node.inner.quality).view(crate::connection_quality::now_ms_at(std::time::Instant::now()));
+    let at_ms = crate::connection_quality::now_ms_at(std::time::Instant::now());
     let input = node.input_status().ok();
     let contacts_enabled = true;
     node.group_members()
@@ -2036,12 +2036,7 @@ pub(crate) fn peer_statuses(node: &Node) -> Vec<PeerStatus> {
                 contacts_path: PeerContactsPath::derive(contacts_enabled, capacity),
                 sharing: sharing_state(node, id),
                 link: link_info(node, id),
-                rtt_history_ms: quality
-                    .peers
-                    .iter()
-                    .find(|p| p.device.0 == id)
-                    .map(|p| p.samples.iter().filter_map(|s| s.rtt_ms).collect())
-                    .unwrap_or_default(),
+                rtt_history_ms: lock(&node.inner.quality).rtt_history_ms(id, at_ms),
             }
         })
         .collect()

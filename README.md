@@ -10,7 +10,9 @@ The source is licensed under [GPL-3.0-only](LICENSE) with [additional terms](LIC
 
 Keyboard, mouse, clipboard and file drag-and-drop work together without a mode switch. Each device keeps its own sharing preferences and OS permissions. Upgrading from the three-mode build removes the manual-send shortcut and restores the underlying channel settings. Copies can sync automatically again. [Sharing details](PRIVACY.md).
 
-On Mac, click the menu bar icon to see the connected devices, direct or relayed paths and current round-trip times. Bring the pointer home, lock it, or pause and resume sharing without opening a window. Double-click to open the main window.
+The Mac menu bar and Windows tray let you bring the pointer home, lock it, or pause and resume sharing. **Pointer rate** caps motion sent **from this device**. Start at 125 Hz, or try 250 Hz for high-polling mice. Higher rates can increase network traffic and cannot remove radio interference. Relative game motion is independent of this setting.
+
+Click the Mac menu bar icon to see the connection path and current round-trip time. “Last minute · 4/58 > 50 ms” means four of 58 valid samples exceeded 50 milliseconds, not packet loss. The row is hidden for stale data or fewer than five measurements. Double-click to open the main window.
 
 Closing the last window releases the UI process after three seconds. The menu bar, device connections and sharing stay active. Use **Quit Oink-H** to stop the host.
 
