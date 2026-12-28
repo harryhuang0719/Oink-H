@@ -248,9 +248,7 @@ impl Node {
         // Native input must not use the layout catalog's retained disabled targets.
         self.refresh_active_input_displays()
             .context("read active input displays")?;
-        input.send(InputCommand::Hotkeys(crate::hotkeys::bindings(
-            &self.effective_hotkeys(),
-        )));
+        self.apply_hotkeys(&self.effective_hotkeys());
         input.send(InputCommand::LocalFeel(self.inner.input_backend.feel_profile()));
         input.send(InputCommand::EventFrequency(settings.event_frequency));
         let injection = self.inner.input_backend.injection_available();
@@ -416,6 +414,7 @@ fn offer_profile(components: super::Components) -> oink_network::negotiation::Of
             oink_foundation::window_share::REFRESH_CAPABILITY,
             oink_foundation::window_share::DISPLAY_KEY_CAPABILITY,
             oink_foundation::window_share::DISPLAY_REQUEST_CAPABILITY,
+            oink_foundation::window_share::WORKSPACE_CAPABILITY,
             "oink.sync-lock/1",
             "oink.wallpaper/1",
             "oink.layout.projection/1",
@@ -476,6 +475,7 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
                 oink_foundation::window_share::REFRESH_CAPABILITY,
                 oink_foundation::window_share::DISPLAY_KEY_CAPABILITY,
                 oink_foundation::window_share::DISPLAY_REQUEST_CAPABILITY,
+                oink_foundation::window_share::WORKSPACE_CAPABILITY,
                 "oink.wallpaper/1",
                 "oink.layout.projection/1",
                 "oink.layout.profiles/3",

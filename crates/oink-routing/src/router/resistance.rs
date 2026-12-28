@@ -353,10 +353,11 @@ impl Router {
         // An internal system seam cannot activate Dock/menu/hot corners, and the OS
         // moves between this device's own screens without asking us.
         if !dst.is_some_and(|p| self.protected_entry(&p.screen))
-            && self
-                .displays
-                .iter()
-                .any(|d| d.key != at.screen.display && native_seam(bounds, d.bounds, at.local, normal))
+            && self.displays.iter().any(|d| {
+                d.key != at.screen.display
+                    && !self.dock_excludes(self.me(), &d.key)
+                    && native_seam(bounds, d.bounds, at.local, normal)
+            })
         {
             return true;
         }

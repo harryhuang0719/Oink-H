@@ -2,13 +2,15 @@ import { useRef, useState } from 'react';
 import { snap } from '../api/layoutProfiles.fixture';
 import { OinkProvider } from 'oink-ui';
 import { Arrangement } from '../arrange/Arrangement';
-import { presentScreens } from '../arrange/adapter';
+import { presentScreens, projectDock } from '../arrange/adapter';
+import { displayDock } from '../arrange/extensions';
 import type { Rect, Screen } from '../arrange/geometry';
 import { DeviceList } from '../devices/DeviceList';
 import type { Device } from '../devices/types';
 import { setLanguage } from '../i18n';
 import { DEFAULT_ACCENT } from '../settings/appearance';
-import type { DisplayControls } from './extendScreen';
+import { dockHint, fixedResolutions, type DisplayControls } from './extendScreen';
+import type { DisplayWorkspace } from './types';
 
 // Dev-only, isolated from IPC: ?fixture=display&lang=zh-Hans&theme=dark
 const query = new URLSearchParams(location.search);
@@ -24,13 +26,20 @@ const base: Screen[] = [
   { id: 'mac:main', device: mac.id, name: mac.name, x: 0, y: 0, w: 1728, h: 1117, labelWidth: 3456, labelHeight: 2234, wallpaper: 0 },
   { id: 'mac:top', device: mac.id, name: mac.name, x: -192, y: -1080, w: 1920, h: 1080, labelWidth: 3840, labelHeight: 2160, wallpaper: 1 },
   { id: 'mac:portrait', device: mac.id, name: mac.name, x: 1728, y: -803, w: 1080, h: 1920, labelWidth: 2160, labelHeight: 3840, wallpaper: 2 },
-  { id: 'win:main', device: win.id, name: win.name, x: -1668, y: 0, w: 1668, h: 1042, labelWidth: 2880, labelHeight: 1800, wallpaper: 3 },
+  { id: 'win:main', device: win.id, displayKey: 'main', name: win.name, x: -1668, y: 0, w: 1668, h: 1042, labelWidth: 2880, labelHeight: 1800, wallpaper: 3 },
 ];
 const extension: Screen = { id: 'mac:extra', device: mac.id, name: mac.name, virtual: true, displayKey: 'extra', x: 0, y: 1117, w: 1920, h: 1200, wallpaper: 4 };
+
+const controls = !query.has('old') && (query.has('dock') || query.has('separate'));
+const initialWorkspace: DisplayWorkspace = {
+  visible: true, resolution: 'fixed_1200p', docked_to: controls && !query.has('separate') ? 'main' : null,
+};
+const followSize = { width: 2880, height: 1800, scale: 2 };
 
 export function DisplayPreview() {
   const [selected, select] = useState<string | null>(null);
   const [allowed, allow] = useState(false);
+  const [workspace, setWorkspace] = useState(initialWorkspace);
   const [screens, setScreens] = useState(query.has('active') ? [...base, extension] : base);
   const active = screens.some(s => s.virtual);
   const destination = useRef<Rect | null>(null);
@@ -40,12 +49,32 @@ export function DisplayPreview() {
     status: new Map([[win.id, query.has('old') ? 'unsupported' : 'supported']]),
     active: new Set(active ? [win.id] : []),
     grants: [{ peer: win.id, scope: 'preview', allowed }], setAccess: row => allow(!row.allowed),
-    start: () => setScreens([...base, extension]), stop: () => { setScreens(base); select(null); },
+    live: { localDeviceId: mac.id, sessions: active ? [{
+      id: 'preview', peer: win.id, direction: 'source', display: true, state: 'ready', source_display_key: extension.displayKey,
+      workspace: controls ? workspace : null, geometry: followSize,
+    }] : [] },
+    start: (_peer, separate) => {
+      setWorkspace(separate ? { ...initialWorkspace, docked_to: null } : initialWorkspace);
+      setScreens([...base, extension]);
+    },
+    stop: () => { setScreens(base); select(null); },
     restore: () => select(extension.id),
+    control: (_session, command) => {
+      if (command.kind === 'show') {
+        setWorkspace(current => ({ ...current, visible: command.visible }));
+        return;
+      }
+      const { resolution } = command;
+      setWorkspace(current => ({ ...current, resolution }));
+      if (workspace.docked_to) return;
+      const { width, height, scale } = resolution === 'follow' ? followSize : fixedResolutions[resolution];
+      setScreens(current => current.map(s => s.id === extension.id
+        ? { ...s, w: width / scale, h: height / scale, labelWidth: width, labelHeight: height } : s));
+    },
   };
-  const tiles = presentScreens(screens, devices, { localDeviceId: mac.id, sessions: active ? [{
-    id: 'preview', peer: win.id, direction: 'source', display: true, state: 'ready', source_display_key: extension.displayKey,
-  }] : [] });
+  const native = presentScreens(screens, devices, display.live);
+  const dock = displayDock(native, devices, display.live);
+  const tiles = projectDock(native, dock);
   return <OinkProvider defaultTheme={query.get('theme') === 'dark' ? 'dark' : 'light'} defaultAccent={DEFAULT_ACCENT.value}>
     <div className="win" data-platform="mac" data-active="" style={{ inset: 0, paddingTop: 16 }}>
       <div className="win__body">
@@ -54,7 +83,7 @@ export function DisplayPreview() {
             onSelect={id => select(selected === `${id}:main` ? null : `${id}:main`)}/>
         </div></aside>
         <div className="win__content"><div className="disp"><div className="disp__canvas">
-          <Arrangement screens={tiles} selectedId={selected} onSelect={select} onScreensChange={setScreens}
+          <Arrangement screens={tiles} readOnly={!!dock} selectedId={selected} onSelect={select} onScreensChange={setScreens}
             screenEditable={s => !!s.extension} screenPreview={preview} onScreenMove={move => {
               if (move.type === 'drag') {
                 const key = { device: mac.id, display: move.id };
@@ -75,7 +104,9 @@ export function DisplayPreview() {
               }
             }}
             settings={{ showHotZones: false, snapping: true, compact: false, padding: 24, step: 10 }}/>
-        </div></div></div>
+        </div>
+          {dock && <p className="disp__dock-hint" role="status">{dockHint()}</p>}
+        </div></div>
       </div>
     </div>
   </OinkProvider>;

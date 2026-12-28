@@ -1,6 +1,29 @@
 import type { Device } from '../devices/types';
 import { tr } from '../i18n';
 import type { DisplayAccess } from './api';
+import type { DisplaySessions } from '../arrange/extensions';
+import type { DisplayCommand, ViewerTransport } from './types';
+
+export const fixedResolutions = {
+  fixed_800p: { width: 1280, height: 800, scale: 1 },
+  fixed_1000p: { width: 1600, height: 1000, scale: 1 },
+  fixed_1200p: { width: 1920, height: 1200, scale: 1 },
+  fixed_1600p: { width: 2560, height: 1600, scale: 2 },
+  fixed_1800p: { width: 2880, height: 1800, scale: 2 },
+} as const satisfies Record<Exclude<ViewerTransport, 'follow'>, { width: number; height: number; scale: number }>;
+
+const fixedOptions = (Object.keys(fixedResolutions) as Array<keyof typeof fixedResolutions>).map(value => {
+  const { width, height, scale } = fixedResolutions[value];
+  return { value, label: `${width} × ${height}${scale === 2 ? ' · HiDPI' : ''} · 30 fps` };
+});
+
+export function resolutionOptions(): { value: ViewerTransport; label: string }[] {
+  return [...fixedOptions, { value: 'follow', label: `${tr('跟随窗口')} · ≤ 60 fps` }];
+}
+
+export function dockHint() {
+  return tr('扩展屏正在使用 Windows 的位置。如需调整布局，请先停止扩展屏，再在 Mac 的设备菜单中选择“作为独立屏幕开启”。');
+}
 
 export type ExtendScreenStatus = 'checking' | 'supported' | 'unsupported' | 'unavailable';
 export interface DisplayControls {
@@ -11,7 +34,9 @@ export interface DisplayControls {
   connecting?: string;
   needsRecording: boolean;
   paused: boolean;
-  start(id: string): void;
+  live: DisplaySessions;
+  start(id: string, separate?: boolean): void;
+  control(sessionId: string, command: DisplayCommand): void;
   stop(id: string): void;
   restore(id: string): void;
   grants: readonly DisplayAccess[];
@@ -25,11 +50,22 @@ export function displayAction(device: Device, display?: DisplayControls) {
   const { id, name } = device;
   const viewer = display.role === 'viewer';
   if (device.os !== (viewer ? 'mac' : 'win')) return null;
-  if (display.active.has(id)) return {
-    label: tr('停止扩展屏'), disabled: false, stop: true, run: () => display.stop(id),
-    connecting: display.connecting === id,
-    restore: viewer && display.connecting !== id ? () => display.restore(id) : undefined,
-  };
+  if (display.active.has(id)) {
+    const session = display.live.sessions.find(s => s.peer === id && s.direction === display.role && s.state === 'ready');
+    const workspace = session?.workspace;
+    const switchDesktop = session && workspace ? {
+      label: workspace.visible ? tr('切回 Windows') : tr('返回扩展屏'),
+      run: () => display.control(session.id, { kind: 'show', visible: !workspace.visible }),
+    } : viewer && session ? { label: tr('返回扩展屏'), run: () => display.restore(id) } : undefined;
+    const resolution = session && workspace ? {
+      value: workspace.resolution,
+      change: (value: ViewerTransport) => display.control(session.id, { kind: 'resolution', resolution: value }),
+    } : undefined;
+    return {
+      label: tr('停止扩展屏'), disabled: false, stop: true, run: () => display.stop(id),
+      connecting: display.connecting === id, switchDesktop, resolution,
+    };
+  }
   if (device.group === 'offline' && device.offlineReason !== 'protocol_incompatible') return null;
   const status = device.group === 'offline' ? 'unsupported' : display.status.get(id);
   const label = status === 'unsupported' ? (viewer ? tr('请在 Mac 上更新 Oink-H') : tr('请在 Windows 上更新 Oink-H'))
@@ -43,5 +79,6 @@ export function displayAction(device: Device, display?: DisplayControls) {
     : disabled ? label : viewer ? tr('显示「{0}」的扩展桌面', name)
     : display.needsRecording ? tr('扩展屏需要屏幕录制权限')
     : tr('当前只有 Mac 能提供扩展桌面。拖入的窗口会显示在「{0}」上。', name);
-  return { label, hint, disabled, stop: false, run: () => display.start(id) };
+  return { label, hint, disabled, stop: false, run: () => display.start(id),
+    separate: !viewer && !disabled ? () => display.start(id, true) : undefined };
 }

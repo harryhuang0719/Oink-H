@@ -1,4 +1,24 @@
 use super::*;
+/// The CCD path count alone is insufficient: match the actual GDI catalog
+/// before attesting the display. In particular, never bless a cloned source,
+/// a disabled path retained for layout editing or a stale physical identity.
+fn single_display_key<'a>(single: &'a Option<(String, Rect)>, displays: &[DisplayInfo]) -> Option<&'a str> {
+    let (key, bounds) = single.as_ref()?;
+    let [display] = displays else {
+        return None;
+    };
+    (display.key == *key && display.bounds == *bounds && display.is_primary && !display.is_virtual)
+        .then_some(key.as_str())
+}
+
+fn set_single_display(raw: &mut v1::RawMap, key: Option<&str>) {
+    if let Some(key) = key {
+        raw.insert(25, RawValue::from(key));
+    } else {
+        raw.remove(&25);
+    }
+}
+
 impl Owner {
     pub(crate) fn receive_revocation(&mut self, candidate: State) -> v1::Result<()> {
         self.commit(candidate).map_err(|_| v1::ErrorCode::StateConflict)?;
@@ -266,13 +286,14 @@ impl Owner {
         let register = self.state.layout().map_err(internal)?;
         let layout = v1::layout::register_value(&register).map_err(internal)?;
         let members = self.state.roster().members().map(|m| m.device).collect::<Vec<_>>();
-        let update = layout_wire::sync_local_displays(
+        let update = layout_wire::sync_observed_displays(
             &layout,
             self.identity.id(),
             &members,
             &self.displays,
             &self.detached,
             now_ms(),
+            self.observed_dock.as_deref(),
         )
         .map_err(internal)?;
         // Native observation repair may also translate computers intersecting a
@@ -667,24 +688,46 @@ impl Owner {
         self.publish()?;
         self.publish_facts()
     }
-    pub(crate) fn publish_native_arrangement(&mut self, token: String) -> ApiResult<u64> {
-        if self
-            .local
-            .value()
-            .native_arrangement_token()
-            .map_err(internal)?
-            .as_ref()
-            .map(|t| t.0.as_str())
-            == Some(token.as_str())
+    #[cfg(windows)]
+    pub(crate) fn invalidate_native_display(&mut self) -> ApiResult<()> {
+        if self.single_native_display.take().is_some()
+            && self
+                .local
+                .edit(|raw| {
+                    raw.remove(&25);
+                    Ok(())
+                })
+                .map_err(internal)?
+        {
+            self.publish()?;
+            self.publish_facts()?;
+        }
+        Ok(())
+    }
+    pub(crate) fn publish_native_arrangement(
+        &mut self,
+        token: String,
+        single: Option<(String, Rect)>,
+    ) -> ApiResult<u64> {
+        if self.single_native_display == single
+            && self
+                .local
+                .value()
+                .native_arrangement_token()
+                .map_err(internal)?
+                .is_some_and(|t| t.0 == token)
         {
             return self.local.value().fact_sequence().map_err(internal);
         }
+        let key = single_display_key(&single, &self.displays);
         self.local
             .edit(|raw| {
                 raw.insert(22, RawValue::Text(token));
+                set_single_display(raw, key);
                 Ok(())
             })
             .map_err(internal)?;
+        self.single_native_display = single;
         // Profile queries read the member table, not local_facts. Publish the
         // completed observation there before returning; otherwise an unrelated
         // startup publication exposes this token later and invalidates Create.
@@ -783,13 +826,25 @@ impl Owner {
         let candidate = State::verify(stored.state.clone(), self.state.roster().anchor()).map_err(internal)?;
         self.commit(candidate)
     }
+    pub(crate) fn extension_hidden(&self, key: &str) -> ApiResult<bool> {
+        for record in &self.detached.screens {
+            let id = record.placement.id().map_err(internal)?;
+            if id.display().map_err(internal)?.0 == key
+                && wire::read_device(&id.device().map_err(internal)?).map_err(internal)? == self.identity.id()
+            {
+                return record.placement.hidden().map_err(internal);
+            }
+        }
+        Ok(false)
+    }
     pub(crate) fn displays_changed(&mut self, displays: Vec<DisplayInfo>) -> ApiResult<()> {
-        self.displays_after_arrangement(displays, &[])
+        self.displays_after_arrangement(displays, &[], self.observed_dock.clone())
     }
     pub(crate) fn displays_after_arrangement(
         &mut self,
         displays: Vec<DisplayInfo>,
         origins: &[oink_display::arrangement::NativeOrigin],
+        dock: Option<Arc<DisplayDock>>,
     ) -> ApiResult<()> {
         // The session can move after enumeration but before this actor turn.
         // Recheck at publication so that a queued RDP enumeration cannot replace
@@ -813,6 +868,10 @@ impl Owner {
         }
         self.displays_observed = true;
         self.displays = displays.clone();
+        self.observed_dock = dock;
+        if single_display_key(&self.single_native_display, &displays).is_none() {
+            self.single_native_display = None;
+        }
         self.observe_display_facts()?;
         let _ = self.refresh_diagnostics();
         // The logon desktop can enumerate temporary displays like WinDisc.
@@ -831,13 +890,14 @@ impl Owner {
         let register = self.state.layout().map_err(internal)?;
         let before = v1::layout::register_value(&register).map_err(internal)?;
         let members = self.state.roster().members().map(|m| m.device).collect::<Vec<_>>();
-        let mut update = layout_wire::sync_local_displays(
+        let mut update = layout_wire::sync_observed_displays(
             &before,
             self.identity.id(),
             &members,
             &displays,
             &self.detached,
             now_ms(),
+            self.observed_dock.as_deref(),
         )
         .map_err(internal)?;
         if !origins.is_empty()
@@ -904,9 +964,11 @@ impl Owner {
             }
             displays.push(dto::DisplayFact::from_raw(raw).map_err(internal)?.write());
         }
+        let key = single_display_key(&self.single_native_display, &self.displays);
         self.local
             .edit(|raw| {
                 raw.insert(12, RawValue::Array(displays));
+                set_single_display(raw, key);
                 Ok(())
             })
             .map_err(internal)?;
@@ -1066,5 +1128,100 @@ impl Owner {
     pub(crate) fn router_compiled(&mut self, compiled: crate::diagnostics::layout::RouterCompilation) {
         self.router_compilation = Some(compiled);
         let _ = self.refresh_diagnostics();
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    use crate::config_module::runtime::tests::{display, same_group, start, stop};
+
+    #[test]
+    fn a_stale_native_key_or_virtual_monitor_cannot_survive_enumeration() {
+        let mut panel = display("panel");
+        let native = Some((panel.key.clone(), panel.bounds));
+        let mut raw = v1::RawMap::new();
+        set_single_display(&mut raw, single_display_key(&native, std::slice::from_ref(&panel)));
+        assert_eq!(raw.get(&25), Some(&RawValue::from("panel")));
+        assert!(single_display_key(&native, &[panel.clone(), panel.clone()]).is_none());
+        assert!(single_display_key(&None, std::slice::from_ref(&panel)).is_none());
+        panel.is_virtual = true;
+        assert!(single_display_key(&native, std::slice::from_ref(&panel)).is_none());
+        panel.is_virtual = false;
+        panel.key = "replacement".into();
+        set_single_display(&mut raw, single_display_key(&native, &[panel]));
+        assert!(!raw.contains_key(&25));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_observation_survives_cancellation_without_lending_the_binding_to_a_reopen() {
+        use oink_foundation::Point;
+        let mut states = same_group(2);
+        let win = states.pop().unwrap().device;
+        let mac = states[0].device;
+        let nodes = start(states).await;
+        let group = &nodes[0].group;
+        group.initialize_displays(vec![display("main")]).unwrap();
+        group
+            .edit_layout(
+                Box::new(move |layout| {
+                    layout.sync_device(win, &[display("viewer")]);
+                    layout.place_device(mac, Point::default(), 0.001, true);
+                    layout.place_device(win, Point::new(-0.8, 0.), 0.001, true);
+                }),
+                dto::LayoutSource::Manual,
+            )
+            .unwrap();
+        let before = group.applied();
+        let binding = Arc::new(DisplayDock {
+            source: ScreenId::new(mac, "virtual"),
+            target: ScreenId::new(win, "viewer"),
+            boot: Boot {
+                device_id: win,
+                nonce: [1; 16],
+            },
+            viewer: Rect::new(-800., 0., 800., 600.),
+        });
+        let mut extension = display("virtual");
+        extension.is_primary = false;
+        extension.is_virtual = true;
+        extension.bounds.x = -800.;
+        let observed = vec![display("main"), extension];
+        let queued = group.clone();
+        let initial = observed.clone();
+        // Queue and release within one actor turn: the enumeration cannot
+        // possibly run before cancellation, irrespective of worker timing.
+        group
+            .call(move |_| {
+                assert!(queued.bind_display_dock(&binding));
+                queued.local_displays_changed(initial);
+                queued.release_display_dock(&binding);
+                Ok(())
+            })
+            .unwrap();
+        group.call(|_| Ok(())).unwrap();
+        assert!(group.display_dock().is_none());
+        let after = group.applied();
+        assert!(after.layout.screen(&ScreenId::new(mac, "virtual")).is_some());
+        for device in [mac, win] {
+            assert_eq!(
+                before.layout.device_transform(device),
+                after.layout.device_transform(device)
+            );
+        }
+        let edited = Point::new(-0.85, 0.);
+        group
+            .edit_layout(
+                Box::new(move |layout| {
+                    layout.place_device(win, edited, 0.001, true);
+                }),
+                dto::LayoutSource::Manual,
+            )
+            .unwrap();
+        group.initialize_displays(vec![display("main")]).unwrap();
+        assert_eq!(group.applied().layout.device_transform(win).unwrap().0, edited);
+        group.initialize_displays(observed).unwrap();
+        assert!(group.applied().layout.overlaps().is_empty());
+        stop(&nodes).await;
     }
 }

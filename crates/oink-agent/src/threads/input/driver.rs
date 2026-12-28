@@ -921,11 +921,27 @@ impl Driver {
         match command {
             InputCommand::WindowShareOutput(sender) => self.window_share_output = Some(sender),
             InputCommand::WindowShareSurface { .. }
+            | InputCommand::WindowShareOpening
+            | InputCommand::WindowShareDock(Some(_))
             | InputCommand::WindowShareSource { .. }
             | InputCommand::WindowShareInput(_)
                 if self.window_share_output.is_none() =>
             {
                 return;
+            }
+            InputCommand::WindowShareOpening => {
+                self.adapter.router_mut().window_share_opening();
+                self.cursor_invalidate();
+            }
+            InputCommand::WindowShareDock(dock) => {
+                let withdrawing = dock.as_ref().is_none_or(|dock| !dock.visible);
+                if self.adapter.router_mut().set_window_share_dock(dock) {
+                    // A readback from the old desktop must not rebase the next motion.
+                    self.cursor_invalidate();
+                    if withdrawing {
+                        self.shared.viewer_pointer.store(false, Ordering::Release);
+                    }
+                }
             }
             InputCommand::WindowShareSurface { peer, surface } => {
                 self.adapter.router_mut().set_window_share_surface(peer, surface)

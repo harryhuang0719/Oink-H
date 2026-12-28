@@ -11,7 +11,8 @@ import type { SpeakerAction, MicrophoneAction } from './VolumeRow';
 import { PermissionHint, type PermissionHintKind } from '../permissions/PermissionHint';
 import './devices.css';
 import { useCardLatency } from './useCardLatency';
-import { displayAction, type DisplayControls } from '../window-share/extendScreen';
+import { displayAction, resolutionOptions, type DisplayControls } from '../window-share/extendScreen';
+import type { ViewerTransport } from '../window-share/types';
 import { applyPlacement, placementFor, slotAt, stepPlacement, type Placement } from './reorder';
 type Tone = 'accent' | 'muted' | 'good' | 'bad' | 'warn';
 interface Indicator {
@@ -297,7 +298,7 @@ export interface DeviceListProps {
 // native file drop (installer packages) owns OS drags, and HTML drags would
 // also start from the row's own buttons and icons.
 const DRAG_THRESHOLD = 5;
-const NOT_DRAGGABLE = 'button:not(.dev__hit), [role="slider"], input, a';
+const NOT_DRAGGABLE = 'button:not(.dev__hit), [role="slider"], input, select, a';
 function useReorder(online: Device[], enabled: boolean, onReorder: DeviceListProps['onReorder']) {
     const [pending, setPending] = useState<{ base: string; ids: string[] } | null>(null);
     const [drag, setDrag] = useState<{ id: string; slot: number } | null>(null);
@@ -456,11 +457,23 @@ export function DeviceItem({ d, display, now, selected, collapsed, exitName = nu
       <Connection d={d}/>
       {action && <div className="dev__display">
         {action.connecting && <span role="status">{tr('正在连接扩展屏…')}</span>}
-        {action.restore && <button type="button" className="ok-focusable" onClick={action.restore}>{tr('返回扩展屏')}</button>}
-        <button type="button" className="ok-focusable" data-stop-display={action.stop ? '' : undefined}
+        {action.switchDesktop ? <>
+          <button type="button" className="dev__desktop ok-focusable" onClick={action.switchDesktop.run}>
+            <Glyph name="screen"/>{action.switchDesktop.label}
+          </button>
+          <button type="button" className="ok-focusable" data-stop-display="" aria-label={action.label}
+            title={action.label} onClick={action.run}>
+            <svg viewBox="0 0 16 16" aria-hidden><rect x="3" y="3" width="10" height="10" rx="2" fill="currentColor"/></svg>
+          </button>
+        </> : <button type="button" className="ok-focusable" data-stop-display={action.stop ? '' : undefined}
           title={action.hint} disabled={action.disabled} onClick={action.run}>
           <Glyph name="screen"/>{action.label}
-        </button>
+        </button>}
+        {action.resolution && <select className="dev__resolution ok-focusable" aria-label={tr('传输分辨率')}
+          title={tr('传输分辨率')} value={action.resolution.value}
+          onChange={event => action.resolution?.change(event.currentTarget.value as ViewerTransport)}>
+          {resolutionOptions().map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+        </select>}
         {grant && display && <span className="dev__grant-display">
           <Switch aria-label={tr('允许这台设备发起扩展屏并回传键鼠')} checked={grant.allowed}
             disabled={!!display.saving} onChange={() => display.setAccess(grant)}/>

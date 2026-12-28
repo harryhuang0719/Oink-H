@@ -8,7 +8,7 @@ import { problemText, tr } from '../i18n';
 import { viewer, windowShare, type DisplayAccess } from './api';
 import { needsScreenRecording, shareErrorText } from './errors';
 import type { ExtendScreenStatus } from './extendScreen';
-import type { WindowSession } from './types';
+import type { DisplayCommand, WindowSession } from './types';
 
 // Choose the direction by platform at the boundary. The rest of the workspace
 // follows source/viewer roles and the actual session supplied by the backend.
@@ -138,7 +138,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   // Updating a video frame must not cause a new profile query. Binding, closing
   // or replacing a display, on the other hand, can change native editability.
   const binding = useMemo(() => JSON.stringify(sessions.map(s =>
-    [s.id, s.state, s.source_display_key, s.peer, s.geometry.rect.width, s.geometry.rect.height])), [sessions]);
+    [s.id, s.state, s.source_display_key, s.workspace?.docked_to, s.peer, s.geometry.rect.width, s.geometry.rect.height])), [sessions]);
   const previousBinding = useRef('[]');
   useEffect(() => {
     if (!enabled || previousBinding.current === binding) return;
@@ -198,17 +198,25 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     }).finally(() => { saveInFlight.current = false; setSaving(null); });
   };
 
-  const start = (id: string) => {
+  const start = (id: string, separate = false) => {
     if (!enabled || paused || starting.current || sessions.length || status.get(id) !== 'supported'
         || !candidates.some(device => device.id === id && !device.paused)) return;
     if (needsRecording) { askScreenRecording(recordingRequested); return; }
     starting.current = true;
     setPending(id);
-    const open = role === 'source' ? windowShare.start : windowShare.request;
+    const open = role === 'viewer' ? windowShare.request : separate ? windowShare.startSeparate : windowShare.start;
     void open(id).catch(error => {
       if (role === 'source' && needsScreenRecording(failure(error))) askScreenRecording(recordingRequested);
       else toast.danger({ title: tr('无法开启扩展屏'), description: describe(error) });
     }).finally(() => { starting.current = false; setPending(null); });
+  };
+  // Sending a command does not confirm a change. Only subsequent native
+  // workspace reports can change the selected option or switch direction.
+  const control = (sessionId: string, command: DisplayCommand) => {
+    const session = live.get(sessionId);
+    if (!enabled || !session?.workspace || session.direction !== role || session.state !== 'ready') return;
+    void windowShare.control(sessionId, command).catch(error =>
+      toast.danger({ title: tr('操作失败'), description: describe(error) }));
   };
   const stop = (id: string) => {
     void Promise.all(sessions.filter(s => s.peer === id).map(s => windowShare.stop(s.id)))
@@ -221,6 +229,6 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   };
   const active = useMemo(() => new Set(sessions.map(s => s.peer)), [sessions]);
   const connecting = sessions.find(s => s.state === 'connecting')?.peer;
-  return { role, status, active, start, stop, restore, grants, saving, setAccess, pending, needsRecording, paused, connecting,
+  return { role, status, active, start, stop, restore, control, grants, saving, setAccess, pending, needsRecording, paused, connecting,
     live: { localDeviceId, sessions } } as const;
 }

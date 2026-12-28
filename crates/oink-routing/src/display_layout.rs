@@ -164,6 +164,12 @@ impl LayoutQuery for TopologyLayout {
         self.topo
             .first_portal_native_filtered(&to_dl_pos(from), delta, |d| self.online(d))
     }
+    fn without_screen(&self, screen: &ScreenId) -> Option<Arc<dyn LayoutQuery>> {
+        Some(Arc::new(Self {
+            topo: Arc::new(self.topo.without_screen(&to_dl_id(screen))?),
+            online: self.online.clone(),
+        }))
+    }
     fn gap_topology(&self) -> Option<&Topology> {
         Some(&self.topo)
     }

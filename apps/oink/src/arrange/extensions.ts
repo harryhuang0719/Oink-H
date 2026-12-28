@@ -1,8 +1,9 @@
 import type { Device } from '../devices/types';
-import type { WindowSession } from '../window-share/types';
+import type { DisplayWorkspace, WindowSession } from '../window-share/types';
 import type { Screen } from './geometry';
 
-type Session = Pick<WindowSession, 'id' | 'peer' | 'direction' | 'display' | 'state' | 'source_display_key'>;
+type Session = Pick<WindowSession, 'id' | 'peer' | 'direction' | 'display' | 'state' | 'source_display_key' | 'workspace'>
+  & { geometry?: Pick<WindowSession['geometry'], 'width' | 'height'> };
 
 export interface DisplaySessions {
   localDeviceId?: string;
@@ -19,6 +20,48 @@ export interface DisplayExtension {
 }
 
 type Card = Pick<Device, 'id' | 'name' | 'group'>;
+
+function route(session: Session, source: Card, viewer: Card): DisplayExtension {
+  return {
+    sessionId: session.id,
+    sourceId: source.id, sourceName: source.name,
+    viewerId: viewer.id, viewerName: viewer.name,
+    state: session.state === 'ready' ? 'ready' : 'connecting',
+  };
+}
+
+export interface DisplayDock {
+  sourceTileId: string;
+  target: Screen;
+  peer: string;
+  extension: DisplayExtension;
+  workspace: DisplayWorkspace;
+  geometry?: Session['geometry'];
+}
+
+/** A dock is confirmed by the session, never inferred from screen positions.
+ * The source's native UUID can arrive before that screen's geometry, especially
+ * on the viewer. In that case the two keys still identify the existing slot. */
+export function displayDock(screens: readonly Screen[], devices: readonly Card[], live: DisplaySessions): DisplayDock | null {
+  const [session] = live.sessions;
+  if (live.sessions.length !== 1 || !session.id || !session.display
+      || (session.state !== 'ready' && session.state !== 'connecting')
+      || !session.source_display_key?.trim() || !session.workspace?.docked_to?.trim()) return null;
+  const local = devices.find(d => d.id === live.localDeviceId && d.group === 'self');
+  const peer = devices.find(d => d.id === session.peer && d.group === 'online');
+  if (!local || !peer) return null;
+  const [source, viewer] = session.direction === 'source' ? [local, peer] : [peer, local];
+  const sourceTileId = `${source.id}:${session.source_display_key}`;
+  const from = screens.filter(s => s.id === sourceTileId);
+  const targetKey = session.workspace.docked_to;
+  const to = screens.filter(s => s.device === viewer.id && s.displayKey === targetKey);
+  if (to.length !== 1 || to[0].virtual || from.length > 1
+      || (from.length && (!from[0].virtual || from[0].displayKey !== session.source_display_key))) return null;
+  return {
+    sourceTileId, target: to[0], peer: peer.id,
+    extension: route(session, source, viewer), workspace: session.workspace, geometry: session.geometry,
+  };
+}
 
 /** A display key is local to its source. A session without an unambiguous
  * native tile does not get to create one, borrow a physical screen, or infer
@@ -49,12 +92,7 @@ export function displayExtensions(
       bound.set(screen, null);
       continue;
     }
-    bound.set(screen, {
-      sessionId: session.id,
-      sourceId: source.id, sourceName: source.name,
-      viewerId: viewer.id, viewerName: viewer.name,
-      state: session.state === 'ready' ? 'ready' : 'connecting',
-    });
+    bound.set(screen, route(session, source, viewer));
   }
   return bound;
 }

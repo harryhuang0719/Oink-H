@@ -462,6 +462,28 @@ fn append_compatible() -> Result<(), Box<dyn std::error::Error>> {
             RawValue::Map(facts),
         )?;
     }
+    let file = "dto-DeviceFacts-single-native-display.hex";
+    if !directory.join(file).exists() {
+        let mut facts = support::sample_named("DeviceFacts");
+        let mut display = support::sample_named("DisplayFact");
+        let key = RawValue::Text("windows-panel".into());
+        display.insert(1, key.clone());
+        display.insert(10, RawValue::Bool(true));
+        display.insert(12, RawValue::Bool(false));
+        facts.insert(7, RawValue::Text("windows".into()));
+        facts.insert(12, RawValue::Array(vec![RawValue::Map(display)]));
+        facts.insert(22, RawValue::Text("single-monitor-token".into()));
+        facts.insert(25, key);
+        registry::validate_schema("DeviceFacts", &facts)?;
+        append_value(
+            &directory,
+            &mut manifest,
+            file,
+            "dto",
+            "DeviceFacts",
+            RawValue::Map(facts),
+        )?;
+    }
     let file = "dto-DeviceFacts-local-output.hex";
     if !directory.join(file).exists() {
         let mut facts = support::sample_named("DeviceFacts");

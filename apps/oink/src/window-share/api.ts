@@ -1,9 +1,15 @@
 import { call } from '../api/client';
 import { transport } from '../api/transport';
 import type { PresentedRate } from './presented';
-import type { NativeStatus, ViewerBounds, WindowSession } from './types';
+import type { DisplayCommand, NativeStatus, ViewerBounds, ViewerTransport, WindowSession } from './types';
 
 export interface DisplayAccess { peer: string; scope: string; allowed: boolean }
+export interface ResolutionRequest {
+  session_id: string;
+  generation: number;
+  epoch: number;
+  resolution: ViewerTransport;
+}
 
 export const windowShare = {
   access: () => call<DisplayAccess[]>('window_display_access'),
@@ -15,6 +21,9 @@ export const windowShare = {
   request: (peer: string) => call<WindowSession>('window_share_request', { peer }),
   /** Opens an empty extended display shown on `peer`. */
   start: (peer: string) => call<WindowSession>('window_share_start', { peer }),
+  startSeparate: (peer: string) => call<WindowSession>('window_share_start_separate', { peer }),
+  control: (sessionId: string, command: DisplayCommand) =>
+    call<null>('window_display_control', { session_id: sessionId, command }),
   sessions: () => call<WindowSession[]>('window_share_sessions'),
   stop: (sessionId: string) => call<null>('window_share_stop', { session_id: sessionId }),
 };
@@ -22,7 +31,11 @@ export const windowShare = {
 const generation = () => (window as Window & { __OINK_WINDOW_GENERATION__?: number }).__OINK_WINDOW_GENERATION__ ?? 0;
 export const viewer = {
   /** `native` is set when the window shows the stream itself and has already answered the offer. */
-  attach: () => transport.shell<{ session: WindowSession; language: string; native?: NativeStatus | null }>(
+  attach: () => transport.shell<{
+    session: WindowSession; language: string; native?: NativeStatus | null;
+    control_epoch?: number;
+    resolution_request?: ResolutionRequest | null;
+  }>(
     'viewer_attach', { generation: generation() }),
   answer: (sdp: string) => transport.shell<void>('viewer_answer', { generation: generation(), sdp }),
   bounds: (bounds: ViewerBounds) => transport.shell<void>('viewer_bounds', { generation: generation(), bounds }),

@@ -11,7 +11,8 @@ import { VolumeRow, type SpeakerAction, type MicrophoneAction } from './VolumeRo
 import { faultReason, screenValue } from './data';
 import type { ShareKind, ShareValue } from './data';
 import type { IncomingRequest, Peer } from '../pairing/data';
-import { displayAction, type DisplayControls } from '../window-share/extendScreen';
+import { displayAction, resolutionOptions, type DisplayControls } from '../window-share/extendScreen';
+import type { ViewerTransport } from '../window-share/types';
 type Ctx = {
     kind: 'device' | 'screen' | 'request' | 'nearby';
     id: string;
@@ -205,8 +206,15 @@ export function SideContextMenu({ devices, screens = [], onHideScreen, onScreens
         const grant = display?.role === 'source' && !self && d.os === 'win'
             ? display.grants.find(row => row.peer === d.id && (row.allowed || (!ro && display.status.get(d.id) === 'supported'))) : undefined;
         const displayItems = <>
-          {action?.restore && <MenuItem icon={glyph('screen')} onSelect={action.restore}>{tr('返回扩展屏')}</MenuItem>}
+          {action?.switchDesktop && <MenuItem icon={glyph('screen')} onSelect={action.switchDesktop.run}>{action.switchDesktop.label}</MenuItem>}
+          {action?.resolution && <MenuSub icon={glyph('screen')} label={tr('传输分辨率')}>
+            <MenuRadioGroup aria-label={tr('传输分辨率')} value={action.resolution.value}
+              onChange={value => action.resolution?.change(value as ViewerTransport)}>
+              {resolutionOptions().map(option => <MenuRadioItem key={option.value} value={option.value} closeOnSelect>{option.label}</MenuRadioItem>)}
+            </MenuRadioGroup>
+          </MenuSub>}
           {action && <MenuItem icon={glyph('screen')} disabled={action.disabled} onSelect={action.run}>{action.label}</MenuItem>}
+          {action?.separate && <MenuItem icon={glyph('screen')} onSelect={action.separate}>{tr('作为独立屏幕开启')}</MenuItem>}
           {grant && display && <MenuCheckboxItem closeOnSelect checked={grant.allowed} disabled={!!display.saving}
             onCheckedChange={() => display.setAccess(grant)}>{tr('允许这台设备发起扩展屏并回传键鼠')}</MenuCheckboxItem>}
         </>;

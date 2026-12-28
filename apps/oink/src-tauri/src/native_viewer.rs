@@ -409,6 +409,25 @@ async fn report(shared: Weak<Shared>, presenter: Weak<Presenter>, receiver: Weak
         let (a, b) = (previous.1, current.1);
         let received = b.assembly.frames.saturating_sub(a.assembly.frames);
         let visible = shared.visible.load(Ordering::Relaxed);
+        // Report measured presentation, not the requested rate. A rate for
+        // an old picture must never label a newly negotiated resolution.
+        if visible {
+            let revision = {
+                let state = lock(&shared.state);
+                if state.closed {
+                    return;
+                }
+                state.status.presented_revision
+            };
+            if revision != 0 {
+                let fps = (stats.presented as f64 / seconds).round() as u32;
+                let _ = shared.app.emit_to(
+                    EventTarget::webview_window(shared.label.clone()),
+                    "viewer-rate",
+                    (revision, fps),
+                );
+            }
+        }
         let overloaded = playback_pressure(&stats, received, seconds, visible);
         receiver.set_playback_pressure(overloaded);
         let pair = |mean: f64, max: f64| format!("{mean:.1}/{max:.1}");

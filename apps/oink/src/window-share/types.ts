@@ -26,6 +26,7 @@ export interface WindowSession {
   display: boolean;
   /** System display UUID on the desktop source, valid for this live session only. */
   source_display_key?: string | null;
+  workspace?: DisplayWorkspace | null;
 }
 export interface ViewerBounds {
   rect: WindowRect;
@@ -39,6 +40,8 @@ export interface ViewerBounds {
   /** Bottom controls covering the stage in full screen, in CSS pixels. */
   overlay_height: number;
   transport: ViewerTransport;
+  control_epoch?: number;
+  sequence?: number;
 }
 /**
  * The native picture of a session that the viewer window receives and shows
@@ -55,7 +58,13 @@ export interface NativeStatus {
   error: string | null;
 }
 /** The default stays at 1920×1200/30. Follow negotiates the window and DPI up to 60 fps. */
-export type ViewerTransport = 'fixed_1200p' | 'follow';
+export type ViewerTransport = 'fixed_800p' | 'fixed_1000p' | 'fixed_1200p' | 'fixed_1600p' | 'fixed_1800p' | 'follow';
+export type DisplayCommand = { kind: 'show'; visible: boolean } | { kind: 'resolution'; resolution: ViewerTransport };
+export interface DisplayWorkspace {
+  visible: boolean;
+  resolution: ViewerTransport;
+  docked_to: string | null;
+}
 export type WindowShareEvent = { type: 'window_share'; data: { session: WindowSession } };
 
 /** Return the actual picture rectangle, excluding object-fit letterboxing. */

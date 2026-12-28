@@ -33,6 +33,10 @@ pub enum LocalUnlockAdmission {
 pub enum InputCommand {
     /// A bounded, single-consumer output route owned by the window-share task.
     WindowShareOutput(tokio::sync::mpsc::Sender<(DeviceId, oink_foundation::window_share::WindowInput)>),
+    /// A new offer supersedes the previous display's pending native detach.
+    WindowShareOpening,
+    /// Session lifetime, independent of the viewer's transient input surface.
+    WindowShareDock(Option<oink_foundation::window_share::DisplayDock>),
     WindowShareSurface {
         peer: DeviceId,
         surface: oink_foundation::window_share::WindowSurface,

@@ -16,13 +16,14 @@ Click the Mac menu bar icon to see the connection path and current round-trip ti
 
 Closing the last window releases the UI process after three seconds. The menu bar, device connections and sharing stay active. Use **Quit Oink-H** to stop the host.
 
-### Use a Windows PC as a Mac display (0.7)
+### Use a Windows PC as a Mac display (0.8)
 
-Upgrade both paired devices to 0.7 and connect directly on the same LAN. On the Mac, open the Windows device menu in Oink-H and select **Open extended display**. Allow Oink-H in System Settings → Privacy & Security → Screen & System Audio Recording. Reopen Oink-H if macOS requires it, then start again. Keyboard, mouse and clipboard sharing alone do not require this permission.
+Upgrade both devices in place and connect directly on the same LAN. Keep the existing pairing. On the Mac, open the Windows device menu in Oink-H and select **Open extended display**. Allow Oink-H in System Settings → Privacy & Security → Screen & System Audio Recording. Reopen Oink-H if macOS requires it, then start again. Keyboard, mouse and clipboard sharing alone do not require this permission.
 
-- Drag Mac windows onto the new display. It is a separate desktop, not a mirror. Adjust its position in the display arrangement. The default stream targets 1920×1200 at 30 fps. **Follow window** adapts to the viewer, up to 60 fps.
-- Drag the **Extended display** tile on the Mac. The dashed outline shows where it will land. It must touch a Mac display along an edge without covering another screen. Arrow keys move it; hold Shift for finer steps. The active layout remembers the preferred position for that PC. To use the spot occupied by the native Windows desktop, move its gray tile first.
-- In the Windows viewer, use **Switch to Windows** or F8. Restore the viewer from the taskbar or choose **Return to extended display**. Switching keeps video active. Use **Stop extended display** or close the viewer to end the stream.
+- **Keep the same edge.** In a two-device group with one verified, non-mirrored Windows panel next to a Mac display, the extended desktop takes the PC’s place. Drag Mac windows across that edge. Switch to Windows and the same edge leads to the PC. No saved screen needs to move.
+- **Switch without F8.** Use the device card on either computer, the menu bar or tray, or move to the bottom of the full-screen viewer to reveal its controls. Return from the card, menu or taskbar. You can also assign a keyboard or mouse shortcut in Settings. F8 remains a local fallback in the viewer. Minimizing suspends new video encoding, not the session. To end sharing, stop the display or close the viewer.
+- **Change resolution while connected.** Pick 1280×800, 1600×1000, 1920×1200 (default), 2560×1600 or 2880×1800 at a target of 30 fps. The two highest presets request 2× backing for legible text. **Follow window** adapts to the viewer up to 60 fps. Windows remembers the choice for this Mac.
+- **Move it separately.** Stop the session and choose **Open as a separate display** in the Mac device menu. Drag the extended display tile or use the arrow keys and Shift for fine adjustments. A 0.7 peer, multiple monitors on the PC or an ambiguous edge use separate placement automatically. New remote controls require 0.8 on both ends.
 - Disconnecting, pausing sharing or quitting removes the virtual display. Oink-H moves ordinary movable windows back to a physical display where possible; macOS handles the rest. Reconnecting does not reopen the display.
 - To let Windows start a session, separately allow that device to request an extended display and send input from its device menu on the Mac. This allows future requests without per-session approval. Leave it off to start only from the Mac.
 

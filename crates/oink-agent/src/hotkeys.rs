@@ -53,6 +53,7 @@ pub(crate) fn effective(saved: Option<Vec<Hotkey>>, slots: &BTreeMap<DeviceId, O
         HotkeyAction::OpenWindow,
         HotkeyAction::LockEscape,
         HotkeyAction::ToggleMicrophoneMute,
+        HotkeyAction::ToggleDisplayDesktop,
         HotkeyAction::LockRemoteWindows,
         HotkeyAction::MovePointerNext,
     ] {
@@ -196,7 +197,7 @@ pub(crate) fn validate_edits(list: &[Hotkey], previous: &[Hotkey]) -> Result<(),
 
 /// 启用且键名有效的快捷键 → 路由的绑定。无效的（键名无法识别、与紧急暂停相同）记 warn 并跳过；
 /// 两条相同的组合键只保留第一条；显式编辑快捷键时会拒绝冲突，既存冲突不阻塞其他设置。
-pub(crate) fn bindings(list: &[Hotkey]) -> Vec<HotkeyBinding> {
+fn bindings(list: &[Hotkey], display_session: Option<&str>) -> Vec<HotkeyBinding> {
     let mut out: Vec<HotkeyBinding> = Vec::new();
     for h in list.iter().filter(|h| h.enabled && !h.keys.is_empty()) {
         if h.action == HotkeyAction::LockEscape {
@@ -219,10 +220,17 @@ pub(crate) fn bindings(list: &[Hotkey]) -> Vec<HotkeyBinding> {
             Ok(chord) if out.iter().any(|b| b.chord == chord) => {
                 tracing::warn!(action = h.action.as_str(), keys = ?h.keys, "hotkey duplicates another one: ignored");
             }
-            Ok(chord) => out.push(HotkeyBinding {
-                chord,
-                action: action_name(h),
-            }),
+            Ok(chord) => {
+                let action = if h.action == HotkeyAction::ToggleDisplayDesktop {
+                    // No live display: leave this chord (including mouse buttons)
+                    // entirely unbound so the foreground application receives it.
+                    let Some(id) = display_session else { continue };
+                    format!("{}:{id}", h.action.as_str())
+                } else {
+                    action_name(h)
+                };
+                out.push(HotkeyBinding { chord, action });
+            }
             Err(e) => tracing::warn!(action = h.action.as_str(), keys = ?h.keys, %e, "hotkey ignored"),
         }
     }
@@ -250,6 +258,19 @@ fn shared_microphone(view: &crate::device_cards::DeviceCardsView) -> Option<&cra
         .filter_map(|card| card.status.as_ref())
         .map(|status| &status.microphone)
         .find(|mic| mic.mode == crate::device_cards::MicrophoneMode::Source)
+}
+
+pub(crate) struct AppliedHotkeys {
+    list: Vec<Hotkey>,
+    display_session: Option<String>,
+}
+
+impl AppliedHotkeys {
+    fn send(&self, input: &crate::threads::input::InputThread) {
+        let bindings = bindings(&self.list, self.display_session.as_deref());
+        tracing::debug!(count = bindings.len(), "hotkeys applied");
+        input.send(crate::threads::input::InputCommand::Hotkeys(bindings));
+    }
 }
 
 impl Node {
@@ -289,13 +310,40 @@ impl Node {
     pub(crate) fn apply_hotkeys(&self, list: &[Hotkey]) {
         if let Ok(input) = self.input_thread() {
             let mut applied = crate::node::lock(&self.inner.applied_hotkeys);
-            if applied.as_deref() == Some(list) {
+            if applied.as_ref().is_some_and(|a| a.list == list) {
                 return;
             }
-            let b = bindings(list);
-            tracing::debug!(count = b.len(), "hotkeys applied");
-            input.send(crate::threads::input::InputCommand::Hotkeys(b));
-            *applied = Some(list.to_vec());
+            let next = AppliedHotkeys {
+                list: list.to_vec(),
+                display_session: self.display_hotkey_session(list),
+            };
+            next.send(&input);
+            *applied = Some(next);
+        }
+    }
+
+    fn display_hotkey_session(&self, list: &[Hotkey]) -> Option<String> {
+        if !list
+            .iter()
+            .any(|h| h.action == HotkeyAction::ToggleDisplayDesktop && h.enabled && !h.keys.is_empty())
+        {
+            return None;
+        }
+        let session = self.inner.window_share.get()?.sessions().into_iter().next()?;
+        crate::native_controls::display_visibility(&session)?;
+        Some(session.id)
+    }
+
+    // Called after the session snapshot has been published or revoked. Serialize
+    // with preferences so a concurrent edit cannot re-install an expired binding.
+    pub(crate) fn refresh_display_hotkey(&self) {
+        let Some(input) = self.inner.input.get() else { return };
+        let mut applied = crate::node::lock(&self.inner.applied_hotkeys);
+        let Some(applied) = applied.as_mut() else { return };
+        let session = self.display_hotkey_session(&applied.list);
+        if applied.display_session != session {
+            applied.display_session = session;
+            applied.send(input);
         }
     }
 
@@ -391,12 +439,24 @@ impl Node {
             }
             return;
         }
+        if let Some((name, session_id)) = action.split_once(':')
+            && name == HotkeyAction::ToggleDisplayDesktop.as_str()
+        {
+            if let Err(error) = crate::native_controls::switch_display(self, session_id, None) {
+                tracing::warn!(?error, "display switch hotkey unavailable");
+            }
+            return;
+        }
         let Some(action) = HotkeyAction::parse(action) else {
             tracing::warn!(action, "unknown hotkey action");
             return;
         };
         let r = match action {
-            HotkeyAction::MovePointerTo | HotkeyAction::SwitchLayout | HotkeyAction::LockEscape => Ok(()),
+            // Targeted shortcuts without a captured identity cannot act on a newer session.
+            HotkeyAction::MovePointerTo
+            | HotkeyAction::SwitchLayout
+            | HotkeyAction::ToggleDisplayDesktop
+            | HotkeyAction::LockEscape => Ok(()),
             HotkeyAction::LockRemoteWindows => Ok(()), // Router captured and dispatched the exact target.
             HotkeyAction::MovePointerNext => {
                 // Same landing and handoff as the per-device move shortcuts.
@@ -473,7 +533,7 @@ mod tests {
                 assert!(validate(std::slice::from_ref(&device)).is_ok());
                 assert!(validate_edits(&[global.clone(), layout.clone()], &[layout]).is_err());
                 assert!(validate(&[global, device]).is_err());
-                assert_eq!(bindings(&[hk(HotkeyAction::OpenWindow, &keys, true)]).len(), 1);
+                assert_eq!(bindings(&[hk(HotkeyAction::OpenWindow, &keys, true)], None).len(), 1);
             }
         }
     }
@@ -516,7 +576,10 @@ mod tests {
     fn profile_binding_keeps_target_and_checks_only_new_edits() {
         let mut profile = hk(HotkeyAction::SwitchLayout, &["Ctrl", "Shift", "F9"], true);
         profile.profile = Some("work".into());
-        assert_eq!(bindings(std::slice::from_ref(&profile))[0].action, "switch_layout:work");
+        assert_eq!(
+            bindings(std::slice::from_ref(&profile), None)[0].action,
+            "switch_layout:work"
+        );
         let broken = vec![
             hk(HotkeyAction::OpenWindow, &["Ctrl", "A"], true),
             hk(HotkeyAction::LockFocus, &["Ctrl", "A"], true),
@@ -601,7 +664,7 @@ mod tests {
         assert!(!window.enabled);
         assert_eq!(window.keys, ["Ctrl", "Alt", "A"]);
         assert!(
-            !bindings(&defaults)
+            !bindings(&defaults, None)
                 .iter()
                 .any(|binding| binding.action == "open_window")
         );
@@ -640,7 +703,7 @@ mod tests {
         );
         let invalid = hk(HotkeyAction::LockRemoteWindows, &["Meta", "L"], true);
         assert!(validate(std::slice::from_ref(&invalid)).is_err());
-        assert!(bindings(&[invalid]).is_empty());
+        assert!(bindings(&[invalid], None).is_empty());
     }
 
     #[test]
@@ -659,6 +722,35 @@ mod tests {
     }
 
     #[test]
+    fn display_shortcut_is_opt_in_and_only_consumes_input_for_its_live_session() {
+        let action = HotkeyAction::ToggleDisplayDesktop;
+        let previous = hk(HotkeyAction::OpenWindow, &["Ctrl", "Alt", "D"], true);
+        for saved in [None, Some(vec![previous.clone()])] {
+            let list = effective(saved, &BTreeMap::new());
+            let entry = list.iter().find(|h| h.action == action).unwrap();
+            assert!(!entry.enabled && entry.keys.is_empty());
+        }
+        let id = "a".repeat(32);
+        for keys in [&["Mouse4"][..], &["Ctrl", "Shift", "D"]] {
+            let custom = hk(action, keys, true);
+            let list = effective(Some(vec![previous.clone(), custom.clone()]), &BTreeMap::new());
+            validate(&list).unwrap();
+            let chord = Chord::parse(keys).unwrap();
+            let open = Chord::parse(&previous.keys).unwrap();
+            for session in [None, Some(id.as_str()), None] {
+                let router = oink_routing::Hotkeys::new(bindings(&list, session));
+                let expected = session.map(|id| format!("toggle_display_desktop:{id}"));
+                assert_eq!(router.matching(chord.key, chord.mods), expected.as_deref());
+                assert_eq!(router.matching(open.key, open.mods), Some("open_window"));
+            }
+            let conflicting = hk(HotkeyAction::ToggleSharing, keys, true);
+            let error = validate_edits(&[custom.clone(), conflicting], std::slice::from_ref(&custom)).unwrap_err();
+            assert_eq!(error, "hotkey_conflict:toggle_display_desktop");
+            assert!(bindings(&[hk(action, keys, false)], Some(&id)).is_empty());
+        }
+    }
+
+    #[test]
     fn microphone_hotkey_defaults_off_and_preserves_saved_choices() {
         let action = HotkeyAction::ToggleMicrophoneMute;
         for saved in [None, Some(vec![])] {
@@ -666,7 +758,7 @@ mod tests {
             let h = values.iter().find(|h| h.action == action).unwrap();
             assert_eq!(h.keys, ["Ctrl", "Alt", "M"]);
             assert!(!h.enabled);
-            assert!(!bindings(&values).iter().any(|b| b.action == action.as_str()));
+            assert!(!bindings(&values, None).iter().any(|b| b.action == action.as_str()));
         }
         assert!(configured(Some(vec![])).is_empty());
         let custom = hk(action, &["Ctrl", "J"], true);
@@ -697,7 +789,7 @@ mod tests {
         ] {
             let h = hk(HotkeyAction::LockEscape, keys, true);
             assert!(validate(std::slice::from_ref(&h)).is_ok());
-            let b = bindings(&[h]);
+            let b = bindings(&[h], None);
             assert_eq!(b.len(), 1);
             assert_eq!(b[0].action, "lock_escape");
         }
@@ -706,19 +798,22 @@ mod tests {
                 assert!(validate(&[hk(HotkeyAction::LockEscape, keys, enabled)]).is_err());
             }
         }
-        assert!(bindings(&[hk(HotkeyAction::LockEscape, &["Meta"], false)]).is_empty());
+        assert!(bindings(&[hk(HotkeyAction::LockEscape, &["Meta"], false)], None).is_empty());
     }
     #[test]
     fn only_enabled_valid_unique_hotkeys_reach_the_router() {
-        let b = bindings(&[
-            hk(HotkeyAction::LockFocus, &["Ctrl", "Alt", "L"], true),
-            hk(HotkeyAction::ReturnPointerHome, &["Ctrl", "Alt", "H"], false),
-            hk(HotkeyAction::ToggleSharing, &["Ctrl", "Alt", "Hyper"], true),
-            hk(HotkeyAction::OpenWindow, &["Alt", "L", "Ctrl"], true),
-        ]);
+        let b = bindings(
+            &[
+                hk(HotkeyAction::LockFocus, &["Ctrl", "Alt", "L"], true),
+                hk(HotkeyAction::ReturnPointerHome, &["Ctrl", "Alt", "H"], false),
+                hk(HotkeyAction::ToggleSharing, &["Ctrl", "Alt", "Hyper"], true),
+                hk(HotkeyAction::OpenWindow, &["Alt", "L", "Ctrl"], true),
+            ],
+            None,
+        );
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].action, "lock_focus");
-        assert!(bindings(&[hk(HotkeyAction::OpenWindow, &[], true)]).is_empty());
+        assert!(bindings(&[hk(HotkeyAction::OpenWindow, &[], true)], None).is_empty());
     }
 
     #[test]
@@ -737,7 +832,10 @@ mod tests {
                 .filter(|h| {
                     !matches!(
                         h.action,
-                        HotkeyAction::ToggleMicrophoneMute | HotkeyAction::OpenWindow | HotkeyAction::MovePointerNext
+                        HotkeyAction::ToggleMicrophoneMute
+                            | HotkeyAction::ToggleDisplayDesktop
+                            | HotkeyAction::OpenWindow
+                            | HotkeyAction::MovePointerNext
                     )
                 })
                 .all(|h| h.enabled)
@@ -770,7 +868,7 @@ mod tests {
         assert!(devices[2].enabled);
         assert_eq!(devices[2].keys, ["Ctrl", "Alt", "3"]);
         assert_eq!(
-            bindings(&effective)
+            bindings(&effective, None)
                 .iter()
                 .filter(|b| b.action.starts_with("move_pointer_to:"))
                 .count(),
@@ -913,7 +1011,7 @@ mod tests {
         assert!(validate(&defaults).is_ok());
         let mut on = next.clone();
         on.enabled = true;
-        assert_eq!(bindings(&[on])[0].action, "move_pointer_next");
+        assert_eq!(bindings(&[on], None)[0].action, "move_pointer_next");
         assert!(effective(Some(vec![]), &BTreeMap::new()).iter().any(|h| h == next));
     }
 

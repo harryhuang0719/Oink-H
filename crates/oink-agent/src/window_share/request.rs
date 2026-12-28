@@ -195,7 +195,8 @@ impl Owner {
             return Err(unavailable(INTERRUPTED));
         }
         let id = session_id()?;
-        let view = placeholder(peer, id.clone(), &self.node.device_name(peer), WindowDirection::Viewer);
+        let mut view = placeholder(peer, id.clone(), &self.node.device_name(peer), WindowDirection::Viewer);
+        view.workspace = self.streams.workspace(peer).then(DisplayWorkspace::default);
         self.streams
             .send(peer, &Action::RequestDisplay { id })
             .map_err(|_| unavailable(INTERRUPTED))?;
@@ -223,7 +224,7 @@ impl Owner {
             DENIED
         } else if self.session.is_some() {
             BUSY
-        } else if self.begin(peer, Some(id.clone())).await.is_ok() {
+        } else if self.begin(peer, Some(id.clone()), true).await.is_ok() {
             return;
         } else if source_paused(&self.node) {
             PAUSED

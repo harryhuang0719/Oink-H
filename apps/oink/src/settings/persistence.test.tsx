@@ -222,6 +222,24 @@ it('persists the escape hold key as a local single-key shortcut override', async
   expect(mocks.input).toHaveBeenCalledExactlyOnceWith({hotkeys:[{...h,keys:['X']}]});
 });
 
+it.each(['Mouse4', 'Control+Shift+D'])('saves and clears a display shortcut (%s) without changing other bindings', async keys => {
+  const display = {action:'toggle_display_desktop',keys:[],enabled:false};
+  const other = {action:'switch_layout',profile:'home',keys:['Ctrl','Alt','D'],enabled:true};
+  mocks.state.input = {...(mocks.state.input as object), hotkeys:[other,display]};
+  mocks.input.mockImplementationOnce(async patch => {
+    mocks.state = {...mocks.state,input:{...(mocks.state.input as object),...patch}};
+    mocks.listeners.forEach(listener => listener());
+  });
+  const mounted = renderHook(usePreferences);
+  await act(async () => mounted.result.current.set('shortcuts', {...mounted.result.current.prefs.shortcuts,displayDesktop:{on:true,keys}}));
+  expect(mocks.input).toHaveBeenCalledWith({hotkeys:[other,{...display,enabled:true,keys:keys.replace('Control','Ctrl').split('+')}]});
+  mounted.unmount();
+  const {result} = renderHook(usePreferences);
+  expect(result.current.prefs.shortcuts.displayDesktop).toEqual({on:true,keys});
+  await act(async () => result.current.set('shortcuts', {...result.current.prefs.shortcuts,displayDesktop:{on:true,keys:''}}));
+  expect(mocks.input).toHaveBeenLastCalledWith({hotkeys:[other,{...display,enabled:true}]});
+});
+
 it('enables the default-off shared microphone shortcut through input settings',async()=>{
  const h={action:'toggle_microphone_mute',keys:['Ctrl','Alt','M'],enabled:false};
  mocks.state={...mocks.state,input:{...(mocks.state.input as object),hotkeys:[h]}};

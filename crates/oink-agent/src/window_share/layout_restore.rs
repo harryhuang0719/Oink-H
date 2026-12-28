@@ -111,7 +111,16 @@ impl LayoutGuard {
             return;
         }
         let display = ScreenId::new(state.local, key);
+        // A registered overlay never pushes its viewer. Any move during
+        // registration belongs to the user, not to the legacy collision repair.
+        let docked = self
+            .node
+            .link_config()
+            .ok()
+            .and_then(|c| c.display_dock())
+            .is_some_and(|d| d.source == display && d.target.device == state.peer);
         if let Some(layout) = wait_for_display(&self.node, &display, true).await
+            && !docked
             && state.inventory_matches(&layout, Some(key))
         {
             state.display = Some(display);

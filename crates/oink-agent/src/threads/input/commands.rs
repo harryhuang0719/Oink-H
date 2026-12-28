@@ -20,6 +20,8 @@ fn state_key(command: &InputCommand) -> Option<StateKey> {
     let kind = match command {
         // Never coalesce blur, reactivation and stop around queued DOWN/UP edges.
         WindowShareInput(_)
+        | WindowShareOpening
+        | WindowShareDock(_)
         | WindowShareSource { .. }
         | WindowShareSurface { .. }
         | WindowShareRelease { .. }
@@ -213,6 +215,8 @@ impl Commands {
             if matches!(
                 command,
                 InputCommand::WindowShareInput(_)
+                    | InputCommand::WindowShareOpening
+                    | InputCommand::WindowShareDock(_)
                     | InputCommand::WindowShareSurface { .. }
                     | InputCommand::WindowShareRelease { .. }
                     | InputCommand::WindowShareSource { .. }

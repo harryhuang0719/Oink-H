@@ -39,6 +39,7 @@ mod contacts;
 mod cursor_clip;
 #[cfg(test)]
 mod cursor_clip_tests;
+mod display_dock;
 #[cfg(test)]
 mod entry_policy_tests;
 mod entry_protection;
@@ -547,6 +548,7 @@ pub struct Router {
     keyboard: keyboard::Keyboard,
     windows_lock: windows_lock::State,
     window_share: window_share::State,
+    dock: display_dock::State,
     displays: Vec<DisplayInfo>,
     display_revision: u64,
     feel: FeelProfile,
@@ -775,6 +777,7 @@ impl Router {
             mouse_shortcut_recording: None,
             windows_lock: Default::default(),
             window_share: Default::default(),
+            dock: Default::default(),
             keys: HashMap::new(),
             buttons: HashMap::new(),
             button_diagnostics: Default::default(),
@@ -878,6 +881,7 @@ impl Router {
         self.gap_cancel();
         self.forget_edge_pressure();
         self.layout = layout;
+        self.replace_dock_layout();
         self.diagnostic_state("layout_applied");
     }
 
@@ -914,6 +918,7 @@ impl Router {
         self.pointer = self.pointer.as_ref().and_then(remap);
         self.local_cursor = self.local_cursor.as_ref().and_then(remap);
         self.exit_point = self.exit_point.as_ref().and_then(remap);
+        self.refresh_display_dock();
         if self
             .ref_display
             .as_ref()
@@ -1056,6 +1061,12 @@ impl Router {
     /// 告诉路由本机光标当前位置（启动时，或平台实现发现光标被其他程序移动时）。
     pub fn set_cursor(&mut self, pos: Point) {
         let pos = self.system_clip_position(pos).map_or(pos, |at| at.local);
+        let pos = if let Some(safe) = self.dock_wall(pos) {
+            self.out.push(Output::Inject(InjectEvent::MoveTo { pos: safe }));
+            safe
+        } else {
+            pos
+        };
         let was_gap = self.gap.is_some();
         self.resistance = None;
         if let Some((key, bounds)) = self.locate(pos) {
@@ -2027,6 +2038,18 @@ impl Router {
     // ================= 本机事件（源端） =================
 
     fn local_motion(&mut self, dx: f64, dy: f64, cursor: Option<Point>, now: Micros) -> Disposition {
+        let wall = cursor.and_then(|p| self.dock_wall(p));
+        let result = self.route_local_motion(dx, dy, wall.or(cursor), now);
+        if result == Disposition::Pass
+            && let Some(pos) = wall
+        {
+            self.out.push(Output::Inject(InjectEvent::MoveTo { pos }));
+            return Disposition::Swallow;
+        }
+        result
+    }
+
+    fn route_local_motion(&mut self, dx: f64, dy: f64, cursor: Option<Point>, now: Micros) -> Disposition {
         if self.cfg.settings.mouse_mode == InputMode::Local {
             if let Some(cursor) = cursor
                 && let Some((key, bounds)) = self.locate(cursor)
@@ -2671,7 +2694,10 @@ impl Router {
                     && (epoch, me) == (self.epoch, self.claim)
                     && self.holder == me
                     && !self.paused;
-                if self.layout.source_requires_target(me) || (!pointer_shortcut && self.hidden_entry(me, &display)) {
+                if self.layout.source_requires_target(me)
+                    || self.dock_excludes_entry(&display, pos)
+                    || (!pointer_shortcut && self.hidden_entry(me, &display))
+                {
                     self.send_focus_state(from);
                     self.dnd_focus_enter_ignored(from, epoch, "target excluded by layout policy");
                     return;

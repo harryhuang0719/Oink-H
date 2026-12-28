@@ -178,6 +178,31 @@ describe('physical and extended displays on one canvas', () => {
     expect(input.onScreensChange).not.toHaveBeenCalled();
   });
 
+  it('cancels a held native move on docking and locks rigid edits, not screen selection', () => {
+    const input = props();
+    const { container, rerender } = render(<Arrangement {...input}/>);
+    const held = container.querySelector('[data-screen-kind="extension"]')!;
+    start(held);
+    const docked = [source, { ...viewer, extension }, extra];
+    rerender(<Arrangement {...input} screens={docked} readOnly selectedId={source.id} settings={{ ...settings, compact: true }}/>);
+    expect(input.onScreenMove).toHaveBeenLastCalledWith({ type: 'end', id: extended.id, cancelled: true });
+    input.onScreenMove.mockClear();
+    const slot = container.querySelector('[data-screen-kind="extension"]')!;
+    expect(slot.getAttribute('aria-label')).toContain(viewer.name);
+    expect(slot.textContent).toContain(source.name);
+    start(slot);
+    fireEvent.pointerUp(slot);
+    expect(input.onSelect).toHaveBeenCalledWith(viewer.id);
+    fireEvent.keyDown(document.body, { key: 'ArrowUp' });
+    fireEvent.keyDown(document.body, { key: 'ArrowDown', ctrlKey: true });
+    expect(container.querySelector('.scr__hz')).toBeNull();
+    expect(input.onScreenMove).not.toHaveBeenCalled();
+    expect(input.onScreensChange).not.toHaveBeenCalled();
+    rerender(<Arrangement {...input} screens={tiles} selectedId={extended.id}/>);
+    fireEvent.keyDown(document.body, { key: 'ArrowUp' });
+    expect(input.onScreenMove).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'end', id: extended.id, cancelled: false }));
+  });
+
   it('does not move the whole computer while waiting for an extension grant', () => {
     const input = props();
     const { container } = render(<Arrangement {...input} screenEditable={() => false}/>);

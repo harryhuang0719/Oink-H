@@ -27,6 +27,24 @@ pub(crate) enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_display_key: Option<String>,
     },
+    /// Source → viewer: an idempotent action on an existing viewer, not a
+    /// request to start capture or permission to create a new native window.
+    Control {
+        id: String,
+        command: DisplayCommand,
+    },
+    /// Viewer → source: observed window state, never inferred from focus.
+    ViewerState {
+        id: String,
+        visible: bool,
+        resolution: DisplayResolution,
+    },
+    /// Source → viewer, once the offer has been answered. The viewer verifies
+    /// this against its own single native monitor before changing routing.
+    Dock {
+        id: String,
+        viewer_display: String,
+    },
     /// Viewer → source: the picture area the extended display should match.
     ViewerSize {
         id: String,
@@ -47,6 +65,9 @@ impl Action {
             | Self::Offer { id, .. }
             | Self::Answer { id, .. }
             | Self::Geometry { id, .. }
+            | Self::Control { id, .. }
+            | Self::ViewerState { id, .. }
+            | Self::Dock { id, .. }
             | Self::ViewerSize { id, .. }
             | Self::Close { id, .. } => id,
             Self::Input { input } => &input.session_id,
@@ -55,7 +76,10 @@ impl Action {
     pub(crate) fn valid(&self) -> bool {
         valid_session_id(self.id())
             && match self {
-                Self::RequestDisplay { .. } => true,
+                Self::RequestDisplay { .. } | Self::Control { .. } | Self::ViewerState { .. } => true,
+                Self::Dock { viewer_display, .. } => {
+                    !viewer_display.trim().is_empty() && viewer_display.len() <= 512 && !viewer_display.contains('\0')
+                }
                 Self::Offer {
                     window, geometry, sdp, ..
                 } => window.valid() && geometry.valid() && valid_sdp(sdp),
@@ -98,6 +122,53 @@ pub(crate) fn decode(message: Message) -> v1::Result<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workspace_messages_are_bounded_and_cannot_carry_an_untyped_command() {
+        let id = "a".repeat(32);
+        for action in [
+            Action::Control {
+                id: id.clone(),
+                command: DisplayCommand::Show { visible: false },
+            },
+            Action::Control {
+                id: id.clone(),
+                command: DisplayCommand::Resolution {
+                    resolution: DisplayResolution::Fixed1800p,
+                },
+            },
+            Action::ViewerState {
+                id: id.clone(),
+                visible: true,
+                resolution: DisplayResolution::Follow,
+            },
+            Action::Dock {
+                id: id.clone(),
+                viewer_display: "d".repeat(512),
+            },
+        ] {
+            assert_eq!(decode(encode(&action).unwrap()).unwrap(), action);
+        }
+        for viewer_display in [" ".into(), "a\0b".into(), "d".repeat(513)] {
+            assert!(
+                encode(&Action::Dock {
+                    id: id.clone(),
+                    viewer_display
+                })
+                .is_err()
+            );
+        }
+        for command in [
+            serde_json::json!({"kind":"show","visible":true,"peer":"not-this-session"}),
+            serde_json::json!({"kind":"resolution","resolution":"fixed_8k"}),
+            serde_json::json!({"kind":"open"}),
+        ] {
+            assert!(
+                serde_json::from_value::<Action>(serde_json::json!({"kind":"control","id":id,"command":command}))
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn display_requests_carry_only_a_session_id_and_never_select_a_source_display() {
         let action = Action::RequestDisplay { id: "a".repeat(32) };

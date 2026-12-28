@@ -216,6 +216,7 @@ impl Node {
             .try_lock()
             .map_err(|_| profile_api_error(ProfileError::new(ErrorCode::Busy, "Layout operation in progress")))?;
         let _gate = lock(&self.inner.profiles.gate);
+        self.ensure_layout_editable().map_err(profile_api_error)?;
         let state = self.profile_snapshot().map_err(profile_api_error)?;
         self.current_profile_catalog().map_err(profile_api_error)?;
         if state
@@ -338,6 +339,15 @@ impl Node {
         })
         .map(Some)
     }
+    fn ensure_layout_editable(&self) -> Result<()> {
+        if self.display_position_locked() {
+            return Err(ProfileError::new(
+                ErrorCode::Busy,
+                "Stop the docked display before editing the layout",
+            ));
+        }
+        Ok(())
+    }
     fn run_profile_command(&self, command: Command) -> Result<serde_json::Value> {
         if matches!(command, Command::Query) {
             return json(self.profile_snapshot()?);
@@ -383,6 +393,9 @@ impl Node {
         // the first lookup, and its ID must never admit a second mutation.
         if let Some(reply) = self.recorded_profile_reply(&command, &digest)? {
             return Ok(reply);
+        }
+        if !matches!(command, Command::Rename(_) | Command::Delete(_)) {
+            self.ensure_layout_editable()?;
         }
         let request_id = command.request_id().map(str::to_owned);
         let state = self.profile_snapshot()?;

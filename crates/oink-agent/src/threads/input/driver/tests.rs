@@ -1862,7 +1862,7 @@ fn native_drag_releases_window_share_input_without_retiring_the_extended_display
 fn window_share_stop_and_overflow_release_keys_behind_queued_presses() {
     use oink_foundation::window_share::{WindowGeometry, WindowInput, WindowInputEvent, WindowRect};
     use oink_input::KeyCode;
-    for overflow in [false, true] {
+    for (overflow, dock_close) in [(false, false), (true, false), (true, true)] {
         let (mut h, backend, _writer) = target_cursor_fixture();
         let (out, owner) = tokio::sync::mpsc::channel(4);
         h.driver.command(InputCommand::WindowShareOutput(out));
@@ -1894,13 +1894,21 @@ fn window_share_stop_and_overflow_release_keys_behind_queued_presses() {
         };
         queue.push(InputCommand::WindowShareInput(down.clone()));
         if overflow {
-            // Replayed sequence numbers fill the bounded queue but must not
-            // create additional native DOWNs or lose the final release.
             while queue.take_rejected() == 0 {
-                queue.push(InputCommand::WindowShareInput(down.clone()));
+                queue.push(if dock_close {
+                    // Only the overflowed dock withdrawal can force the FIFO reset.
+                    InputCommand::ReturnPointerHome
+                } else {
+                    // Replayed sequences must not create additional native DOWNs.
+                    InputCommand::WindowShareInput(down.clone())
+                });
             }
         }
-        queue.push(InputCommand::WindowShareRelease { session_id });
+        queue.push(if dock_close {
+            InputCommand::WindowShareDock(None)
+        } else {
+            InputCommand::WindowShareRelease { session_id }
+        });
         h.poll();
         h.driver
             .inject

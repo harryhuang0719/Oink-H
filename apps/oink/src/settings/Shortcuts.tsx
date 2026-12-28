@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { VisuallyHidden, animate } from 'oink-ui';
 import type { Platform } from '../window/DesktopWindow';
-export type ShortcutId = 'openWindow' | 'keyboardRelease' | 'remoteWindowsLock' | 'microphoneMute' | 'recall' | 'pointerNext' | 'lock' | 'lockEscape' | 'pauseSelf' | 'pauseAll' | 'game' | `move:${string}`;
+export type ShortcutId = 'openWindow' | 'keyboardRelease' | 'remoteWindowsLock' | 'microphoneMute' | 'displayDesktop' | 'recall' | 'pointerNext' | 'lock' | 'lockEscape' | 'pauseSelf' | 'pauseAll' | 'game' | `move:${string}`;
 export interface ShortcutPref {
     on: boolean;
     keys: string;
@@ -20,6 +20,10 @@ export const SHORTCUTS: Array<{
       get label() { return tr('打开 Oink 窗口'); },
       get desc() { return tr('打开或切换到本机的 Oink 窗口'); },
       get keywords() { return tr('窗口 打开 主界面 显示'); } },
+    { id: 'displayDesktop',
+      get label() { return tr('切换 Windows 桌面和扩展屏'); },
+      get desc() { return tr('扩展屏连接时，切到 Windows 桌面或返回扩展屏'); },
+      get keywords() { return tr('扩展屏 桌面 切换 Windows Mac'); } },
     { id: 'keyboardRelease',
       get label() { return tr('解除本机键盘和鼠标禁用'); },
       get desc() { return tr('键盘或鼠标被禁用时，按住此组合键 1 秒即可恢复'); },
@@ -65,6 +69,7 @@ export const SHORTCUTS: Array<{
 ];
 export const DEFAULT_SHORTCUTS: Record<ShortcutId, ShortcutPref> = {
     openWindow: { on: false, keys: 'Control+Alt+A' },
+    displayDesktop: { on: false, keys: '' },
     keyboardRelease: { on: true, keys: '' },
     remoteWindowsLock: { on: true, keys: 'Meta+Shift+L' },
     microphoneMute: { on: false, keys: 'Control+Alt+M' },
@@ -76,7 +81,7 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutId, ShortcutPref> = {
     pauseAll: { on: true, keys: 'Control+Alt+Shift+P' },
     game: { on: true, keys: 'Control+Alt+G' },
 };
-const actions = {open_window:'openWindow',lock_remote_windows:'remoteWindowsLock',toggle_microphone_mute:'microphoneMute',return_pointer_home:'recall',move_pointer_next:'pointerNext',lock_focus:'lock',lock_escape:'lockEscape',toggle_sharing:'pauseSelf',pause_all:'pauseAll',toggle_game_mode:'game'} as const;
+const actions = {open_window:'openWindow',toggle_display_desktop:'displayDesktop',lock_remote_windows:'remoteWindowsLock',toggle_microphone_mute:'microphoneMute',return_pointer_home:'recall',move_pointer_next:'pointerNext',lock_focus:'lock',lock_escape:'lockEscape',toggle_sharing:'pauseSelf',pause_all:'pauseAll',toggle_game_mode:'game'} as const;
 export function shortcutId(h: import('../api/types').Hotkey): ShortcutId | undefined {
     return h.action === 'move_pointer_to' && h.device ? `move:${h.device}` : actions[h.action as keyof typeof actions];
 }

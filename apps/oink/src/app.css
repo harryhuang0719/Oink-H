@@ -405,6 +405,11 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 }
 
 
+.disp__dock-hint {
+  margin: 8px 6px 0; color: var(--ok-text-2);
+  font: 450 12px/1.45 var(--ok-font); text-wrap: pretty;
+}
+
 .canvas-tools {
   position: absolute; top: 10px; right: 10px; z-index: 5;
   display: flex; align-items: center; gap: 2px; padding: 3px;

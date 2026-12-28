@@ -252,6 +252,32 @@ fn percentile(values: &mut [f64], fraction: f64) -> f64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn minimizing_suppresses_video_and_restores_the_same_connection_on_an_idr() -> Result<()> {
+    let link = connect().await?;
+    let frames = fixture_frames();
+    link.sender.set_viewer_visible(false)?;
+    // Even a requested keyframe or an in-flight encoder callback must not
+    // restart traffic while the viewer is on its native desktop.
+    for data in frames.iter().take(4) {
+        link.input.push(EncodedFrame {
+            data: data.clone(),
+            duration: FRAME,
+            timestamp: Instant::now(),
+            geometry: geometry(),
+        })?;
+    }
+    ensure!(link.sender.counters().queued == 0 && link.sender.counters().sent == 0);
+    link.sender.set_viewer_visible(true)?;
+    link.play(&frames, Duration::from_secs(4), |l| l.count() >= 3).await;
+    ensure!(link.count() >= 3, "viewer did not recover");
+    ensure!(
+        link.received.lock().unwrap()[0].keyframe,
+        "first frame was not decodable"
+    );
+    link.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_frame_arrives_whole_in_order_and_at_once() -> Result<()> {
     let frames = fixture_frames();
     ensure!(frames.len() == 60, "fixture has {} frames", frames.len());

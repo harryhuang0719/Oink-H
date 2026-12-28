@@ -587,6 +587,7 @@ pub fn run() {
                         }
                         // Reattach only to already-authorized, live sessions.
                         if let Ok(sessions) = remote.window_share_sessions() {
+                             crate::native_controls::display(&connected, sessions.first());
                             for session in sessions {
                                 crate::viewer::update(&connected, &session);
                             }
@@ -817,7 +818,12 @@ fn forward_events(app: &AppHandle) {
     #[cfg(windows)]
     let data_dir = oink_foundation::paths::data_dir();
     api.subscribe(Arc::new(move |ev: &ApiEvent| {
+        if let ApiEvent::WindowDisplayControl { session_id, command } = ev {
+            crate::viewer::control(&handle, session_id, command);
+            return;
+        }
         if let ApiEvent::WindowShare { session } = ev {
+            crate::native_controls::display(&handle, Some(session));
             crate::viewer::update(&handle, session);
         }
         if let ApiEvent::DeviceCards(view) = ev {

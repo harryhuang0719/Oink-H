@@ -12,6 +12,12 @@ import type { Catalog } from '../catalog';
  */
 export const ptBR: Catalog = {
   // window-share/
+  '作为独立屏幕开启': "Abrir como tela separada",
+  '扩展屏正在使用 Windows 的位置。如需调整布局，请先停止扩展屏，再在 Mac 的设备菜单中选择“作为独立屏幕开启”。': "A tela estendida está na posição do Windows. Para movê-la, encerre a sessão e escolha “Abrir como tela separada” no menu do dispositivo no Mac.",
+  '切换 Windows 桌面和扩展屏': "Alternar entre o Windows e a tela estendida",
+  '扩展屏连接时，切到 Windows 桌面或返回扩展屏': "Durante a conexão, alterne para a área de trabalho do Windows ou volte à tela estendida",
+  '扩展屏 桌面 切换 Windows Mac': "tela estendida área de trabalho alternar Windows Mac",
+  '全屏时，将鼠标移到底部以显示控制栏': "Em tela cheia, mova o ponteiro até a borda inferior para ver os controles",
   '松开后贴到空闲边缘': "Solte para encaixar em uma borda livre",
   '单独拖动扩展屏，松开时贴到空闲边缘。方向键移动，按住 Shift 微调。': "Arraste apenas a tela estendida. Solte para encaixá-la em uma borda livre. Use as setas para mover e segure Shift para ajustar com precisão.",
   'Mac 暂时没有响应，请稍后再共享': "O Mac não responde. Tente compartilhar de novo em instantes.",

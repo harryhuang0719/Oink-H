@@ -766,10 +766,13 @@ pub(crate) fn default_hotkeys() -> Vec<Hotkey> {
         device: None,
         profile: None,
         keys: keys.iter().map(|s| s.to_string()).collect(),
-        // Window opening, microphone mute and next-device movement are opt-in.
+        // Global shortcuts that could collide with application keys are opt-in.
         enabled: !matches!(
             a,
-            HotkeyAction::OpenWindow | HotkeyAction::ToggleMicrophoneMute | HotkeyAction::MovePointerNext
+            HotkeyAction::OpenWindow
+                | HotkeyAction::ToggleMicrophoneMute
+                | HotkeyAction::MovePointerNext
+                | HotkeyAction::ToggleDisplayDesktop
         ),
     };
     vec![
@@ -782,6 +785,7 @@ pub(crate) fn default_hotkeys() -> Vec<Hotkey> {
         k(HotkeyAction::OpenWindow, &["Ctrl", "Alt", "A"]),
         k(HotkeyAction::ToggleGameMode, &["Ctrl", "Alt", "G"]),
         k(HotkeyAction::ToggleMicrophoneMute, &["Ctrl", "Alt", "M"]),
+        k(HotkeyAction::ToggleDisplayDesktop, &[]),
         k(HotkeyAction::MovePointerNext, &["Ctrl", "Alt", "N"]),
     ]
 }
@@ -896,7 +900,37 @@ impl AgentApi for Node {
             .window_share
             .get()
             .ok_or_else(|| unavailable("Window sharing is not running"))?
-            .start(peer.0)
+            .start(peer.0, true)
+    }
+    fn window_share_start_separate(&self, peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .start(peer.0, false)
+    }
+    fn window_display_control(
+        &self,
+        session_id: String,
+        command: oink_foundation::window_share::DisplayCommand,
+    ) -> ApiResult<()> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .control(session_id, command)
+    }
+    fn window_display_report(
+        &self,
+        session_id: String,
+        visible: bool,
+        resolution: oink_foundation::window_share::DisplayResolution,
+    ) -> ApiResult<()> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .report(session_id, visible, resolution)
     }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         Ok(self.inner.window_share.get().map(|h| h.sessions()).unwrap_or_default())
@@ -931,7 +965,9 @@ impl AgentApi for Node {
             .window_share
             .get()
             .ok_or_else(|| unavailable("Window sharing is not running"))?
-            .stop(session_id)
+            .stop(session_id)?;
+        self.refresh_display_hotkey();
+        Ok(())
     }
     fn auto_unlock_status(&self) -> ApiResult<crate::auto_unlock::Status> {
         crate::auto_unlock::status(self.data_dir())

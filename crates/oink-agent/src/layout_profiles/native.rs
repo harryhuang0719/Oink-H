@@ -78,6 +78,16 @@ fn save_records(root: &std::path::Path, records: &Records) -> Result<()> {
 fn fail(code: ErrorCode, message: impl Into<String>) -> ProfileError {
     ProfileError::new(code, message)
 }
+// Windows GDI represents a mirror set as one monitor. Only a complete
+// native path enumeration can attest that this is really a single panel.
+fn single_panel(native: &NativeConfiguration) -> Option<(String, oink_foundation::Rect)> {
+    let [panel] = native.displays.as_slice() else {
+        return None;
+    };
+    (cfg!(windows) && panel.primary && panel.mirror_of.is_none() && !panel.key.is_empty())
+        .then(|| (panel.key.clone(), panel.bounds))
+}
+
 fn native_state(device: DeviceKey, observed: &NativeConfiguration) -> Result<NativeState> {
     let primary = observed
         .displays
@@ -225,13 +235,25 @@ impl Node {
     /// Reconcile Windows reactivations before enumeration. Called from the blocking worker, never the
     /// ConfigModule actor (publishing Facts synchronously calls that actor).
     pub(crate) fn refresh_native_arrangement(&self) -> Result<NativeState> {
+        let _observation = lock(&self.inner.profiles.native.observation_gate);
+        let result = self.read_native_arrangement();
+        #[cfg(windows)]
+        if result.is_err()
+            && let Ok(config) = self.link_config()
+        {
+            // A failed CCD read can leave an unchanged GDI catalog even
+            // though a mirror was attached. Withdraw the previous proof.
+            let _ = config.invalidate_native_display();
+        }
+        result
+    }
+    fn read_native_arrangement(&self) -> Result<NativeState> {
         if self.remote_desktop() {
             return Err(fail(
                 ErrorCode::Unsupported,
                 "Native arrangement unavailable in remote desktop",
             ));
         }
-        let _observation = lock(&self.inner.profiles.native.observation_gate);
         #[cfg(windows)]
         let _ = self.follow_windows_reconnections()?;
         let backend = self
@@ -249,7 +271,7 @@ impl Node {
         })?;
         self.link_config()
             .map_err(unavailable)?
-            .publish_native_arrangement(state.token.clone())
+            .publish_native_arrangement(state.token.clone(), single_panel(&native))
             .map_err(unavailable)?;
         Ok(state)
     }
@@ -408,6 +430,12 @@ impl Node {
         // owner preferences. A pre-transaction callback must not publish stale
         // geometry after the transaction's final observation.
         let _observation = lock(&self.inner.profiles.native.observation_gate);
+        if self.display_position_locked() {
+            return Err(fail(
+                ErrorCode::Busy,
+                "Stop the docked display before editing the layout",
+            ));
+        }
         // Close the event/command race: an outside reactivation is an unhide
         // even when an explicit Oink command arrives before the display worker.
         #[cfg(windows)]
@@ -661,7 +689,7 @@ impl Node {
         match backend.apply_native_origins(&current, &origins) {
             Ok(actual) => {
                 tracing::info!(target: "oink_arrangement", screens = origins.len(), "restored returning Windows display origins");
-                config.publish_native_arrangement(model::hash(&actual))?;
+                config.publish_native_arrangement(model::hash(&actual), single_panel(&actual))?;
             }
             Err(error) => tracing::warn!(%error, "Windows rejected returning screen origins"),
         }

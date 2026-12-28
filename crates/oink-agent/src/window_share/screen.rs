@@ -1,15 +1,21 @@
 //! The extended display behind one source session. It starts empty; people
 //! drag any windows onto it and those come back to the main display when it closes.
 //! Every method blocks on native display work; call them from blocking threads.
-use super::{Node, lock, placement::Placement};
+use super::{
+    Node, lock,
+    placement::{Dock, Placement},
+};
+use crate::config_module::DisplayDock;
 use oink_foundation::{
-    DeviceId,
+    DeviceId, Point,
     window_share::{DEFAULT_VIDEO_FPS, DisplayMode, WindowRect},
 };
 use oink_video::capture::VirtualDisplay;
 
 pub(crate) struct ExtendedScreen {
     display: VirtualDisplay,
+    // Field order matters: release the observer receipt after the native owner.
+    dock: Option<Dock>,
     key: String,
     placement: Placement,
     // Remember the request separately from the effective rate: if macOS
@@ -73,7 +79,12 @@ fn verify_identity(expected: &str, current: Option<String>, dedicated: impl FnOn
 impl ExtendedScreen {
     /// Creates an empty display at `points` and returns it with its global
     /// rectangle. Nothing is left behind on failure.
-    pub(crate) fn open(node: &Node, peer: DeviceId, points: (u32, u32)) -> Result<(Self, WindowRect), String> {
+    pub(crate) fn open(
+        node: &Node,
+        peer: DeviceId,
+        points: (u32, u32),
+        dock: bool,
+    ) -> Result<(Self, WindowRect), String> {
         // Keep the default Quartz origin out of the shared layout until
         // the dedicated display has a collision-free position.
         let _observation = lock(&node.inner.profiles.native.observation_gate);
@@ -85,6 +96,7 @@ impl ExtendedScreen {
         let display = VirtualDisplay::create(display_serial(peer), points).map_err(|e| e.to_string())?;
         let mut screen = Self {
             placement: Placement::default(),
+            dock: None,
             key: initial_key(
                 || native_key(display.id()),
                 || std::thread::sleep(std::time::Duration::from_millis(40)),
@@ -100,6 +112,17 @@ impl ExtendedScreen {
                 DEFAULT_VIDEO_FPS,
             ),
         };
+        if dock
+            && let Some(desktop) = desktop.as_ref()
+            && !desktop.displays.iter().any(|d| d.key == screen.key)
+            && let Some(receipt) = DisplayDock::candidate(node, peer, &screen.key)
+            && let Some(bounds) = screen.align(node, desktop, &receipt)?
+        {
+            // Register last, while the observer is still excluded. No failure
+            // path may drop an armed receipt under this same gate.
+            screen.dock = Some(Dock::register(node, receipt)?);
+            return Ok((screen, bounds));
+        }
         let bounds = screen.place(node, desktop.as_ref(), None)?;
         Ok((screen, bounds))
     }
@@ -108,6 +131,28 @@ impl ExtendedScreen {
         self.display
             .bounds()
             .ok_or_else(|| "The extended display has no position".to_string())
+    }
+
+    fn align(
+        &self,
+        node: &Node,
+        desktop: &oink_display::arrangement::NativeConfiguration,
+        receipt: &DisplayDock,
+    ) -> Result<Option<WindowRect>, String> {
+        self.verify_binding()?;
+        let Some(expected) = receipt.position(node, desktop, self.bounds()?)? else {
+            return Ok(None);
+        };
+        self.verify_binding()?;
+        let bounds = self.bounds()?;
+        if Point::new(bounds.x, bounds.y) != expected {
+            return Err(NOT_DEDICATED.into());
+        }
+        Ok(Some(bounds))
+    }
+
+    pub(super) fn docked_to(&self) -> Option<&str> {
+        self.dock.as_ref().map(|dock| dock.receipt.target.display.as_str())
     }
 
     fn place(
@@ -152,6 +197,13 @@ impl ExtendedScreen {
     ) -> Result<(WindowRect, u32), String> {
         self.verify_binding()?;
         let before = self.bounds()?;
+        if let Some(dock) = &self.dock
+            && !node.link_config().is_ok_and(|config| {
+                config.display_dock_current(dock.receipt.target.device, &self.key, &dock.receipt.target.display)
+            })
+        {
+            return Err(NOT_DEDICATED.into());
+        }
         let desktop = node
             .inner
             .display_backend
@@ -161,11 +213,14 @@ impl ExtendedScreen {
             .display
             .resize_with_refresh(mode.points, mode.density, hz)
             .map_err(|e| e.to_string())?;
-        let rect = if active() {
-            self.place(node, desktop.as_ref(), Some(before))?
-        } else {
+        let rect = if !active() {
             self.verify_binding()?;
             self.bounds()?
+        } else if let Some(dock) = &self.dock {
+            self.align(node, desktop.as_ref().ok_or(NOT_DEDICATED)?, &dock.receipt)?
+                .ok_or(NOT_DEDICATED)?
+        } else {
+            self.place(node, desktop.as_ref(), Some(before))?
         };
         self.requested = (mode, hz);
         Ok((rect, actual))

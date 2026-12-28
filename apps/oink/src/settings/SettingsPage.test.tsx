@@ -286,6 +286,17 @@ it.each([
 });
 
 
+it.each(['mac', 'win'] as const)('finds the display switch without reserving a key before recording on %s', platform => {
+  setLanguage('zh-Hans');
+  const update = vi.spyOn(prefs, 'set');
+  const { container } = render(view(platform, '扩展屏'));
+  const row = container.querySelector<HTMLElement>('[data-item="sc-displayDesktop"]')!;
+  const toggle = within(row).getByRole('switch', { checked:false });
+  expect(within(row).getByRole('button').getAttribute('aria-disabled')).toBe('true');
+  fireEvent.click(toggle);
+  expect(update).toHaveBeenCalledWith('shortcuts', expect.objectContaining({displayDesktop:{on:true,keys:''}}));
+});
+
 it.each(['mac', 'win'] as const)('renders the window shortcut off and recovery shortcut read-only on %s', platform => {
   setLanguage('en');
   agent.adopt('input', { keyboard_release_keys: ['Ctrl', 'Alt', 'Shift', 'U'], hotkeys: [] } as unknown as import('../api/types').InputSettings);

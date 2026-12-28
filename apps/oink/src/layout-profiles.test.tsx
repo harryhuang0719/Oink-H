@@ -15,6 +15,7 @@ import { overlaps } from './arrange/geometry';
 import { profileHarness } from './arrange/profileHarness';
 import { setLanguage } from './i18n';
 import { setPackageDrag } from './window/PackageDrop';
+import type { WindowSession } from './window-share/types';
 
 const backend = vi.hoisted(() => ({ harness: null as null | ReturnType<typeof import('./arrange/profileHarness').profileHarness> }));
 vi.mock('./api/store', async original => ({ ...await original<typeof import('./api/store')>(), start: vi.fn() }));
@@ -329,6 +330,80 @@ describe('a system-arranged computer on the canvas', () => {
     await h.settle();
     expect(h.of('replay_arrangement')[0].params).toMatchObject({ direction: 'undo', native_restore_devices: [A] });
     expect(h.fixture.state().snapshot!.native.find(n => n.device === A)!.screens.find(s => s.screen.display === 'side')!.origin).toEqual({ x: 1200, y: 0 });
+  });
+
+  it('opens a separate session from the Mac peer menu without granting access or touching the layout', async () => {
+    setLanguage('zh-Hans');
+    const h = setup();
+    agent.adopt('cards', { ...cards, cards: cards.cards.map(c => c.device === B ? { ...c, os: 'windows' } : c) });
+    const original = h.fixture.transport.call;
+    h.fixture.transport.call = (async request => request.method === 'window_share_peers' ? [B] : original(request)) as typeof original;
+    render(<App/>);
+    fireEvent.contextMenu(await screen.findByRole('button', { name: '开启扩展屏' }));
+    await act(async () => { fireEvent.click(await screen.findByRole('menuitem', { name: '作为独立屏幕开启' })); });
+    expect(h.of('window_share_start_separate').map(r => r.params)).toEqual([{ peer: B }]);
+    expect(h.of('window_share_start')).toHaveLength(0);
+    expect(h.of('set_window_display_access')).toHaveLength(0);
+    expect(h.of('commit_arrangement')).toHaveLength(0);
+  });
+
+  it('switches a docked slot from the canvas menu and restores the physical tile on minimize and close', async () => {
+    const owners = devices(true);
+    owners[0].editable_extension = { device: A, display: 'side' };
+    const snapshot = layoutProfilesFixtureSnapshot();
+    snapshot.native[1].screens.splice(1);
+    snapshot.disabled = snapshot.disabled.filter(b => b.screen.device !== B || b.screen.display === 'main');
+    snapshot.placements[1].origin = { x: -1.2, y: 0 };
+    const h = backend.harness = profileHarness({ snapshot, devices: owners });
+    agent.adopt('layout', h.fixture.layout());
+    agent.adopt('cards', { ...cards, cards: cards.cards.map(c => c.device === B ? { ...c, os: 'windows' } : c) });
+    const { container } = render(<App/>);
+    const slot = container.querySelector<HTMLElement>(`[data-ctx="screen:${B}:main"]`)!;
+    const originalLabel = slot.getAttribute('aria-label');
+    const rect = { x: -1920, y: 0, width: 1920, height: 1200 };
+    const session: WindowSession = {
+      id: 'live', peer: B, direction: 'source', display: true, state: 'ready', source_display_key: 'side',
+      source_window: { id: 1, pid: 0, app_name: 'Alpha', title: 'Desktop', rect },
+      geometry: { revision: 1, rect, width: 1920, height: 1200 }, offer_sdp: null, error: null,
+    };
+    const report = async (visible: boolean, state: WindowSession['state'] = 'ready') => {
+      await act(async () => agent.receive({ type: 'window_share', data: { session: { ...session, state,
+        workspace: { visible, resolution: 'fixed_1200p', docked_to: 'main' },
+      } } }));
+    };
+    await report(true);
+    expect(slot.getAttribute('data-screen-kind')).toBe('extension');
+    expect(slot.textContent).toContain('Alpha');
+    expect(slot.textContent).toContain('Beta');
+    expect(slot.textContent).toContain('1920 × 1200');
+    expect(container.querySelectorAll('.scr[role="button"]')).toHaveLength(3);
+    expect(container.querySelector('.scr__hz')).toBeNull();
+    expect(button('Auto-compact').disabled).toBe(true);
+    expect(button('New layout').disabled).toBe(true);
+    fireEvent.contextMenu(slot);
+    await act(async () => { fireEvent.click(await screen.findByRole('menuitem', { name: 'Switch to Windows' })); });
+    expect(h.of('window_display_control').map(r => r.params)).toEqual([
+      { session_id: 'live', command: { kind: 'show', visible: false } },
+    ]);
+    expect(slot.getAttribute('data-screen-kind')).toBe('extension');
+    await report(false);
+    expect(slot.getAttribute('aria-label')).toBe(originalLabel);
+    expect(container.querySelectorAll('.scr[role="button"]')).toHaveLength(3);
+    fireEvent.keyDown(document.body, { key: 'ArrowDown', metaKey: true });
+    fireEvent.keyDown(document.body, { key: 'z', metaKey: true });
+    expect(button('Auto-compact').disabled).toBe(true);
+    await act(async () => { fireEvent.click(button('Return to extended display')); });
+    expect(h.of('window_display_control').at(-1)?.params).toEqual({ session_id: 'live', command: { kind: 'show', visible: true } });
+    expect(slot.getAttribute('aria-label')).toBe(originalLabel);
+    await report(true);
+    expect(slot.getAttribute('data-screen-kind')).toBe('extension');
+    await report(false, 'closed');
+    expect(slot.getAttribute('aria-label')).toBe(originalLabel);
+    expect(container.querySelectorAll('.scr[role="button"]')).toHaveLength(3);
+    expect(button('Auto-compact').disabled).toBe(false);
+    expect(h.of('commit_arrangement')).toHaveLength(0);
+    expect(h.of('replay_arrangement')).toHaveLength(0);
+    expect(h.fixture.state().snapshot).toEqual(snapshot);
   });
 
   it('drops an extension in free space without translating or compacting its host, then replays the native origin', async () => {

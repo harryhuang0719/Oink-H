@@ -29,6 +29,9 @@ wire_map!(DeviceFacts, validate_facts, {
     // oink.input.accessibility/1: absent means unknown or not applicable.
     23 => accessibility_granted: Option<bool> = optional;
     24 => microphone_claim_watermark: Option<AudioExitClaim> = optional;
+    // Verified by the native Windows path inventory, not the GDI canvas: a
+    // single logical output can otherwise be a clone of several monitors.
+    25 => single_native_display: Option<Text<512>> = optional;
 });
 
 wire_map!(EndpointFact, validate_endpoint, {

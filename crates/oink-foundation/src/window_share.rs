@@ -21,6 +21,8 @@ pub const REFRESH_CAPABILITY: &str = "oink.display-refresh/1";
 pub const DISPLAY_KEY_CAPABILITY: &str = "meldow.display-key/1";
 /// A Windows viewer may ask an authorized Mac source to open a display.
 pub const DISPLAY_REQUEST_CAPABILITY: &str = "meldow.display-request/1";
+/// Live desktop switching and panel docking, never implied by pairing or W0.
+pub const WORKSPACE_CAPABILITY: &str = "oink.display-workspace/1";
 pub const DEFAULT_VIDEO_FPS: u32 = 30;
 pub const MAX_VIDEO_FPS: u32 = 240;
 pub const MAX_VIDEO_EDGE: u32 = 4096;
@@ -247,6 +249,81 @@ pub enum WindowState {
     Closed,
     Failed,
 }
+/// Pixel presets keep the Mac's actual desktop usable at laptop density.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayResolution {
+    #[serde(rename = "fixed_800p")]
+    Fixed800p,
+    #[serde(rename = "fixed_1000p")]
+    Fixed1000p,
+    #[default]
+    #[serde(rename = "fixed_1200p")]
+    Fixed1200p,
+    #[serde(rename = "fixed_1600p")]
+    Fixed1600p,
+    #[serde(rename = "fixed_1800p")]
+    Fixed1800p,
+    Follow,
+}
+
+impl DisplayResolution {
+    pub fn fixed_size(self) -> Option<ViewerSize> {
+        let (width, height, scale) = match self {
+            Self::Fixed800p => (1280, 800, 1.0),
+            Self::Fixed1000p => (1600, 1000, 1.0),
+            Self::Fixed1200p => (DEFAULT_SCREEN_POINTS.0, DEFAULT_SCREEN_POINTS.1, 1.0),
+            Self::Fixed1600p => (2560, 1600, 2.0),
+            Self::Fixed1800p => (2880, 1800, 2.0),
+            Self::Follow => return None,
+        };
+        Some(ViewerSize {
+            width,
+            height,
+            scale,
+            refresh_hz: DEFAULT_VIDEO_FPS,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DisplayCommand {
+    Show { visible: bool },
+    Resolution { resolution: DisplayResolution },
+}
+
+/// A local snapshot, not permission to open a new session. Only the viewer
+/// reports actual visibility; only the source grants a docked position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayWorkspace {
+    pub visible: bool,
+    pub resolution: DisplayResolution,
+    pub docked_to: Option<String>,
+}
+
+impl Default for DisplayWorkspace {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            resolution: DisplayResolution::default(),
+            docked_to: None,
+        }
+    }
+}
+
+/// The two identities sharing one slot in the input topology. Never stored
+/// in a profile or sent over IPC as a user-editable screen assignment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayDock {
+    pub session_id: String,
+    pub source: DeviceId,
+    pub source_display: String,
+    pub viewer: DeviceId,
+    pub viewer_display: String,
+    pub visible: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowSession {
     pub id: String,
@@ -265,6 +342,8 @@ pub struct WindowSession {
     /// Only exposed while a dedicated display is ready and its binding is live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_display_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<DisplayWorkspace>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -383,6 +462,30 @@ impl WindowInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_presets_keep_native_pixels_and_choose_readable_hidpi_points() {
+        use DisplayResolution::*;
+        for (resolution, pixels, points, density) in [
+            (Fixed800p, (1280, 800), (1280, 800), 1),
+            (Fixed1000p, (1600, 1000), (1600, 1000), 1),
+            (Fixed1200p, (1920, 1200), (1920, 1200), 1),
+            (Fixed1600p, (2560, 1600), (1280, 800), 2),
+            (Fixed1800p, (2880, 1800), (1440, 900), 2),
+        ] {
+            let size = resolution.fixed_size().unwrap();
+            assert!(size.valid());
+            assert_eq!(size.refresh_hz, 30);
+            let mode = size.display_mode(true);
+            assert_eq!((mode.pixels, mode.points, mode.density), (pixels, points, density));
+            let command = DisplayCommand::Resolution { resolution };
+            let wire = serde_json::to_value(command).unwrap();
+            assert_eq!(wire["resolution"], format!("fixed_{}p", pixels.1));
+            assert_eq!(serde_json::from_value::<DisplayCommand>(wire).unwrap(), command);
+        }
+        assert!(Follow.fixed_size().is_none());
+        assert_eq!(serde_json::to_value(Follow).unwrap(), "follow");
+    }
+
     #[test]
     fn normalized_scroll_units_and_optional_raw_steps_roundtrip_without_notch_conversion() {
         let event = WindowInputEvent::Scroll {

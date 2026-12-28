@@ -2946,7 +2946,7 @@ async fn default_output_callbacks_publish_coalesced_facts_without_being_an_exit(
         // Device Facts share a sequence with link/RTT and display observations.
         running.owners[0]
             .group
-            .publish_native_arrangement(format!("synthetic-arrangement-{ms}"))
+            .publish_native_arrangement(format!("synthetic-arrangement-{ms}"), None)
             .unwrap();
         assert_eq!(running.owners[0].published_observations, initial);
     }

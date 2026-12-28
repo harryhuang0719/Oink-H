@@ -4,6 +4,8 @@
 //! a network listener, screen permissions or any application window moves.
 //! Add `--move` to verify independent placement and physical origins through
 //! Quartz while the display changes modes. This changes the real desktop.
+//! Add `--left` after `--move` to exercise all viewer presets along a free
+//! left edge of the primary monitor, including the HiDPI transitions.
 //! Or create an extended display (optionally moving one window onto it) and stream it:
 //! rtc_probe --display [--window-id 123] [--size 1600x900]
 //! `POST resize?w=W&h=H&scale=S&hz=120` then behaves like a viewer reporting its size.
@@ -49,8 +51,8 @@ use oink_video::appkit_host;
 mod probe {
     use anyhow::{Context, Result, bail, ensure};
     use oink_foundation::window_share::{
-        DEFAULT_SCREEN_POINTS, DEFAULT_VIDEO_FPS, MAX_SDP_BYTES, ViewerSize, WindowGeometry, WindowInfo, WindowRect,
-        encode_size,
+        DEFAULT_SCREEN_POINTS, DEFAULT_VIDEO_FPS, DisplayResolution, MAX_SDP_BYTES, ViewerSize, WindowGeometry,
+        WindowInfo, WindowRect, encode_size,
     };
     use oink_video::{
         Sender,
@@ -88,7 +90,12 @@ mod probe {
         );
         ensure!(capture::is_extended_display(id), "not a dedicated extended display");
         println!("dedicated virtual display {id}, {width}×{height} points; no capture");
-        let place = |above: bool| -> Result<()> {
+        enum Edge {
+            Above,
+            Right,
+            Left,
+        }
+        let place = |edge: Edge| -> Result<()> {
             let Some((backend, before, updates)) = positioning.as_ref() else {
                 return Ok(());
             };
@@ -97,21 +104,19 @@ mod probe {
                 .native_configuration()
                 .context("reading the newly attached desktop before placement")?;
             let panel = live.sources().find(|d| d.key == key).context("missing panel")?;
-            let anchor = before
-                .sources()
-                .min_by(|a, b| {
-                    if above {
-                        a.bounds.y.total_cmp(&b.bounds.y)
-                    } else {
-                        b.bounds.right().total_cmp(&a.bounds.right())
-                    }
-                })
-                .context("no physical display")?
-                .bounds;
-            let desired = if above {
-                oink_foundation::Point::new(anchor.x, anchor.y - panel.bounds.h)
-            } else {
-                oink_foundation::Point::new(anchor.right(), anchor.y)
+            let anchor = match edge {
+                Edge::Above => before.sources().min_by(|a, b| a.bounds.y.total_cmp(&b.bounds.y)),
+                Edge::Right => before
+                    .sources()
+                    .max_by(|a, b| a.bounds.right().total_cmp(&b.bounds.right())),
+                Edge::Left => before.sources().find(|d| d.primary),
+            }
+            .context("no physical display")?
+            .bounds;
+            let desired = match edge {
+                Edge::Above => oink_foundation::Point::new(anchor.x, anchor.y - panel.bounds.h),
+                Edge::Right => oink_foundation::Point::new(anchor.right(), anchor.y),
+                Edge::Left => oink_foundation::Point::new(anchor.x - panel.bounds.w, anchor.y),
             };
             let geometry = |config: &oink_display::arrangement::NativeConfiguration| {
                 config
@@ -153,17 +158,36 @@ mod probe {
                 "layout changed after callback"
             );
             println!(
-                "only the virtual display at ({}, {}); physical origins verified after {:?}",
+                "only the virtual display at ({}, {}), mode {}; physical origins verified after {:?}",
                 bounds.x,
                 bounds.y,
+                panel.mode,
                 started.elapsed()
             );
             Ok(())
         };
-        place(true)?;
-        for points in [(1600, 1000), DEFAULT_SCREEN_POINTS] {
+        place(Edge::Above)?;
+        use DisplayResolution::*;
+        let left = std::env::args().nth(3).as_deref() == Some("--left");
+        let presets: &[DisplayResolution] = if left {
+            place(Edge::Right)?;
+            &[
+                Fixed800p, Fixed1000p, Fixed1200p, Fixed1600p, Fixed1800p, Follow, Fixed1200p,
+            ]
+        } else {
+            &[Fixed1000p, Fixed1200p]
+        };
+        for &preset in presets {
+            let requested = preset.fixed_size().unwrap_or(ViewerSize {
+                width: 2784,
+                height: 1666,
+                scale: 2.,
+                refresh_hz: 60,
+            });
+            let mode = requested.display_mode(true);
+            let points = mode.points;
             let hz = display
-                .resize_with_refresh(points, 1, DEFAULT_VIDEO_FPS)
+                .resize_with_refresh(points, mode.density, mode.video_fps(requested.refresh_hz))
                 .with_context(|| {
                     let mode = positioning.as_ref().and_then(|(backend, _, _)| {
                         let key = oink_display::macos_display_key(id)?;
@@ -187,7 +211,13 @@ mod probe {
             );
             ensure!(capture::is_extended_display(id), "lost display isolation during resize");
             println!("reconfigured {id}: {}×{}, {hz} Hz", points.0, points.1);
-            place(points == DEFAULT_SCREEN_POINTS)?;
+            place(if left {
+                Edge::Left
+            } else if points == DEFAULT_SCREEN_POINTS {
+                Edge::Above
+            } else {
+                Edge::Right
+            })?;
         }
         drop(display);
         #[link(name = "CoreGraphics", kind = "framework")]

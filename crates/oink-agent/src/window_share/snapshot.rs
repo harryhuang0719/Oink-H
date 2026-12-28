@@ -12,6 +12,12 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(super) fn docked(&self) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|s| s.workspace.as_ref().is_some_and(|w| w.docked_to.is_some()))
+    }
+
     pub(super) fn sessions(&self) -> Vec<WindowSession> {
         self.latest.iter().cloned().collect()
     }
@@ -43,6 +49,13 @@ impl Snapshot {
         let mut visible = view.clone();
         if self.revoked || !view.display || view.state != WindowState::Ready || view.error.is_some() {
             visible.source_display_key = None;
+            if view.state == WindowState::Connecting && !self.revoked && view.error.is_none() {
+                if let Some(workspace) = &mut visible.workspace {
+                    workspace.docked_to = None;
+                }
+            } else {
+                visible.workspace = None;
+            }
         }
         self.latest = Some(visible.clone());
         visible
@@ -51,6 +64,7 @@ impl Snapshot {
     pub(super) fn revoke(&mut self, id: &str) {
         if let Some(view) = self.latest.as_mut().filter(|s| s.id == id) {
             view.source_display_key = None;
+            view.workspace = None;
             self.revoked = true;
         }
     }

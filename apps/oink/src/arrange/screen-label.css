@@ -15,7 +15,7 @@
   background-color: color-mix(in srgb, var(--ok-accent) 14%, var(--ok-card));
 }
 .scr[data-extension-state="connecting"] .scr__kind svg { stroke-dasharray: 3 3; }
-@container (max-height: 101px) or (max-width: 160px) {
+@container (max-height: 80px) or (max-width: 132px) {
   .scr__kind ~ .scr__res { display: none; }
 }
 @container (max-width: 222px) { .scr__connecting { display: none; } }

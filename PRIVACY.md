@@ -8,7 +8,7 @@ Closing the window leaves the host running. Pausing sharing does not unpair devi
 
 Screen Recording access on macOS is optional. The display feature captures the new virtual desktop, not a physical monitor, and does not capture audio. Anything shown on that desktop can be seen on the receiving PC. The paired connection carries session setup; encrypted WebRTC video travels directly between devices. Oink-H does not save a recording or upload the stream. The viewer sends keyboard and pointer input back to the Mac. Audio routing and clipboard sharing have separate controls.
 
-Pairing alone does not let a PC start a display. You can grant that device continuing permission to request one from the Mac device menu, and revoke it there. Switching back to Windows minimizes the viewer, **not** the stream. To stop sharing the display, close the viewer, stop the display, pause sharing, or quit Oink-H.
+Pairing alone does not let a PC start a display. You can grant that device continuing permission to request one from the Mac device menu, and revoke it there. During an active session, either endpoint can minimize or restore the viewer and change its resolution. These controls cannot start a new session or select a physical Mac screen. Windows stores the resolution preference locally per Mac. When both endpoints support these controls, minimizing pauses new video encoding but the Mac still captures the virtual desktop and can resume sending it. **Minimizing is not a privacy boundary.** To stop sharing the display, close the viewer, stop the display, pause sharing, or quit Oink-H.
 
 ## Original Oink reporting and services notice
 

@@ -97,6 +97,7 @@ impl Node {
         drop(settings);
         if !allowed && let Some(handle) = self.inner.window_share.get() {
             handle.revoke_display_request(peer.0);
+            self.refresh_display_hotkey();
         }
         Ok(entries)
     }

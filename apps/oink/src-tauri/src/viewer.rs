@@ -2,8 +2,8 @@
 use crate::native_viewer::{self, NativeViewer};
 use oink_agent::api::{AgentApi, ApiError};
 use oink_foundation::window_share::{
-    DEFAULT_SCREEN_POINTS, DEFAULT_VIDEO_FPS, ViewerSize, WindowDirection, WindowRect, WindowSession, WindowState,
-    WindowSurface,
+    DEFAULT_VIDEO_FPS, DisplayCommand, DisplayResolution, ViewerSize, WindowDirection, WindowRect, WindowSession,
+    WindowState, WindowSurface,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -57,6 +57,52 @@ impl SurfaceUpdates {
     }
 }
 
+/// One epoch per page attachment or source selection. Bounds from an older
+/// page, or measured before a selection, cannot change the transport back.
+#[derive(Default)]
+struct Controls {
+    attachment: u64,
+    epoch: u64,
+    sequence: u64,
+    pending: Option<DisplayResolution>,
+    revealed: bool,
+    show: Option<bool>,
+}
+
+impl Controls {
+    fn advance(&mut self) {
+        self.epoch += 1;
+        self.sequence = 0;
+    }
+
+    fn accept(&mut self, epoch: u64, sequence: u64) -> bool {
+        if epoch != self.epoch || sequence <= self.sequence {
+            return false;
+        }
+        self.sequence = sequence;
+        self.pending = None;
+        true
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ResolutionRequest {
+    session_id: String,
+    generation: u32,
+    epoch: u64,
+    resolution: DisplayResolution,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DisplayReport {
+    visible: bool,
+    resolution: DisplayResolution,
+    // Confirmation after the session becomes Ready must not be suppressed
+    // by an identical report sent while the source was still connecting.
+    state: WindowState,
+    epoch: u64,
+}
+
 struct Entry {
     session: WindowSession,
     generation: u32,
@@ -67,6 +113,8 @@ struct Entry {
     sending: Arc<Mutex<()>>,
     /// The picture-area size last reported to the source's extended display.
     sent_size: Option<ViewerSize>,
+    controls: Controls,
+    reported: Option<DisplayReport>,
     /// Reported by the monitor hosting the viewer, independent of the picture size.
     refresh_hz: u32,
     #[cfg(windows)]
@@ -78,6 +126,86 @@ struct Entry {
     /// Dropping the sender stops edge detection on exit or window destruction.
     #[cfg(windows)]
     toolbar_watch: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Entry {
+    fn new(session: WindowSession) -> Self {
+        Self {
+            session,
+            generation: 0,
+            bounds: None,
+            last_rect: None,
+            closing: false,
+            surfaces: SurfaceUpdates::default(),
+            sending: Arc::new(Mutex::new(())),
+            sent_size: None,
+            controls: Controls::default(),
+            reported: None,
+            refresh_hz: 0,
+            #[cfg(windows)]
+            display_watch: None,
+            native: None,
+            native_starting: false,
+            #[cfg(windows)]
+            toolbar_watch: None,
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.generation != 0
+            && !self.closing
+            && matches!(self.session.state, WindowState::Connecting | WindowState::Ready)
+    }
+
+    fn controlled(&self) -> bool {
+        self.active() && self.session.display && self.session.workspace.is_some()
+    }
+
+    fn display_report(&self, visible: bool) -> Option<DisplayReport> {
+        if !self.active() || !self.session.display || !self.controls.revealed {
+            return None;
+        }
+        let workspace = self.session.workspace.as_ref()?;
+        // Initially wait for the viewer's stored selection. If Windows has
+        // minimized the window before the first bounds, report that now and
+        // allow a subsequent restore even while the page is still suspended.
+        let (resolution, epoch) = match self.bounds {
+            Some(bounds) => (bounds.transport, bounds.control_epoch),
+            None if !visible || !workspace.visible || self.reported.is_some() => (workspace.resolution, 0),
+            None => return None,
+        };
+        Some(DisplayReport {
+            visible,
+            resolution,
+            state: self.session.state,
+            epoch,
+        })
+    }
+
+    fn input_authorized(&self) -> bool {
+        self.active()
+            && self.session.state == WindowState::Ready
+            && (self.session.workspace.is_none()
+                || self
+                    .reported
+                    .is_some_and(|sent| sent.visible && sent.state == WindowState::Ready))
+    }
+
+    fn needs_report(&self, report: DisplayReport) -> bool {
+        self.reported != Some(report) && self.display_report(report.visible) == Some(report)
+    }
+
+    fn resolution_request(&self) -> Option<ResolutionRequest> {
+        self.controls
+            .pending
+            .filter(|_| self.controlled())
+            .map(|resolution| ResolutionRequest {
+                session_id: self.session.id.clone(),
+                generation: self.generation,
+                epoch: self.controls.epoch,
+                resolution,
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -96,27 +224,12 @@ pub(crate) struct ContentBounds {
     overlay_height: f64,
     /// A page must explicitly opt in to changing the Mac's desktop as it resizes.
     #[serde(default)]
-    transport: ViewerTransport,
+    transport: DisplayResolution,
+    #[serde(default)]
+    control_epoch: u64,
+    #[serde(default)]
+    sequence: u64,
 }
-
-/// The viewer's choice of transmitted picture size.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ViewerTransport {
-    /// The extended display follows this window's picture area and DPI.
-    Follow,
-    /// The Mac desktop stays fixed as the viewer is resized or minimized.
-    #[default]
-    #[serde(rename = "fixed_1200p")]
-    Fixed1200p,
-}
-
-const FIXED_1200P: ViewerSize = ViewerSize {
-    width: DEFAULT_SCREEN_POINTS.0,
-    height: DEFAULT_SCREEN_POINTS.1,
-    scale: 1.0,
-    refresh_hz: DEFAULT_VIDEO_FPS,
-};
 
 /// Frames the viewer page actually presented in one sampling window.
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -150,6 +263,8 @@ pub(crate) struct Attached {
     /// Present when this window shows the stream natively and has answered the
     /// offer itself: the page must not open its own receiver.
     native: Option<native_viewer::Status>,
+    control_epoch: u64,
+    resolution_request: Option<ResolutionRequest>,
 }
 
 fn invalid(message: &str) -> ApiError {
@@ -276,26 +391,7 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                 return;
             }
             let label = format!("viewer-{}", registry.next.fetch_add(1, Ordering::Relaxed) + 1);
-            entries.insert(
-                label.clone(),
-                Entry {
-                    session: value.clone(),
-                    generation: 0,
-                    bounds: None,
-                    last_rect: None,
-                    closing: false,
-                    surfaces: SurfaceUpdates::default(),
-                    sending: Arc::new(Mutex::new(())),
-                    sent_size: None,
-                    refresh_hz: 0,
-                    #[cfg(windows)]
-                    display_watch: None,
-                    native: None,
-                    native_starting: false,
-                    #[cfg(windows)]
-                    toolbar_watch: None,
-                },
-            );
+            entries.insert(label.clone(), Entry::new(value.clone()));
             (label, true, None)
         }
     };
@@ -316,7 +412,25 @@ pub(crate) async fn viewer_attach(
     window: WebviewWindow,
     generation: u32,
 ) -> Result<Attached, ApiError> {
-    let current = session(&app, &window, generation)?;
+    let (current, attachment, reloading) = {
+        let registry = app.state::<Viewers>();
+        let mut entries = registry.entries.lock().unwrap();
+        let entry = entries
+            .get_mut(window.label())
+            .filter(|entry| generation != 0 && entry.generation == generation)
+            .ok_or_else(|| invalid("stale viewer generation"))?;
+        entry.controls.advance();
+        entry.controls.attachment = entry.controls.epoch;
+        if let Some(bounds) = &mut entry.bounds {
+            bounds.media_ready = false;
+            entry.surfaces.schedule(false);
+        }
+        (entry.session.clone(), entry.controls.attachment, entry.bounds.is_some())
+    };
+    if reloading {
+        let label = window.label().to_owned();
+        crate::app::on_main(&app, move |app| refresh_surface(app, &label));
+    }
     let api = api(&app)?;
     let language = tauri::async_runtime::spawn_blocking(move || api.ui_preferences().map(|p| p.ui_language))
         .await
@@ -332,10 +446,18 @@ pub(crate) async fn viewer_attach(
         tracing::warn!(%error, "could not localize extended display title");
     }
     let native = attach_native(&app, &window).await;
+    let registry = app.state::<Viewers>();
+    let entries = registry.entries.lock().unwrap();
+    let entry = entries
+        .get(window.label())
+        .filter(|entry| entry.generation == generation && entry.controls.attachment == attachment)
+        .ok_or_else(|| invalid("stale viewer generation"))?;
     Ok(Attached {
         session: current,
         language,
         native,
+        control_epoch: entry.controls.epoch,
+        resolution_request: entry.resolution_request(),
     })
 }
 
@@ -395,7 +517,13 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize) {
     {
         let registry = app.state::<Viewers>();
         let mut entries = registry.entries.lock().unwrap();
-        let Some(entry) = entries.get_mut(label).filter(|entry| entry.generation == generation) else {
+        let Some(entry) = entries.get_mut(label).filter(|entry| {
+            entry.generation == generation
+                && entry.active()
+                && entry
+                    .bounds
+                    .is_some_and(|bounds| bounds.transport == DisplayResolution::Follow)
+        }) else {
             return;
         };
         entry.display_watch = Some(stop);
@@ -416,8 +544,11 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize) {
                 let mut entries = registry.entries.lock().unwrap();
                 let Some(entry) = entries.get_mut(&label).filter(|entry| {
                     entry.generation == generation
-                        && !entry.closing
-                        && matches!(entry.session.state, WindowState::Connecting | WindowState::Ready)
+                        && entry.active()
+                        && entry.display_watch.is_some()
+                        && entry
+                            .bounds
+                            .is_some_and(|bounds| bounds.transport == DisplayResolution::Follow)
                 }) else {
                     return;
                 };
@@ -599,9 +730,17 @@ pub(crate) fn viewer_bounds(
         if generation == 0 || entry.generation != generation {
             return Err(invalid("stale viewer generation"));
         }
+        if !entry.active() || !entry.controls.accept(bounds.control_epoch, bounds.sequence) {
+            return Err(invalid("stale viewer bounds"));
+        }
+        // The measurement queued below supersedes any enqueued send, but
+        // never drop a withdrawal when a restore follows it immediately.
+        entry
+            .surfaces
+            .schedule(bounds.media_ready && bounds.overlay_height == 0.);
         entry.bounds = Some(bounds);
         #[cfg(windows)]
-        if bounds.transport != ViewerTransport::Follow {
+        if bounds.transport != DisplayResolution::Follow {
             entry.display_watch = None;
             entry.refresh_hz = 0;
         } else if entry.session.display
@@ -647,23 +786,114 @@ pub(crate) async fn viewer_stop(
     result
 }
 
+/// Backend controls can only address a live negotiated viewer. Resolve its
+/// identity before queuing UI work, never against a later window or session.
+pub(crate) fn control(app: &AppHandle, session_id: &str, command: &DisplayCommand) {
+    let (label, generation, request) = {
+        let registry = app.state::<Viewers>();
+        let mut entries = registry.entries.lock().unwrap();
+        let mut matching = entries
+            .iter_mut()
+            .filter(|(_, entry)| entry.session.id == session_id && entry.controlled());
+        let Some((label, entry)) = matching.next() else { return };
+        if matching.next().is_some() {
+            return;
+        }
+        let request = match command {
+            DisplayCommand::Resolution { resolution } => {
+                entry.controls.advance();
+                entry.controls.pending = Some(*resolution);
+                entry.resolution_request()
+            }
+            DisplayCommand::Show { visible } => {
+                entry.controls.show = Some(*visible);
+                if !entry.controls.revealed {
+                    return;
+                }
+                None
+            }
+        };
+        (label.clone(), entry.generation, request)
+    };
+    if let Some(request) = request {
+        // If the listener hasn't attached yet, viewer_attach returns this
+        // same request. React acknowledges its epoch in the next bounds.
+        let _ = app.emit_to(EventTarget::webview_window(label), "viewer-resolution", request);
+    } else {
+        crate::app::on_main(app, move |app| {
+            if let Some(window) = app.get_webview_window(&label) {
+                apply_visibility(app, &window, generation);
+            }
+        });
+    }
+}
+
+pub(crate) fn revealed(app: &AppHandle, window: &WebviewWindow) {
+    let generation = {
+        let registry = app.state::<Viewers>();
+        let mut entries = registry.entries.lock().unwrap();
+        let Some(entry) = entries.get_mut(window.label()) else {
+            return;
+        };
+        entry.controls.revealed = true;
+        entry.generation
+    };
+    apply_visibility(app, window, generation);
+    refresh_surface(app, window.label());
+}
+
+fn apply_visibility(app: &AppHandle, window: &WebviewWindow, generation: u32) {
+    let visible = app
+        .state::<Viewers>()
+        .entries
+        .lock()
+        .unwrap()
+        .get_mut(window.label())
+        .filter(|entry| entry.generation == generation && entry.controlled())
+        .and_then(|entry| entry.controls.show.take());
+    let result = match visible {
+        Some(true) => crate::shell::reveal_existing_viewer(app, window),
+        Some(false) => minimize(app, window),
+        None => return,
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not switch existing viewer");
+        refresh_surface(app, window.label());
+    }
+}
+
 /// Keep the media session alive and the taskbar button available. Minimize
 /// the parent, never just its video child or page, even in borderless mode.
 #[tauri::command]
 pub(crate) fn viewer_minimize(app: AppHandle, window: WebviewWindow, generation: u32) -> Result<(), ApiError> {
-    session(&app, &window, generation)?;
-    #[cfg(windows)]
-    record_native_visibility(&window).map_err(|error| ApiError::Internal {
+    {
+        let registry = app.state::<Viewers>();
+        let mut entries = registry.entries.lock().unwrap();
+        let entry = entries
+            .get_mut(window.label())
+            .filter(|entry| entry.generation == generation && entry.active())
+            .ok_or_else(|| invalid("viewer is no longer available"))?;
+        entry.controls.show = None;
+    }
+    minimize(&app, &window).map_err(|error| ApiError::Internal {
         message: error.to_string(),
-    })?;
-    window.minimize().map_err(|error| ApiError::Internal {
-        message: error.to_string(),
-    })?;
-    refresh_surface(&app, window.label());
+    })
+}
+
+fn minimize(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()> {
+    if !window.is_minimized()? {
+        #[cfg(windows)]
+        record_native_visibility(window)?;
+        window.minimize()?;
+    }
+    if let Some(entry) = app.state::<Viewers>().entries.lock().unwrap().get_mut(window.label()) {
+        entry.surfaces.schedule(false);
+    }
+    refresh_surface(app, window.label());
     Ok(())
 }
 
-/// Only the local main window may focus an existing session. It cannot
+/// Only the local main window may request foreground activation. It cannot
 /// supply a native label, create a receiver or start media via this command.
 #[tauri::command]
 pub(crate) fn viewer_restore(app: AppHandle, window: WebviewWindow, session_id: String) -> Result<(), ApiError> {
@@ -675,13 +905,12 @@ pub(crate) fn viewer_restore(app: AppHandle, window: WebviewWindow, session_id: 
         .entries
         .lock()
         .unwrap()
-        .iter()
-        .find(|(_, entry)| {
-            entry.session.id == session_id
-                && !entry.closing
-                && matches!(entry.session.state, WindowState::Connecting | WindowState::Ready)
+        .iter_mut()
+        .find(|(_, entry)| entry.session.id == session_id && entry.active())
+        .map(|(label, entry)| {
+            entry.controls.show = None;
+            label.clone()
         })
-        .map(|(label, _)| label.clone())
         .ok_or_else(|| invalid("viewer is no longer available"))?;
     let viewer = app
         .get_webview_window(&label)
@@ -736,6 +965,19 @@ pub(crate) async fn viewer_fullscreen(
     result.await.map_err(|_| invalid("the viewer window closed"))?
 }
 
+/// Keep controls open across their full measured height. Page zoom changes
+/// the mapping between client and CSS pixels independently of monitor DPI.
+#[cfg(any(windows, test))]
+fn toolbar_edge(inside: bool, bottom: f64, overlay: f64) -> Option<bool> {
+    if !inside || bottom <= 0. || bottom > overlay.max(44.) + 8. {
+        Some(false)
+    } else if bottom <= 24. {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// The video HWND sits above WebView2 and the remote desktop can own input.
 /// Sample only in full screen and notify the page only on edge transitions.
 #[cfg(windows)]
@@ -747,7 +989,8 @@ fn watch_toolbar(window: &WebviewWindow) -> Option<tokio::sync::oneshot::Sender<
     use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, IsIconic, IsWindowVisible};
     let parent = native_parent(window)?;
     let app = window.app_handle().clone();
-    let target = EventTarget::webview_window(window.label().to_owned());
+    let label = window.label().to_owned();
+    let target = EventTarget::webview_window(label.clone());
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
     tauri::async_runtime::spawn(async move {
         let mut last = None;
@@ -780,12 +1023,21 @@ fn watch_toolbar(window: &WebviewWindow) -> Option<tokio::sync::oneshot::Sender<
                 }
                 GetDpiForWindow(hwnd).max(96)
             };
-            let bottom = f64::from(area.bottom - cursor.y) * 96.0 / f64::from(dpi);
-            let inside = cursor.x >= 0 && cursor.x < area.right && bottom > 0.;
-            if inside && bottom > 6. && bottom <= 48. {
+            let bounds = app
+                .state::<Viewers>()
+                .entries
+                .lock()
+                .unwrap()
+                .get(&label)
+                .and_then(|entry| entry.bounds);
+            let scale = bounds
+                .filter(|_| area.bottom > 0)
+                .map_or(96. / f64::from(dpi), |b| b.viewport_height / f64::from(area.bottom));
+            let bottom = f64::from(area.bottom - cursor.y) * scale;
+            let inside = cursor.x >= 0 && cursor.x < area.right && cursor.y >= 0;
+            let Some(show) = toolbar_edge(inside, bottom, bounds.map_or(0., |b| b.overlay_height)) else {
                 continue;
-            }
-            let show = inside && bottom <= 6.;
+            };
             if last != Some(show) {
                 let _ = app.emit_to(target.clone(), "viewer-toolbar", show);
                 last = Some(show);
@@ -842,10 +1094,10 @@ fn requested_size(
     client: Option<(u32, u32)>,
     refresh_hz: u32,
 ) -> Option<ViewerSize> {
-    match bounds.transport {
-        ViewerTransport::Follow => stage_size(bounds, scale, client).map(|size| ViewerSize { refresh_hz, ..size }),
-        ViewerTransport::Fixed1200p => Some(FIXED_1200P),
-    }
+    bounds
+        .transport
+        .fixed_size()
+        .or_else(|| stage_size(bounds, scale, client).map(|size| ViewerSize { refresh_hz, ..size }))
 }
 
 /// The stage in physical pixels: what the source's extended display should match.
@@ -913,7 +1165,11 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
     let Some(window) = app.get_webview_window(label) else {
         return;
     };
-    let visible = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true);
+    let visibility = window
+        .is_visible()
+        .and_then(|shown| window.is_minimized().map(|minimized| shown && !minimized))
+        .ok();
+    let visible = visibility == Some(true);
     #[cfg(windows)]
     let focused = visible
         && native_parent(&window).is_some_and(|parent| {
@@ -938,25 +1194,25 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
                 (size.width as f64 / scale, size.height as f64 / scale),
             )
         });
-    let (surface, sequence, sending, resize) = {
+    let (surface, sequence, sending, resize, report, generation) = {
         let registry = app.state::<Viewers>();
         let mut entries = registry.entries.lock().unwrap();
         let Some(entry) = entries.get_mut(label) else {
             return;
         };
-        let Some(bounds) = entry.bounds else {
-            return;
-        };
-        let measured = native_geometry.and_then(|(origin, size)| screen_rect(bounds, origin, size));
-        let Some(rect) = measured.or(entry.last_rect) else {
-            return;
-        };
-        entry.last_rect = Some(rect);
-        if let Some(native) = &entry.native {
-            native.set_refresh_hz(match bounds.transport {
-                ViewerTransport::Fixed1200p => FIXED_1200P.refresh_hz,
-                ViewerTransport::Follow => entry.refresh_hz.max(DEFAULT_VIDEO_FPS),
-            });
+        let report = visibility.and_then(|visible| entry.display_report(visible));
+        let measured = entry
+            .bounds
+            .and_then(|bounds| native_geometry.and_then(|(origin, size)| screen_rect(bounds, origin, size)));
+        let rect = measured.or(entry.last_rect);
+        entry.last_rect = rect;
+        if let (Some(native), Some(bounds)) = (&entry.native, entry.bounds) {
+            native.set_refresh_hz(
+                bounds
+                    .transport
+                    .fixed_size()
+                    .map_or(entry.refresh_hz.max(DEFAULT_VIDEO_FPS), |size| size.refresh_hz),
+            );
             // The picture window covers exactly the picture, in client pixels,
             // from before its first picture; it is visible only with one.
             let shown = visible
@@ -982,9 +1238,8 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
             && !entry.closing
             && entry.session.state == WindowState::Ready
             && entry.session.geometry.rtp_timestamp.is_some()
-            && bounds.geometry_revision == entry.session.geometry.revision
-            && bounds.media_ready
-            && bounds.overlay_height == 0.
+            && entry.bounds.is_some_and(|bounds| bounds.geometry_revision == entry.session.geometry.revision
+                && bounds.media_ready && bounds.overlay_height == 0.)
             // The page relays the native picture's revision; trust only the picture itself.
             && entry
                 .native
@@ -993,37 +1248,42 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
                     let status = native.status();
                     status.error.is_none() && status.presented_revision == entry.session.geometry.revision
                 });
-        let sequence = entry.surfaces.schedule(focused && ready);
-        let resize = requested_size(
-            bounds,
-            scale,
-            client.map(|size| (size.width, size.height)),
-            entry.refresh_hz,
-        )
-        .filter(|size| {
-            visible
-                && measured.is_some()
-                && entry.session.display
-                && !entry.closing
-                && matches!(entry.session.state, WindowState::Connecting | WindowState::Ready)
-                && entry.sent_size != Some(*size)
-        })
-        .map(|size| (entry.session.id.clone(), size));
-        if let Some((_, size)) = resize {
-            entry.sent_size = Some(size);
+        if rect.is_none() && report.is_none() {
+            return;
         }
+        let sequence = entry.surfaces.schedule(focused && ready);
+        let resize = entry
+            .bounds
+            .filter(|bounds| entry.active() && entry.session.display && bounds.control_epoch == entry.controls.epoch)
+            .and_then(|bounds| {
+                if measured.is_some() {
+                    requested_size(
+                        bounds,
+                        scale,
+                        client.map(|size| (size.width, size.height)),
+                        entry.refresh_hz,
+                    )
+                } else {
+                    // Don't resize a following desktop to a minimized HWND.
+                    // A fixed selection, however, needs no window measurement.
+                    bounds.transport.fixed_size()
+                }
+            });
+        let surface = rect.map(|content_rect| WindowSurface {
+            session_id: entry.session.id.clone(),
+            content_rect,
+            geometry_revision: entry.session.geometry.revision,
+            focused,
+            visible,
+            media_ready: ready,
+        });
         (
-            WindowSurface {
-                session_id: entry.session.id.clone(),
-                content_rect: rect,
-                geometry_revision: entry.session.geometry.revision,
-                focused,
-                visible,
-                media_ready: ready,
-            },
+            surface,
             sequence,
             entry.sending.clone(),
             resize,
+            report,
+            entry.generation,
         )
     };
     let Ok(api) = api(app) else {
@@ -1033,40 +1293,108 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
     let label = label.to_owned();
     tauri::async_runtime::spawn_blocking(move || {
         let _serial = sending.lock().unwrap();
-        if let Some((session_id, size)) = resize {
-            // Workers can acquire the serial lock out of order during full-screen
-            // transitions. Never let an obsolete measurement win the race.
-            let wanted = app
-                .state::<Viewers>()
+        let registry = app.state::<Viewers>();
+        // Re-check after every blocking call. Workers may arrive out of
+        // order, and failed IPC must not suppress the next measurement.
+        let latest =
+            |entry: &&Entry| entry.active() && entry.generation == generation && entry.surfaces.sequence == sequence;
+        let publish = |report: DisplayReport| {
+            let id = registry
                 .entries
                 .lock()
                 .unwrap()
                 .get(&label)
-                .is_some_and(|entry| !entry.closing && entry.sent_size == Some(size));
-            if wanted && let Err(error) = api.window_share_viewer_size(session_id, size) {
-                tracing::debug!(%error, "viewer size was not accepted");
+                .filter(latest)
+                .filter(|entry| entry.needs_report(report))
+                .map(|entry| entry.session.id.clone());
+            let Some(id) = id else { return };
+            match api.window_display_report(id, report.visible, report.resolution) {
+                Ok(()) => {
+                    if let Some(entry) = registry
+                        .entries
+                        .lock()
+                        .unwrap()
+                        .get_mut(&label)
+                        .filter(|entry| entry.generation == generation)
+                    {
+                        entry.reported = Some(report);
+                    }
+                }
+                Err(error) => tracing::debug!(%error, "viewer display report was not accepted"),
             }
+        };
+        // The backend gates input on acknowledged visibility. Restore
+        // before claiming the surface: an echo may already have queued a
+        // fresher one. On hide, withdraw held input before reporting it.
+        if let Some(report) = report.filter(|report| report.visible) {
+            publish(report);
         }
-        let release = app
-            .state::<Viewers>()
-            .entries
-            .lock()
-            .unwrap()
-            .get_mut(&label)
-            .and_then(|entry| entry.surfaces.claim(sequence));
-        let Some(release) = release else { return };
-        if release && surface.focused && surface.media_ready {
-            let withdrawn = WindowSurface {
-                media_ready: false,
-                ..surface.clone()
+        if let Some(mut surface) = surface {
+            let release = registry
+                .entries
+                .lock()
+                .unwrap()
+                .get_mut(&label)
+                .filter(|entry| entry.generation == generation)
+                .and_then(|entry| {
+                    surface.media_ready &= entry.input_authorized();
+                    entry.surfaces.claim(sequence)
+                });
+            let Some(release) = release else { return };
+            let send = || {
+                if release && surface.focused && surface.media_ready {
+                    api.window_share_surface(WindowSurface {
+                        media_ready: false,
+                        ..surface.clone()
+                    })?;
+                }
+                api.window_share_surface(surface)
             };
-            if let Err(error) = api.window_share_surface(withdrawn) {
-                tracing::debug!(%error, "viewer input could not be withdrawn before restore");
-                return;
+            if let Err(error) = send() {
+                tracing::debug!(%error, "viewer surface was not accepted");
+                if release
+                    && let Some(entry) = registry
+                        .entries
+                        .lock()
+                        .unwrap()
+                        .get_mut(&label)
+                        .filter(|entry| entry.generation == generation)
+                {
+                    entry.surfaces.release_pending = true;
+                }
             }
         }
-        if let Err(error) = api.window_share_surface(surface) {
-            tracing::debug!(%error, "viewer surface was not accepted");
+        if let Some(report) = report.filter(|report| !report.visible) {
+            publish(report);
+        }
+        if let Some(size) = resize {
+            let id = registry
+                .entries
+                .lock()
+                .unwrap()
+                .get(&label)
+                .filter(latest)
+                .filter(|entry| {
+                    entry.sent_size != Some(size)
+                        && entry.bounds.is_some_and(|b| b.control_epoch == entry.controls.epoch)
+                })
+                .map(|entry| entry.session.id.clone());
+            if let Some(id) = id {
+                match api.window_share_viewer_size(id, size) {
+                    Ok(()) => {
+                        if let Some(entry) = registry
+                            .entries
+                            .lock()
+                            .unwrap()
+                            .get_mut(&label)
+                            .filter(|entry| entry.generation == generation)
+                        {
+                            entry.sent_size = Some(size);
+                        }
+                    }
+                    Err(error) => tracing::debug!(%error, "viewer size was not accepted"),
+                }
+            }
         }
     });
 }
@@ -1090,10 +1418,14 @@ pub(crate) fn window_event(app: &AppHandle, label: &str, event: &tauri::WindowEv
         }
         return;
     }
-    if matches!(event, tauri::WindowEvent::CloseRequested { .. })
-        && let Some(entry) = app.state::<Viewers>().entries.lock().unwrap().get_mut(label)
+    if matches!(
+        event,
+        tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Focused(false)
+    ) && let Some(entry) = app.state::<Viewers>().entries.lock().unwrap().get_mut(label)
     {
-        entry.closing = true;
+        entry.closing |= matches!(event, tauri::WindowEvent::CloseRequested { .. });
+        // Focus may already be back by the time the UI queue samples it.
+        entry.surfaces.schedule(false);
     }
     let label = label.to_owned();
     crate::app::on_main(app, move |app| refresh_surface(app, &label));
@@ -1195,6 +1527,78 @@ mod tests {
         assert_eq!(updates.claim(moved), Some(false));
     }
 
+    #[test]
+    fn display_reports_follow_real_visibility_and_only_successful_sends_deduplicate() {
+        use oink_foundation::window_share::{DisplayWorkspace, WindowGeometry, WindowInfo};
+        let rect = bounds().rect;
+        let mut entry = Entry::new(WindowSession {
+            id: "a".repeat(32),
+            peer: oink_foundation::DeviceId([1; 32]),
+            direction: WindowDirection::Viewer,
+            state: WindowState::Connecting,
+            source_window: WindowInfo {
+                id: 1,
+                pid: 2,
+                app_name: "Mac".into(),
+                title: "Display".into(),
+                rect,
+            },
+            geometry: WindowGeometry {
+                revision: 1,
+                rect,
+                width: 600,
+                height: 400,
+                rtp_timestamp: None,
+            },
+            offer_sdp: Some("offer".into()),
+            error: None,
+            display: true,
+            source_display_key: None,
+            workspace: None,
+        });
+        entry.generation = 3;
+        entry.controls.revealed = true;
+        assert_eq!(entry.display_report(false), None, "legacy sessions never report");
+        entry.session.workspace = Some(DisplayWorkspace::default());
+        assert_eq!(entry.display_report(true), None, "wait for the stored preference");
+        let hidden = entry.display_report(false).unwrap();
+        assert!(entry.needs_report(hidden));
+        entry.reported = Some(hidden);
+        assert!(!entry.needs_report(hidden));
+        assert!(
+            entry.display_report(true).unwrap().visible,
+            "restore while the page is suspended"
+        );
+        entry.bounds = Some(ContentBounds {
+            media_ready: false,
+            overlay_height: 44.,
+            ..bounds()
+        });
+        let visible = entry.display_report(true).unwrap();
+        assert!(visible.visible, "the overlay does not minimize a viewer");
+        assert_eq!(visible.resolution, DisplayResolution::Follow);
+        entry.reported = Some(visible);
+        entry.session.state = WindowState::Ready;
+        assert!(!entry.needs_report(visible), "discard the obsolete connecting report");
+        let ready = entry.display_report(true).unwrap();
+        assert!(entry.needs_report(ready), "confirm the live mode once ready");
+        assert!(
+            !entry.input_authorized(),
+            "a connecting acknowledgement cannot restore input"
+        );
+        entry.reported = Some(ready);
+        assert!(entry.input_authorized());
+        entry.reported = entry.display_report(false);
+        assert!(
+            !entry.input_authorized(),
+            "withhold input until restore is acknowledged"
+        );
+        assert!(entry.needs_report(ready));
+        entry.closing = true;
+        assert!(!entry.needs_report(ready));
+        assert!(!entry.controlled());
+    }
+
     fn bounds() -> ContentBounds {
         ContentBounds {
             rect: WindowRect {
@@ -1210,7 +1614,9 @@ mod tests {
             stage_width: 640.,
             stage_height: 436.,
             overlay_height: 0.,
-            transport: ViewerTransport::Follow,
+            transport: DisplayResolution::Follow,
+            control_epoch: 1,
+            sequence: 1,
         }
     }
     /// What `refresh_surface` would send next: the requested size, once per change.
@@ -1219,7 +1625,7 @@ mod tests {
         *sent = Some(size);
         Some(size)
     }
-    fn stage(css_width: f64, css_height: f64, transport: ViewerTransport) -> ContentBounds {
+    fn stage(css_width: f64, css_height: f64, transport: DisplayResolution) -> ContentBounds {
         ContentBounds {
             viewport_width: css_width,
             viewport_height: css_height + 44.,
@@ -1231,9 +1637,12 @@ mod tests {
     }
     #[test]
     fn fixed_1200p_holds_through_full_screen_and_resizing_until_follow_resumes() {
-        use ViewerTransport::{Fixed1200p, Follow};
+        use DisplayResolution::{Fixed1200p, Follow};
         let mut sent = None;
-        assert_eq!(next(&mut sent, stage(1600., 900., Fixed1200p), 1.0), Some(FIXED_1200P));
+        assert_eq!(
+            next(&mut sent, stage(1600., 900., Fixed1200p), 1.0),
+            Fixed1200p.fixed_size()
+        );
         assert_eq!(next(&mut sent, stage(1706.67, 916., Fixed1200p), 1.5), None);
         assert_eq!(next(&mut sent, stage(800., 450., Fixed1200p), 1.25), None);
         // Back to follow in the same session: the current window size again.
@@ -1246,7 +1655,10 @@ mod tests {
                 refresh_hz: 0,
             })
         );
-        assert_eq!(next(&mut sent, stage(800., 450., Fixed1200p), 1.25), Some(FIXED_1200P));
+        assert_eq!(
+            next(&mut sent, stage(800., 450., Fixed1200p), 1.25),
+            Fixed1200p.fixed_size()
+        );
     }
     #[test]
     fn pillarboxed_fixed_1200p_picture_maps_to_physical_pixels_in_full_screen() {
@@ -1263,29 +1675,77 @@ mod tests {
             viewport_height: css.1,
             stage_width: css.0,
             stage_height: css.1,
-            transport: ViewerTransport::Fixed1200p,
+            transport: DisplayResolution::Fixed1200p,
             ..bounds()
         };
         let rect = screen_rect(picture, (0., 0.), (2560., 1440.)).unwrap();
         assert!((rect.x - 128.).abs() < 1e-6 && (rect.width - 2304.).abs() < 1e-6);
         assert!((rect.y - 0.).abs() < 1e-6 && (rect.height - 1440.).abs() < 1e-6);
-        assert_eq!(requested_size(picture, 1.5, Some((2560, 1440)), 60), Some(FIXED_1200P));
+        assert_eq!(
+            requested_size(picture, 1.5, Some((2560, 1440)), 60),
+            DisplayResolution::Fixed1200p.fixed_size()
+        );
     }
     #[test]
-    fn fixed_1200p_keeps_source_points_and_stream_pixels_identical() {
-        use oink_foundation::window_share::{encode_size, screen_points};
-        let points = screen_points(FIXED_1200P);
-        assert_eq!(points, (1920, 1200));
-        assert_eq!(encode_size(points, Some(FIXED_1200P)), (1920, 1200));
-        assert_eq!(FIXED_1200P.refresh_hz, 30);
-        assert_eq!(FIXED_1200P.scale, 1.0);
+    fn fixed_presets_ignore_window_zoom_and_monitor_rate_and_preserve_density() {
+        use DisplayResolution::*;
+        for (resolution, width, height, scale) in [
+            (Fixed800p, 1280, 800, 1.0),
+            (Fixed1000p, 1600, 1000, 1.0),
+            (Fixed1200p, 1920, 1200, 1.0),
+            (Fixed1600p, 2560, 1600, 2.0),
+            (Fixed1800p, 2880, 1800, 2.0),
+        ] {
+            let size = requested_size(stage(800., 450., resolution), 1.25, Some((1680, 945)), 60).unwrap();
+            assert_eq!(
+                size,
+                ViewerSize {
+                    width,
+                    height,
+                    scale,
+                    refresh_hz: 30
+                }
+            );
+            assert_eq!(size.display_mode(true).pixels, (width, height));
+            assert_eq!(size.display_mode(true).density, scale as u32);
+        }
+    }
+
+    #[test]
+    fn newer_page_or_remote_selection_supersedes_in_flight_measurements() {
+        let mut controls = Controls::default();
+        controls.advance();
+        assert!(controls.accept(1, 3));
+        assert!(!controls.accept(1, 2));
+        controls.advance();
+        controls.pending = Some(DisplayResolution::Fixed1800p);
+        assert!(!controls.accept(1, 4));
+        assert_eq!(controls.pending, Some(DisplayResolution::Fixed1800p));
+        assert!(controls.accept(2, 1));
+        assert_eq!(controls.pending, None);
+        controls.advance();
+        assert!(!controls.accept(2, 9));
+        assert!(controls.accept(3, 1));
+    }
+
+    #[test]
+    fn bottom_edge_has_a_wide_trigger_and_hysteresis_for_wrapped_controls() {
+        assert_eq!(toolbar_edge(true, 24., 0.), Some(true));
+        assert_eq!(toolbar_edge(true, 43., 44.), None);
+        assert_eq!(toolbar_edge(true, 78., 84.), None);
+        assert_eq!(toolbar_edge(true, 100., 84.), Some(false));
+        assert_eq!(toolbar_edge(true, -1., 44.), Some(false));
+        assert_eq!(toolbar_edge(false, 1., 44.), Some(false));
     }
     #[test]
     fn only_follow_adapts_to_monitor_rate_and_never_above_sixty() {
         for hz in [0, 1, 29, 30, 59, 60, 75, 90, 120, 144, 165, 240, 360] {
             let request = |transport| requested_size(stage(1600., 900., transport), 1.0, None, monitor_hz(hz)).unwrap();
-            assert_eq!(request(ViewerTransport::Fixed1200p), FIXED_1200P);
-            let size = request(ViewerTransport::Follow);
+            assert_eq!(
+                request(DisplayResolution::Fixed1200p),
+                DisplayResolution::Fixed1200p.fixed_size().unwrap()
+            );
+            let size = request(DisplayResolution::Follow);
             assert!(size.valid());
             assert_eq!(size.refresh_hz, if hz < 30 { 0 } else { hz.min(60) });
         }
@@ -1298,10 +1758,14 @@ mod tests {
             "media_ready": true, "stage_width": 640.0, "stage_height": 360.0
         });
         let parsed: ContentBounds = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(parsed.transport, ViewerTransport::Fixed1200p);
+        assert_eq!(parsed.transport, DisplayResolution::Fixed1200p);
         for (wire, expected) in [
-            ("fixed_1200p", ViewerTransport::Fixed1200p),
-            ("follow", ViewerTransport::Follow),
+            ("fixed_800p", DisplayResolution::Fixed800p),
+            ("fixed_1000p", DisplayResolution::Fixed1000p),
+            ("fixed_1200p", DisplayResolution::Fixed1200p),
+            ("fixed_1600p", DisplayResolution::Fixed1600p),
+            ("fixed_1800p", DisplayResolution::Fixed1800p),
+            ("follow", DisplayResolution::Follow),
         ] {
             let mut value = json.clone();
             value["transport"] = wire.into();
@@ -1361,7 +1825,7 @@ mod tests {
                 let area = ContentBounds {
                     viewport_height: css_height,
                     overlay_height,
-                    ..stage(css_width, css_height, ViewerTransport::Follow)
+                    ..stage(css_width, css_height, DisplayResolution::Follow)
                 };
                 assert_eq!(
                     requested_size(area, scale, Some((2560, 1440)), 0),

@@ -1065,6 +1065,7 @@ typedef struct {
     OinkVideoGeometry geometry;
     uint64_t pts_us;
     uint64_t duration_us;
+    uint64_t viewerEpoch;
 } OinkFrameContext;
 
 // Capture and encode independently of the virtual display's refresh. A static
@@ -1108,6 +1109,9 @@ typedef struct {
 @public
     atomic_bool stopping;
     atomic_bool forceKeyframe;
+    // Odd while minimized. Reject late hardware callbacks even across a fast
+    // hide/show. Independent of the security hold during display changes.
+    atomic_uint_fast64_t viewerEpoch;
     atomic_uint inFlight;
     atomic_bool failed;
     /// Frames are dropped while the display arrangement changes and until it
@@ -1242,6 +1246,7 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
         // Held until the display is confirmed dedicated after the reconfiguration
         // callback is registered; no sample reaches the encoder before that.
         atomic_init(&held, true); atomic_init(&checking, false);
+        atomic_init(&viewerEpoch, 0);
         atomic_init(&configuring, false); atomic_init(&changingFormat, false);
         atomic_init(&screenFrames, 0); atomic_init(&submitted, 0); atomic_init(&repeated, 0);
         atomic_init(&encodedFrames, 0); atomic_init(&encoderDropped, 0); atomic_init(&encoderBusy, 0); atomic_init(&spsLevel, 0);
@@ -1484,7 +1489,8 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
 // Capture queue only: on each new screen picture, and from the pacing timer to
 // retry a picture that waited for the encoder or to repeat a static screen.
 - (void)encodeLatest {
-    if (atomic_load(&stopping) || atomic_load(&failed) || atomic_load(&held) || atomic_load(&configuring)
+    uint64_t epoch = atomic_load(&viewerEpoch);
+    if ((epoch & 1) || atomic_load(&stopping) || atomic_load(&failed) || atomic_load(&held) || atomic_load(&configuring)
         || !self.latest || !self.encoder) return;
     CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
     if (!CMTIME_IS_NUMERIC(pts) || (CMTIME_IS_VALID(self.lastPTS) && CMTimeCompare(pts, self.lastPTS) <= 0)) return;
@@ -1532,6 +1538,7 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
     OinkFrameContext *context = calloc(1, sizeof(*context));
     if (!context) { [self report:@"capture frame allocation failed"]; return; }
     context->geometry = self.geometry;
+    context->viewerEpoch = epoch;
     context->pts_us = pts_us;
     context->duration_us = duration_us;
     BOOL keyframe = atomic_exchange(&forceKeyframe, false);
@@ -1557,7 +1564,7 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
     int64_t callbackUs = CMTimeConvertScale(now, 1000000, kCMTimeRoundingMethod_Default).value;
     // A picture encoded before a hold began must not leave once the display may
     // have changed; the next delivered frame after the hold is a keyframe.
-    if (atomic_load(&held) || atomic_load(&failed) || atomic_load(&configuring)) {
+    if (atomic_load(&viewerEpoch) != context->viewerEpoch || atomic_load(&held) || atomic_load(&failed) || atomic_load(&configuring)) {
         atomic_store(&forceKeyframe, true);
         return;
     }
@@ -1609,7 +1616,8 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
     status = CMBlockBufferCopyDataBytes(buffer, 0, length, data.mutableBytes);
     if (status != noErr) { [self report:@"could not copy H.264 encoded frame"]; return; }
     [self.callbackLock lock];
-    if (self.onFrame && !atomic_load(&stopping) && !atomic_load(&failed) && !atomic_load(&configuring)) {
+    if (self.onFrame && !atomic_load(&stopping) && !atomic_load(&failed) && !atomic_load(&held)
+        && !atomic_load(&configuring) && atomic_load(&viewerEpoch) == context->viewerEpoch) {
         if (callbackUs > 0 && (uint64_t)callbackUs >= context->pts_us)
             atomic_fetch_add(&encodeTimeUs, (uint64_t)callbackUs - context->pts_us);
         atomic_fetch_add(&encodedFrames, 1);
@@ -1842,6 +1850,23 @@ void oink_video_counters(void *handle, OinkVideoCounters *out) {
         atomic_load(&capture->spsLevel), atomic_load(&capture->targetBps),
         atomic_load(&capture->targetFps), atomic_load(&capture->encodeTimeUs),
     };
+}
+// Keep the latest dedicated-display surface while minimized, but encode
+// neither changing frames nor idle repeats. A still desktop on restore may
+// never deliver another ScreenCaptureKit update, so force its IDR here.
+void oink_video_viewer_visible(void *handle, bool visible) {
+    OinkDisplayCapture *capture = (__bridge OinkDisplayCapture *)handle;
+    if (!capture) return;
+    dispatch_async(capture.queue, ^{
+        if (atomic_load(&capture->stopping) || atomic_load(&capture->failed)) return;
+        if (((atomic_load(&capture->viewerEpoch) & 1) == 0) == visible) return;
+        atomic_fetch_add(&capture->viewerEpoch, 1);
+        if (!visible) return;
+        capture.lastPTS = kCMTimeInvalid;
+        capture.freshSlotUs = 0;
+        atomic_store(&capture->forceKeyframe, true);
+        [capture encodeLatest];
+    });
 }
 void oink_video_keyframe(void *handle) {
     OinkDisplayCapture *capture = (__bridge OinkDisplayCapture *)handle;

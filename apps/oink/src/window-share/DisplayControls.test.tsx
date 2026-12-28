@@ -42,6 +42,7 @@ beforeEach(() => {
   vi.spyOn(windowShare, 'access').mockResolvedValue([access]);
   vi.spyOn(windowShare, 'setAccess').mockResolvedValue([{ ...access, allowed: true }]);
   vi.spyOn(windowShare, 'start').mockResolvedValue(session);
+  vi.spyOn(windowShare, 'control').mockResolvedValue(null);
   vi.spyOn(windowShare, 'request').mockResolvedValue(incoming);
   vi.spyOn(windowShare, 'stop').mockResolvedValue(null);
   vi.spyOn(viewer, 'restore').mockResolvedValue();
@@ -66,6 +67,8 @@ it('starts only the targeted PC, keeps old versions disabled and stops by sessio
   await act(async () => { fireEvent.click(card.getByRole('button', { name: '停止扩展屏' })); });
   expect(windowShare.stop).toHaveBeenCalledExactlyOnceWith(session.id);
   expect(windowShare.setAccess).not.toHaveBeenCalled();
+  expect(card.queryByRole('combobox')).toBeNull();
+  expect(card.queryByRole('button', { name: '切回 Windows' })).toBeNull();
   fireEvent.click(permission);
   await waitFor(() => expect(permission.checked).toBe(true));
   expect(windowShare.setAccess).toHaveBeenCalledExactlyOnceWith(win.id, access.scope, true);
@@ -95,8 +98,49 @@ it('requests on Windows, restores the same viewer without a new request and can 
   act(() => agent.receive({ type: 'window_share', data: { session: incoming } }));
   fireEvent.click(screen.getByRole('button', { name: '返回扩展屏' }));
   expect(viewer.restore).toHaveBeenCalledExactlyOnceWith(incoming.id);
+  expect(windowShare.control).not.toHaveBeenCalled();
+  expect(screen.queryByRole('combobox')).toBeNull();
   expect(windowShare.request).toHaveBeenCalledExactlyOnceWith(mac.id);
   expect(windowShare.start).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: '停止扩展屏' }));
   expect(windowShare.stop).toHaveBeenCalledExactlyOnceWith(incoming.id);
+});
+
+it.each([false, true])('controls the existing display only from reported viewer state (Windows=%s)', async windows => {
+  const current = windows ? incoming : session;
+  const workspace = { visible: true, resolution: 'fixed_1200p', docked_to: 'main' } as const;
+  vi.mocked(windowShare.sessions).mockResolvedValue([{ ...current, workspace }]);
+  render(<Cards windows={windows}/>);
+  const picker = await screen.findByRole('combobox', { name: '传输分辨率' }) as HTMLSelectElement;
+  expect(Array.from(picker.options, o => o.text)).toEqual([
+    '1280 × 800 · 30 fps', '1600 × 1000 · 30 fps', '1920 × 1200 · 30 fps',
+    '2560 × 1600 · HiDPI · 30 fps', '2880 × 1800 · HiDPI · 30 fps', '跟随窗口 · ≤ 60 fps',
+  ]);
+  const hide = screen.getByRole('button', { name: '切回 Windows' });
+  await act(async () => {
+    fireEvent.click(hide);
+    fireEvent.change(picker, { target: { value: 'fixed_1800p' } });
+  });
+  expect(windowShare.control).toHaveBeenNthCalledWith(1, current.id, { kind: 'show', visible: false });
+  expect(windowShare.control).toHaveBeenNthCalledWith(2, current.id, { kind: 'resolution', resolution: 'fixed_1800p' });
+  // A successful IPC send isn't a report that the viewer has applied it.
+  expect(picker.value).toBe('fixed_1200p');
+  expect(screen.queryByRole('button', { name: '返回扩展屏' })).toBeNull();
+  act(() => agent.receive({ type: 'window_share', data: { session: {
+    ...current, workspace: { ...workspace, visible: false, resolution: 'fixed_1800p' },
+  } } }));
+  expect(picker.value).toBe('fixed_1800p');
+  const error = vi.spyOn(toast, 'danger');
+  vi.mocked(windowShare.control).mockRejectedValueOnce(new Error('viewer unavailable'));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '返回扩展屏' })); });
+  expect(windowShare.control).toHaveBeenLastCalledWith(current.id, { kind: 'show', visible: true });
+  expect(error).toHaveBeenCalledWith(expect.objectContaining({ title: '操作失败' }));
+  expect(screen.queryByRole('button', { name: '切回 Windows' })).toBeNull();
+  act(() => agent.receive({ type: 'window_share', data: { session: { ...current, workspace, state: 'closed' } } }));
+  expect(screen.queryByRole('combobox')).toBeNull();
+  expect(screen.queryByRole('button', { name: '返回扩展屏' })).toBeNull();
+  expect(windowShare.start).not.toHaveBeenCalled();
+  expect(windowShare.request).not.toHaveBeenCalled();
+  expect(windowShare.setAccess).not.toHaveBeenCalled();
+  expect(viewer.restore).not.toHaveBeenCalled();
 });

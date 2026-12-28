@@ -18,6 +18,9 @@ const preview=import.meta.env.DEV && new URLSearchParams(location.search).get('f
 const hotkeyPreview=import.meta.env.DEV && new URLSearchParams(location.search).get('fixture')==='profile-hotkeys';
 if (new URLSearchParams(location.search).get('view') === 'viewer') {
  void import('./window-share/ViewerApp').then(({ ViewerApp }) => createRoot(document.getElementById('root')!).render(<ViewerApp/>));
+} else if (import.meta.env.DEV && !inTauri && new URLSearchParams(location.search).get('fixture') === 'viewer') {
+ setLanguage(new URLSearchParams(location.search).get('lang') ?? 'en');
+ void import('./window-share/ViewerApp').then(({ ViewerPreview }) => createRoot(document.getElementById('root')!).render(<ViewerPreview/>));
 } else if (import.meta.env.DEV && new URLSearchParams(location.search).get('fixture') === 'display') {
  void import('./window-share/DisplayPreview').then(({ DisplayPreview }) => createRoot(document.getElementById('root')!).render(<StrictMode><DisplayPreview/></StrictMode>));
 } else if(hotkeyPreview) {

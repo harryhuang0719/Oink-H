@@ -559,7 +559,7 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
                     ? <span className="setp__sc-err"><Icon name="alert"/>{err}</span>
                     : hl(text(item.desc, platform), query),
                 node: (<span className="setp__sc">
-            <ShortcutRecorder singleKey={id === 'lockEscape'} platform={platform} label={label} value={sc.keys} disabled={readOnly || !sc.on} invalid={!!clash} onChange={(v) => { setScError(null); setSc({ keys: v }); onLog(tr('快捷键「{0}」→ {1}', label, spokenKeys(platform, v))); }} onReject={(reason) => setScError({ id, text: reason })}/>
+            <ShortcutRecorder singleKey={id === 'lockEscape'} clearable={id === 'displayDesktop'} platform={platform} label={label} value={sc.keys} disabled={readOnly || !sc.on} invalid={!!clash} onChange={(v) => { setScError(null); setSc({ keys: v }); onLog(tr('快捷键「{0}」→ {1}', label, v ? spokenKeys(platform, v) : tr('未设置'))); }} onReject={(reason) => setScError({ id, text: reason })}/>
             <Switch disabled={readOnly} aria-label={tr('启用「{0}」快捷键', label)} checked={sc.on} onChange={readOnly ? undefined : (v) => { setSc({ on: v }); onLog(tr('快捷键「{0}」：{1}', label, v ? tr('开') : tr('关'))); }}/>
           </span>),
             };

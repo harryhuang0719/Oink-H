@@ -3,6 +3,7 @@
 pub mod macos;
 
 use crate::{api::EventFrequency, config::UiLanguage, device_cards::*};
+use oink_foundation::window_share::{DisplayCommand, WindowSession, WindowState, valid_session_id};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -10,6 +11,13 @@ pub struct Item {
     pub label: String,
     pub checked: Option<bool>,
     pub enabled: bool,
+    // Only ephemeral menu actions carry a session ID, never taskbar launch arguments.
+    command: Option<String>,
+}
+impl Item {
+    pub fn command(&self) -> &str {
+        self.command.as_deref().unwrap_or(self.id)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
@@ -21,6 +29,81 @@ pub struct Group {
 pub struct Model {
     pub groups: Vec<Group>,
     pub tasks: Vec<Item>,
+}
+
+/// The tray needs only the live identity and native visibility, not media or geometry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplaySwitch {
+    session_id: String,
+    visible: bool,
+}
+
+pub(crate) fn display_visibility(session: &WindowSession) -> Option<bool> {
+    if !session.display
+        || session.state != WindowState::Ready
+        || session.error.is_some()
+        || !valid_session_id(&session.id)
+    {
+        return None;
+    }
+    Some(session.workspace.as_ref()?.visible)
+}
+
+impl DisplaySwitch {
+    pub fn from_session(session: &WindowSession) -> Option<Self> {
+        Some(Self {
+            visible: display_visibility(session)?,
+            session_id: session.id.clone(),
+        })
+    }
+}
+
+fn display_action(visible: bool) -> &'static str {
+    if visible { "display-windows" } else { "display-return" }
+}
+
+impl Model {
+    pub fn with_display(mut self, language: UiLanguage, display: Option<&DisplaySwitch>) -> Self {
+        if let Some(display) = display {
+            let id = display_action(display.visible);
+            self.tasks.insert(
+                0,
+                Item {
+                    id,
+                    command: Some(format!("{id}:{}", display.session_id)),
+                    label: label(language, id).into(),
+                    checked: None,
+                    enabled: true,
+                },
+            );
+        }
+        self
+    }
+}
+
+// A menu item describes an absolute direction. A hotkey toggles the current
+// direction, but both must still refer to the session that received the input.
+fn resolve_display(session: &WindowSession, session_id: &str, action: Option<&str>) -> Option<DisplayCommand> {
+    let visible = display_visibility(session)?;
+    if session.id != session_id || action.is_some_and(|id| id != display_action(visible)) {
+        return None;
+    }
+    Some(DisplayCommand::Show { visible: !visible })
+}
+
+pub(crate) fn switch_display(
+    api: &dyn crate::api::AgentApi,
+    session_id: &str,
+    action: Option<&str>,
+) -> crate::api::ApiResult<()> {
+    let sessions = api.window_share_sessions()?;
+    let command = sessions
+        .first()
+        .and_then(|session| resolve_display(session, session_id, action))
+        .ok_or_else(|| crate::api::ApiError::Unavailable {
+            message: "display switch is unavailable".into(),
+        })?;
+    api.window_display_control(session_id.to_owned(), command)
 }
 
 const POINTER_RATES: [(&str, EventFrequency); 4] = [
@@ -167,6 +250,22 @@ fn label(language: UiLanguage, id: &str) -> &'static str {
             "恢復共享",
             "Retomar compartilhamento",
         ],
+        "display-windows" => [
+            "Switch to Windows",
+            "切换到 Windows 桌面",
+            "Windows に切り替える",
+            "Windows로 전환",
+            "切換到 Windows 桌面",
+            "Alternar para o Windows",
+        ],
+        "display-return" => [
+            "Return to extended display",
+            "返回扩展屏",
+            "拡張ディスプレイに戻る",
+            "확장 디스플레이로 돌아가기",
+            "返回延伸螢幕",
+            "Voltar à tela estendida",
+        ],
         "show" => [
             "Show main window",
             "显示主界面",
@@ -287,6 +386,7 @@ pub fn model(view: &DeviceCardsView, language: UiLanguage, rate: Option<EventFre
     let status = card.and_then(|c| c.status.as_ref());
     let entry = |id, checked, enabled| Item {
         id,
+        command: None,
         label: label(language, id).into(),
         checked,
         enabled,
@@ -506,6 +606,10 @@ pub fn dispatch(api: &dyn crate::api::AgentApi, id: &str) -> crate::api::ApiResu
     if let Some(action) = shell_command(id) {
         return Ok(Some(action));
     }
+    if let Some((action @ ("display-windows" | "display-return"), session_id)) = id.split_once(':') {
+        switch_display(api, session_id, Some(action))?;
+        return Ok(None);
+    }
     if let Some(rate) = rate_command(id) {
         api.set_input_settings(
             serde_json::from_value(serde_json::json!({"event_frequency": rate})).expect("typed motion frequency"),
@@ -623,6 +727,7 @@ pub fn disconnected_model(language: UiLanguage) -> Model {
             .into_iter()
             .map(|id| Item {
                 id,
+                command: None,
                 label: label(language, id).into(),
                 checked: None,
                 enabled: true,
@@ -670,6 +775,82 @@ mod tests {
             .chain(model.groups.iter().flat_map(|g| &g.items))
             .find(|i| i.id == id)
             .unwrap()
+    }
+    #[test]
+    fn display_menu_follows_native_visibility_and_rejects_obsolete_items() {
+        use oink_foundation::window_share::{
+            DisplayWorkspace, WindowDirection, WindowGeometry, WindowInfo, WindowRect,
+        };
+        let rect = WindowRect {
+            x: -1668.,
+            y: 0.,
+            width: 1668.,
+            height: 1042.,
+        };
+        let mut session = WindowSession {
+            id: "a".repeat(32),
+            peer: oink_foundation::DeviceId([1; 32]),
+            source_window: WindowInfo {
+                id: 1,
+                pid: 1,
+                app_name: "Mac".into(),
+                title: String::new(),
+                rect,
+            },
+            geometry: WindowGeometry {
+                revision: 1,
+                rtp_timestamp: None,
+                rect,
+                width: 1920,
+                height: 1200,
+            },
+            direction: WindowDirection::Source,
+            state: WindowState::Ready,
+            offer_sdp: None,
+            error: None,
+            display: true,
+            source_display_key: None,
+            workspace: None,
+        };
+        assert!(DisplaySwitch::from_session(&session).is_none());
+        session.workspace = Some(DisplayWorkspace::default());
+        for state in [WindowState::Connecting, WindowState::Closed, WindowState::Failed] {
+            session.state = state;
+            assert!(DisplaySwitch::from_session(&session).is_none());
+            assert!(resolve_display(&session, &session.id, None).is_none());
+        }
+        session.state = WindowState::Ready;
+        for (direction, visible, title) in [
+            (WindowDirection::Source, true, "Switch to Windows"),
+            (WindowDirection::Viewer, false, "Return to extended display"),
+        ] {
+            session.direction = direction;
+            session.workspace.as_mut().unwrap().visible = visible;
+            let language = UiLanguage::English;
+            let menu =
+                model(&cards(), language, None).with_display(language, DisplaySwitch::from_session(&session).as_ref());
+            let task = &menu.tasks[0];
+            assert_eq!(task.label, title);
+            assert!(task.enabled);
+            let (action, id) = task.command().split_once(':').unwrap();
+            assert!(launch_command([ARGUMENT.into(), task.command().to_owned()]).is_none());
+            let expected = Some(DisplayCommand::Show { visible: !visible });
+            assert_eq!(resolve_display(&session, id, Some(action)), expected);
+            assert_eq!(resolve_display(&session, id, None), expected);
+            session.workspace.as_mut().unwrap().visible = !visible;
+            assert!(resolve_display(&session, id, Some(action)).is_none());
+            assert_eq!(
+                resolve_display(&session, id, None),
+                Some(DisplayCommand::Show { visible })
+            );
+            session.workspace.as_mut().unwrap().visible = visible;
+            session.id = "b".repeat(32);
+            assert!(resolve_display(&session, id, Some(action)).is_none());
+            assert!(resolve_display(&session, id, None).is_none());
+            session.id = "a".repeat(32);
+        }
+        session.display = false;
+        assert!(DisplaySwitch::from_session(&session).is_none());
     }
     #[test]
     fn native_menu_keeps_unknown_modes_unchecked_and_unavailable() {
@@ -800,7 +981,9 @@ mod tests {
 
     #[test]
     fn every_menu_label_is_translated_in_every_language() {
-        const IDS: [&str; 35] = [
+        const IDS: [&str; 37] = [
+            "display-windows",
+            "display-return",
             "pointer-rate",
             "rate-unlimited",
             "minute",
@@ -907,6 +1090,19 @@ mod dispatch_tests {
         api::AgentApi,
         snapshot_tests::{Displays, start_with_clip, until},
     };
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_menu_and_shortcut_cannot_open_a_display() {
+        let home = tempfile::tempdir().unwrap();
+        let net = oink_test_support::network_config(home.path().into(), "synthetic", 0);
+        let node = start_with_clip(&net, &Displays::new("screen"), None).await;
+        let stale = "a".repeat(32);
+        assert!(dispatch(&node, &format!("display-return:{stale}")).is_err());
+        assert!(dispatch(&node, &format!("display-windows:{stale}")).is_err());
+        node.on_hotkey(&format!("toggle_display_desktop:{stale}"));
+        assert!(node.window_share_sessions().unwrap().is_empty());
+        node.shutdown().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tray_rate_choices_preserve_other_input_settings_and_follow_external_changes() {
         let home = tempfile::tempdir().unwrap();

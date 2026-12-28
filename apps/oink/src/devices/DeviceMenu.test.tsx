@@ -50,7 +50,7 @@ it.each([false, true])('can revoke an existing offline viewer grant but cannot a
   const grant = { peer: remote.id, scope: 'a'.repeat(64), allowed };
   const setAccess = vi.fn();
   menu({ target: 'device:remote', devices: [{ ...remote, group: 'offline' }],
-    display: { role: 'source', active: new Set(), status: new Map(), pending: null, paused: false,
+    display: { role: 'source', active: new Set(), status: new Map(), pending: null, paused: false, live: { sessions: [] }, control: vi.fn(),
       needsRecording: false, grants: [grant], saving: null, setAccess, start: vi.fn(), restore: vi.fn(), stop: vi.fn() } });
   await screen.findByRole('menu');
   const item = screen.queryByRole('menuitemcheckbox', { name: '允许这台设备发起扩展屏并回传键鼠' });
@@ -62,6 +62,27 @@ it.each([false, true])('can revoke an existing offline viewer grant but cannot a
     expect(item).toBeNull();
     expect(setAccess).not.toHaveBeenCalled();
   }
+});
+
+it('offers the confirmed mode and sends a new resolution to the live viewer from the peer menu', async () => {
+  setLanguage('en');
+  const control = vi.fn();
+  menu({ target: 'device:remote', devices: [{ ...remote, os: 'mac' }], display: {
+    role: 'viewer', active: new Set([remote.id]), status: new Map(), pending: null, paused: false,
+    needsRecording: false, grants: [], saving: null, setAccess: vi.fn(), start: vi.fn(), restore: vi.fn(), stop: vi.fn(),
+    control, live: { sessions: [{
+      id: 'open', peer: remote.id, display: true, direction: 'viewer', state: 'ready',
+      workspace: { visible: false, resolution: 'fixed_1600p', docked_to: null },
+    }] },
+  } });
+  const resolution = await screen.findByRole('menuitem', { name: 'Stream resolution' });
+  expect(screen.getByRole('menuitem', { name: 'Return to extended display' })).toBeTruthy();
+  resolution.focus();
+  fireEvent.keyDown(resolution, { key: 'ArrowRight' });
+  const current = await screen.findByRole('menuitemradio', { name: /2560 × 1600/ });
+  expect(current.getAttribute('aria-checked')).toBe('true');
+  fireEvent.click(screen.getByRole('menuitemradio', { name: /Follow window/ }));
+  expect(control).toHaveBeenCalledExactlyOnceWith('open', { kind: 'resolution', resolution: 'follow' });
 });
 
 it('draws device glyphs at menu icon size, like the prototype', async () => {

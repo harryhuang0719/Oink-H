@@ -1,11 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import type { Layout, Placement, Rect, Screen } from '../api/types';
-import { layoutPlacements, presentScreens, renderLayout, visibleScreens } from './adapter';
+import { layoutPlacements, presentScreens, projectDock, renderLayout, visibleScreens } from './adapter';
 import { cornerPoint, opposite, resizeFromCorner } from './geometry';
 import { edgeProjections, sameProjections, tolerance } from './facing';
 import { presentCards } from '../devices/project';
 import type { DeviceCardsView } from '../api/cards';
-import type { DisplaySessions } from './extensions';
+import { displayDock, type DisplaySessions } from './extensions';
 
 const screen = (display: string, bounds: Rect): Screen => ({
     key: { device: 'computer', display },
@@ -73,6 +73,55 @@ describe('live extended desktops', () => {
     const cards = [source, viewer, second];
     const renderTiles = (native: Screen[], context: DisplaySessions = live) =>
         presentScreens(renderLayout(layout(native), {}), cards, context);
+
+    it.each(['source', 'viewer'] as const)('uses the exact viewer slot without changing geometry on the %s', direction => {
+        const localSource = direction === 'source';
+        const devices = localSource ? cards : [{ ...viewer, group: 'self' }, { ...source, group: 'online' }, second] as const;
+        const identities = { localDeviceId: localSource ? source.id : viewer.id };
+        const workspace = { visible: true, resolution: 'fixed_1600p', docked_to: 'screen-2' } as const;
+        const current = { ...session, direction, peer: localSource ? viewer.id : source.id, workspace };
+        const context = { ...identities, sessions: [current] };
+        const native = layout([...physical, generic, extended]);
+        const stored = renderLayout(native, {});
+        const presented = presentScreens(stored, devices, context);
+        const original = structuredClone(presented);
+        const dock = displayDock(presented, devices, context);
+        const shown = projectDock(presented, dock);
+        expect(shown.map(s => s.id)).toEqual(['computer:a', 'viewer:screen-2', 'other:c', 'computer:other-virtual']);
+        expect(shown[1]).toMatchObject({
+            device: viewer.id, x: stored[1].x, y: stored[1].y, w: stored[1].w, h: stored[1].h,
+            labelWidth: 2560, labelHeight: 1600, extension: { sourceName: source.name, viewerName: viewer.name },
+        });
+        const minimized = displayDock(presented, devices, { ...identities, sessions: [{ ...current,
+            workspace: { ...workspace, visible: false } }] });
+        const normal = projectDock(presented, minimized);
+        expect(normal).toEqual(original.slice(0, -1));
+        expect(projectDock(presented, dock)).toEqual(shown);
+        const follow = displayDock(presented, devices, { ...identities, sessions: [{ ...current,
+            workspace: { ...workspace, resolution: 'follow' }, geometry: { width: 2208, height: 1440 } }] });
+        expect(projectDock(presented, follow)[1]).toMatchObject({ labelWidth: 2208, labelHeight: 1440 });
+        expect(presented).toEqual(original);
+        expect(layoutPlacements(native, presented)).toEqual(layoutPlacements(native, stored));
+        // An older layout echo with no matching virtual tile still has the real Windows slot.
+        const beforeBinding = presented.slice(0, -1);
+        expect(projectDock(beforeBinding, displayDock(beforeBinding, devices, context))).toEqual(shown);
+    });
+
+    it('requires an unambiguous, live target and a confirmed source key, not matching screen names or positions', () => {
+        const workspace = { visible: true, resolution: 'fixed_1200p', docked_to: 'screen-2' } as const;
+        const current = { ...session, workspace };
+        const screens = renderTiles([...physical, extended]);
+        for (const candidate of [session, { ...current, state: 'closed' as const }, { ...current, source_display_key: null },
+            { ...current, workspace: { ...workspace, docked_to: null } }, { ...current, workspace: { ...workspace, docked_to: 'missing' } },
+            { ...current, source_display_key: 'a' }]) {
+            expect(displayDock(screens, cards, { ...live, sessions: [candidate] })).toBeNull();
+        }
+        const context = { ...live, sessions: [current] };
+        expect(displayDock([...screens, screens[1]], cards, context)).toBeNull();
+        expect(displayDock([...screens.slice(0, -1), { ...screens[3], displayKey: undefined }], cards, context)).toBeNull();
+        expect(displayDock(screens, [source, { ...viewer, group: 'offline' }], context)).toBeNull();
+        expect(projectDock(screens, null)).toBe(screens);
+    });
 
     it('keeps physical display numbers stable when a session is inserted ahead of the viewer', () => {
         const before = renderTiles(physical);

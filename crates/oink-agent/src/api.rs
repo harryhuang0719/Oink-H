@@ -944,6 +944,8 @@ pub enum HotkeyAction {
     ToggleGameMode,
     /// Toggle forwarding mute on the current group microphone source.
     ToggleMicrophoneMute,
+    /// Toggle an already-open extended desktop; never starts screen sharing.
+    ToggleDisplayDesktop,
     /// Jump to the device identified by Hotkey.device.
     MovePointerTo,
     /// Load the group layout identified by Hotkey.profile. Local binding only.
@@ -966,6 +968,7 @@ impl HotkeyAction {
         HotkeyAction::OpenWindow,
         HotkeyAction::ToggleGameMode,
         HotkeyAction::ToggleMicrophoneMute,
+        HotkeyAction::ToggleDisplayDesktop,
         HotkeyAction::MovePointerTo,
         HotkeyAction::SwitchLayout,
         HotkeyAction::LockEscape,
@@ -983,6 +986,7 @@ impl HotkeyAction {
             HotkeyAction::OpenWindow => "open_window",
             HotkeyAction::ToggleGameMode => "toggle_game_mode",
             HotkeyAction::ToggleMicrophoneMute => "toggle_microphone_mute",
+            HotkeyAction::ToggleDisplayDesktop => "toggle_display_desktop",
             HotkeyAction::MovePointerTo => "move_pointer_to",
             HotkeyAction::SwitchLayout => "switch_layout",
             HotkeyAction::LockEscape => "lock_escape",
@@ -1729,6 +1733,10 @@ pub enum ApiEvent {
     WindowShare {
         session: oink_foundation::window_share::WindowSession,
     },
+    WindowDisplayControl {
+        session_id: String,
+        command: oink_foundation::window_share::DisplayCommand,
+    },
     MouseShortcutRecorded {
         token: String,
         keys: Vec<String>,
@@ -1911,6 +1919,30 @@ pub trait AgentApi: Send + Sync {
     fn window_share_start(&self, _peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
         Err(ApiError::Unsupported {
             message: "Window sharing unavailable".into(),
+        })
+    }
+    fn window_share_start_separate(&self, _peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        Err(ApiError::Unsupported {
+            message: "Separate display unavailable".into(),
+        })
+    }
+    fn window_display_control(
+        &self,
+        _session_id: String,
+        _command: oink_foundation::window_share::DisplayCommand,
+    ) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "Display controls unavailable".into(),
+        })
+    }
+    fn window_display_report(
+        &self,
+        _session_id: String,
+        _visible: bool,
+        _resolution: oink_foundation::window_share::DisplayResolution,
+    ) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "Viewer state unavailable".into(),
         })
     }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
@@ -2295,6 +2327,18 @@ pub enum Request {
     },
     WindowShareStart {
         peer: DeviceKey,
+    },
+    WindowShareStartSeparate {
+        peer: DeviceKey,
+    },
+    WindowDisplayControl {
+        session_id: String,
+        command: oink_foundation::window_share::DisplayCommand,
+    },
+    WindowDisplayReport {
+        session_id: String,
+        visible: bool,
+        resolution: oink_foundation::window_share::DisplayResolution,
     },
     WindowShareSessions,
     WindowShareAnswer {
@@ -2719,6 +2763,13 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
         R::WindowShareSources => api.window_share_sources().map(Reply::WindowSharePeers),
         R::WindowShareRequest { peer } => api.window_share_request(peer).map(Reply::WindowShareSession),
         R::WindowShareStart { peer } => api.window_share_start(peer).map(Reply::WindowShareSession),
+        R::WindowShareStartSeparate { peer } => api.window_share_start_separate(peer).map(Reply::WindowShareSession),
+        R::WindowDisplayControl { session_id, command } => unit(api.window_display_control(session_id, command)),
+        R::WindowDisplayReport {
+            session_id,
+            visible,
+            resolution,
+        } => unit(api.window_display_report(session_id, visible, resolution)),
         R::WindowShareSessions => api.window_share_sessions().map(Reply::WindowShareSessions),
         R::WindowShareAnswer { session_id, sdp } => unit(api.window_share_answer(session_id, sdp)),
         R::WindowShareSurface { surface } => unit(api.window_share_surface(surface)),

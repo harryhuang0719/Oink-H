@@ -14,9 +14,9 @@ use crate::{
 };
 use oink_display::{
     DisplayInfo,
-    layout::{Layout, OwnerLayoutPreferences},
+    layout::{Layout, OwnerLayoutPreferences, ScreenId},
 };
-use oink_foundation::{DeviceId, GroupId, session::Boot, snapshot::Snapshot};
+use oink_foundation::{DeviceId, GroupId, Rect, session::Boot, snapshot::Snapshot};
 use oink_network::link::{ConfigPort, LinkLayer};
 use oink_protocol::v1::{self, dto};
 use oink_routing::TopologyLayout;
@@ -221,6 +221,16 @@ pub fn reset_group_state(
         group_store::StoredGroupState::new(identity.id(), state.wire().clone()).map_err(std::io::Error::other)?;
     group_store::save(&path, &stored).map_err(std::io::Error::other)
 }
+/// A local-only receipt, never serialized into visibility or profile data.
+#[derive(Debug, PartialEq)]
+pub(crate) struct DisplayDock {
+    pub source: ScreenId,
+    pub target: ScreenId,
+    pub boot: Boot,
+    /// Original target in source desktop points, not rounded canvas units.
+    pub viewer: Rect,
+}
+
 #[derive(Clone, Debug)]
 pub struct ConfigModule {
     shared: Arc<runtime::Shared>,
@@ -249,6 +259,23 @@ impl ConfigModule {
                 break;
             }
         }
+    }
+    pub(crate) fn display_dock(&self) -> Option<Arc<DisplayDock>> {
+        crate::node::lock(&self.shared.display_dock).clone()
+    }
+    pub(crate) fn bind_display_dock(&self, dock: &Arc<DisplayDock>) -> bool {
+        let mut slot = crate::node::lock(&self.shared.display_dock);
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(dock.clone());
+        true
+    }
+    pub(crate) fn release_display_dock(&self, dock: &Arc<DisplayDock>) {
+        crate::node::lock(&self.shared.display_dock).take_if(|current| Arc::ptr_eq(current, dock));
+    }
+    pub(crate) fn extension_hidden(&self, key: String) -> ApiResult<bool> {
+        self.call(move |owner| owner.extension_hidden(&key))
     }
     pub(crate) fn display_members_current(&self) -> bool {
         self.shared.retired_display_members.load().is_empty()
@@ -289,6 +316,19 @@ impl ConfigModule {
     }
     pub fn subscribe(&self) -> ConfigChanges {
         self.shared.subscribe()
+    }
+    pub(crate) fn display_workspace_boot(&self, peer: DeviceId) -> Option<Boot> {
+        use oink_foundation::window_share::{DISPLAY_CAPABILITY, DISPLAY_KEY_CAPABILITY, WORKSPACE_CAPABILITY};
+        use oink_network::link::{LinkPath, LinkState};
+        let links = self.links.links();
+        let link = links.by_peer(peer)?;
+        (link.state == LinkState::Ready
+            && link.path == LinkPath::Direct
+            && link.peer_boot.device_id == peer
+            && [DISPLAY_CAPABILITY, DISPLAY_KEY_CAPABILITY, WORKSPACE_CAPABILITY]
+                .into_iter()
+                .all(|c| link.agreement.contains(c)))
+        .then_some(link.peer_boot)
     }
     pub fn peer_boot(&self, device: DeviceId) -> Option<Boot> {
         self.links
@@ -383,8 +423,12 @@ impl ConfigModule {
     ) -> ApiResult<u64> {
         self.call(move |owner| owner.publish_input(mouse, keyboard, faults, options, game, accessibility_granted))
     }
-    pub(crate) fn publish_native_arrangement(&self, token: String) -> ApiResult<u64> {
-        self.call(move |owner| owner.publish_native_arrangement(token))
+    pub(crate) fn publish_native_arrangement(&self, token: String, single: Option<(String, Rect)>) -> ApiResult<u64> {
+        self.call(move |owner| owner.publish_native_arrangement(token, single))
+    }
+    #[cfg(windows)]
+    pub(crate) fn invalidate_native_display(&self) -> ApiResult<()> {
+        self.call(|owner| owner.invalidate_native_display())
     }
     pub(crate) fn fence_arrangement_result(
         &self,
@@ -415,7 +459,8 @@ impl ConfigModule {
         })
     }
     pub(crate) fn initialize_displays(&self, displays: Vec<DisplayInfo>) -> ApiResult<()> {
-        self.call(move |owner| owner.displays_changed(displays))
+        let dock = self.display_dock();
+        self.call(move |owner| owner.displays_after_arrangement(displays, &[], dock))
     }
     #[cfg(windows)]
     pub(crate) fn windows_arrangement_observed(
@@ -423,11 +468,14 @@ impl ConfigModule {
         displays: Vec<DisplayInfo>,
         origins: Vec<oink_display::arrangement::NativeOrigin>,
     ) -> ApiResult<()> {
-        self.call(move |owner| owner.displays_after_arrangement(displays, &origins))
+        self.call(move |owner| owner.displays_after_arrangement(displays, &origins, None))
     }
     pub fn local_displays_changed(&self, displays: Vec<DisplayInfo>) {
+        // Capture under the observation gate. A queued enumeration can outlive
+        // its screen, or even run after a rapid reopen with the same UUID.
+        let dock = self.display_dock();
         self.send(move |owner| {
-            let _ = owner.displays_changed(displays);
+            let _ = owner.displays_after_arrangement(displays, &[], dock);
         });
     }
     pub fn edit_layout(&self, edit: Box<dyn FnOnce(&mut Layout) + Send>, source: dto::LayoutSource) -> ApiResult<()> {

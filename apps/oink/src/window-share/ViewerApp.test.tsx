@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ViewerApp } from './ViewerApp';
 import type { NativeStatus, WindowSession } from './types';
+import type { ResolutionRequest } from './api';
 
 const native = vi.hoisted(() => ({
   attach: vi.fn(), answer: vi.fn(), bounds: vi.fn(), stop: vi.fn(), fullscreen: vi.fn(), stats: vi.fn(),
@@ -11,6 +12,8 @@ const native = vi.hoisted(() => ({
   session: null as null | ((event: { payload: WindowSession }) => void),
   picture: null as null | ((event: { payload: NativeStatus }) => void),
   toolbar: null as null | ((event: { payload: boolean }) => void),
+  resolution: null as null | ((event: { payload: ResolutionRequest }) => void),
+  rate: null as null | ((event: { payload: [number, number] }) => void),
 }));
 vi.mock('./api', () => ({ viewer: native }));
 vi.mock('../api/client', () => ({ shell: { ready: native.ready, close: native.close } }));
@@ -20,6 +23,8 @@ vi.mock('@tauri-apps/api/webviewWindow', () => ({
     if (name === 'viewer-session') native.session = callback as (event: { payload: WindowSession }) => void;
     if (name === 'viewer-native') native.picture = callback as (event: { payload: NativeStatus }) => void;
     if (name === 'viewer-toolbar') native.toolbar = callback as (event: { payload: boolean }) => void;
+    if (name === 'viewer-resolution') native.resolution = callback as (event: { payload: ResolutionRequest }) => void;
+    if (name === 'viewer-rate') native.rate = callback as (event: { payload: [number, number] }) => void;
     return native.unlisten;
   } }),
 }));
@@ -27,12 +32,6 @@ vi.mock('oink-ui', () => ({
   OinkProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
   Button: ({ children, onClick }: { children: ReactNode; onClick: () => void }) =>
     <button onClick={onClick}>{children}</button>,
-  Segmented: ({ options, value, onChange, disabled, 'aria-label': label }: {
-    options: { value: string; label: ReactNode }[]; value: string; onChange: (value: string) => void;
-    disabled?: boolean; 'aria-label'?: string;
-  }) => <div role="radiogroup" aria-label={label}>{options.map(option =>
-    <button key={option.value} role="radio" aria-checked={option.value === value} disabled={disabled}
-      onClick={() => onChange(option.value)}>{option.label}</button>)}</div>,
 }));
 
 class Peer extends EventTarget {
@@ -64,6 +63,10 @@ beforeEach(() => {
   native.session = null;
   native.picture = null;
   native.toolbar = null;
+  native.resolution = null;
+  native.rate = null;
+  localStorage.clear();
+  vi.stubGlobal('__OINK_WINDOW_GENERATION__', 7);
   sequence = 0;
   native.attach.mockResolvedValue({ session: session(), language: 'en' });
   native.answer.mockImplementation(async () => {
@@ -132,7 +135,7 @@ it('can receive and play video after the answer acknowledgement removes the offe
   expect(element.srcObject).toBeNull();
 });
 
-it('replaces the receiver only for a new session and waits for that session to provide its own offer', async () => {
+it('does not start another desktop when a stale offer targets this viewer', async () => {
   native.answer.mockResolvedValue(undefined);
   const view = await openViewer();
   const first = Peer.instances[0];
@@ -145,15 +148,14 @@ it('replaces the receiver only for a new session and waits for that session to p
 
   const next = session('c'.repeat(32), null);
   await publishSession(next);
-  expect(first.close).toHaveBeenCalledOnce();
-  expect(Peer.instances).toHaveLength(1);
-  expect(element.srcObject).toBeNull();
-  expect(view.container.querySelector('.window-viewer__status')).not.toBeNull();
   await publishSession({ ...next, offer_sdp: 'next-session-offer' });
-  expect(Peer.instances).toHaveLength(2);
-  expect(Peer.instances[1].setRemoteDescription).toHaveBeenCalledExactlyOnceWith({ type: 'offer', sdp: 'next-session-offer' });
+  await publishSession({ ...session(), peer: 'd'.repeat(64), state: 'closed' });
+  expect(first.close).not.toHaveBeenCalled();
+  expect(Peer.instances).toHaveLength(1);
+  expect(native.answer).toHaveBeenCalledOnce();
+  expect(view.container.querySelector('.window-viewer__status')).toBeNull();
   view.unmount();
-  expect(Peer.instances[1].close).toHaveBeenCalledOnce();
+  expect(first.close).toHaveBeenCalledOnce();
 });
 
 it.each(['closed', 'failed'] as const)('closes the receiver and its deadline when the session becomes %s', async state => {
@@ -167,7 +169,7 @@ it.each(['closed', 'failed'] as const)('closes the receiver and its deadline whe
   expect(native.stop).not.toHaveBeenCalled();
 });
 
-it.each([true, false])('uses an attach offer only when the newer pending session has the same identity (%s)', async sameSession => {
+it.each([true, false])('keeps the attach offer and ignores pending sessions from another viewer (%s)', async sameSession => {
   let attached!: (value: { session: WindowSession; language: string }) => void;
   native.attach.mockReturnValue(new Promise(resolve => { attached = resolve; }));
   native.answer.mockResolvedValue(undefined);
@@ -176,10 +178,8 @@ it.each([true, false])('uses an attach offer only when the newer pending session
   await publishSession({ ...pending, state: 'ready' });
   expect(Peer.instances).toHaveLength(0);
   await act(async () => { attached({ session: session(), language: 'en' }); });
-  expect(Peer.instances).toHaveLength(sameSession ? 1 : 0);
-  if (sameSession) {
-    expect(Peer.instances[0].setRemoteDescription).toHaveBeenCalledExactlyOnceWith({ type: 'offer', sdp: 'source-offer' });
-  }
+  expect(Peer.instances).toHaveLength(1);
+  expect(Peer.instances[0].setRemoteDescription).toHaveBeenCalledExactlyOnceWith({ type: 'offer', sdp: 'source-offer' });
 });
 
 it('reports the whole stage so the Mac extended display can match the picture area', async () => {
@@ -288,7 +288,13 @@ it('starts fixed at 1200p and follows the window only after the viewer opts in',
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 1600, height: 856 } as DOMRect);
   const view = await openViewer();
   const transport = () => native.bounds.mock.calls.at(-1)?.[0].transport;
-  expect(view.getByRole('radio', { name: 'Fixed 1200p' }).getAttribute('aria-checked')).toBe('true');
+  const select = view.getByRole('combobox') as HTMLSelectElement;
+  expect(select.value).toBe('fixed_1200p');
+  expect(Array.from(select.options, option => [option.value, option.label])).toEqual([
+    ['fixed_800p', '1280 × 800 · 30 fps'], ['fixed_1000p', '1600 × 1000 · 30 fps'],
+    ['fixed_1200p', '1920 × 1200 · 30 fps'], ['fixed_1600p', '2560 × 1600 · HiDPI · 30 fps'],
+    ['fixed_1800p', '2880 × 1800 · HiDPI · 30 fps'], ['follow', 'Follow window · ≤ 60 fps'],
+  ]);
   expect(transport()).toBe('fixed_1200p');
   // Resizing the window and entering full screen keep the fixed stream.
   await act(async () => { window.dispatchEvent(new Event('resize')); });
@@ -299,13 +305,13 @@ it('starts fixed at 1200p and follows the window only after the viewer opts in',
   expect(transport()).toBe('fixed_1200p');
 
   fireEvent(window, new MouseEvent('pointermove', { clientY: window.innerHeight - 2 }));
-  await act(async () => { fireEvent.click(view.getByRole('radio', { name: 'Follow window' })); });
+  fireEvent.change(select, { target: { value: 'follow' } });
   expect(transport()).toBe('follow');
-  await act(async () => { fireEvent.click(view.getByRole('radio', { name: 'Fixed 1200p' })); });
+  fireEvent.change(select, { target: { value: 'fixed_1200p' } });
   expect(transport()).toBe('fixed_1200p');
 
   await publishSession({ ...session(), state: 'closed', offer_sdp: null });
-  expect((view.getByRole('radio', { name: 'Fixed 1200p' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(select.disabled).toBe(true);
 });
 
 it('names the Mac whose extended display it shows and stops the whole display', async () => {
@@ -324,11 +330,109 @@ it('shows one window from an older Mac without offering a size it would reject',
   });
   const view = await openViewer();
   expect(view.getByText('Editor')).toBeTruthy();
-  expect(view.queryByRole('radio', { name: 'Fixed 1200p' })).toBeNull();
+  expect(view.queryByRole('combobox')).toBeNull();
   expect(view.getByText('Stop sharing window')).toBeTruthy();
 });
 
 const waiting: NativeStatus = { sequence: 0, playing: false, presented_revision: 0, error: null };
+
+const workspace = { visible: true, resolution: 'fixed_1200p' as const, docked_to: null };
+const request: ResolutionRequest = { session_id: session().id, generation: 7, epoch: 3, resolution: 'fixed_1800p' };
+
+it('waits for attachment, remembers only explicit choices per Mac and preserves them across minimize', async () => {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 1280, height: 720 } as DOMRect);
+  const write = vi.spyOn(Storage.prototype, 'setItem');
+  const current = { ...session(), workspace, state: 'ready' as const };
+  native.attach.mockResolvedValue({ session: current, language: 'en', native: waiting, control_epoch: 2 });
+  const first = await openViewer();
+  expect(write).not.toHaveBeenCalled();
+  fireEvent.change(first.getByRole('combobox'), { target: { value: 'fixed_1600p' } });
+  expect(write).toHaveBeenCalledTimes(1);
+  await publishSession({ ...current, workspace: { ...workspace, visible: false } });
+  await publishSession(current);
+  expect((first.getByRole('combobox') as HTMLSelectElement).value).toBe('fixed_1600p');
+  first.unmount();
+  native.bounds.mockClear();
+  const second = await openViewer();
+  expect(native.bounds.mock.calls[0][0]).toMatchObject({ transport: 'fixed_1600p', control_epoch: 2 });
+  second.unmount();
+  native.attach.mockResolvedValue({ session: { ...current, peer: 'e'.repeat(64) }, language: 'en', native: waiting });
+  const other = await openViewer();
+  expect((other.getByRole('combobox') as HTMLSelectElement).value).toBe('fixed_1200p');
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it('lets a legacy display change size locally without accepting remote controls or requiring storage', async () => {
+  vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new DOMException('Blocked', 'SecurityError'); });
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('Blocked', 'SecurityError'); });
+  const view = await openViewer();
+  const select = view.getByRole('combobox') as HTMLSelectElement;
+  expect(select.value).toBe('fixed_1200p');
+  fireEvent.change(select, { target: { value: 'fixed_800p' } });
+  act(() => native.resolution?.({ payload: request }));
+  expect(select.value).toBe('fixed_800p');
+  expect(native.answer).toHaveBeenCalledOnce();
+});
+
+it.each([true, false])('applies an early source request once, ignoring old epochs, generations and ended sessions (%s)', async early => {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 1280, height: 720 } as DOMRect);
+  const current = { ...session(), workspace, state: 'ready' as const };
+  const write = vi.spyOn(Storage.prototype, 'setItem');
+  native.attach.mockImplementationOnce(async () => {
+    native.session?.({ payload: current });
+    if (early) native.resolution?.({ payload: request });
+    return { session: current, language: 'en', native: waiting,
+      control_epoch: early ? 2 : 3, resolution_request: early ? null : request };
+  });
+  const view = await openViewer();
+  expect(native.bounds.mock.calls[0][0]).toMatchObject({ transport: 'fixed_1800p', control_epoch: 3 });
+  const select = view.getByRole('combobox') as HTMLSelectElement;
+  expect(select.value).toBe('fixed_1800p');
+  fireEvent.change(select, { target: { value: 'follow' } });
+  for (const stale of [request, { ...request, epoch: 2 }, { ...request, epoch: 4, generation: 6 },
+    { ...request, epoch: 5, session_id: 'd'.repeat(32) }]) {
+    act(() => native.resolution?.({ payload: stale }));
+  }
+  expect(select.value).toBe('follow');
+  act(() => native.resolution?.({ payload: { ...request, epoch: 6, resolution: 'fixed_800p' } }));
+  expect(select.value).toBe('fixed_800p');
+  expect(native.bounds.mock.calls.at(-1)?.[0]).toMatchObject({ transport: 'fixed_800p', control_epoch: 6 });
+  await publishSession({ ...current, state: 'closed' });
+  act(() => native.resolution?.({ payload: { ...request, epoch: 7 } }));
+  expect(write).toHaveBeenCalledTimes(3);
+  expect(write.mock.calls.at(-1)?.[1]).toBe('fixed_800p');
+});
+
+it('keeps focused full-screen controls open while the pointer or a native popup moves above the edge', async () => {
+  const view = await openViewer();
+  await act(async () => fireEvent.click(view.getByText('Full screen')));
+  fireEvent(window, new MouseEvent('pointermove', { clientY: window.innerHeight - 22 }));
+  const select = view.getByRole('combobox');
+  act(() => select.focus());
+  fireEvent(window, new MouseEvent('pointermove', { clientY: window.innerHeight - 250 }));
+  act(() => native.toolbar?.({ payload: false }));
+  expect(view.getByRole('combobox')).toBe(select);
+  fireEvent.change(select, { target: { value: 'fixed_1000p' } });
+  expect(view.getByRole('combobox')).toBe(select);
+  fireEvent.keyDown(select, { key: 'Escape' });
+  expect(view.queryByRole('combobox')).toBeNull();
+  fireEvent.keyDown(window, { key: 'Tab' });
+  expect(document.activeElement).toBe(select);
+  expect(native.fullscreen).toHaveBeenCalledOnce();
+});
+
+it.each(['native', 'page'])('excludes the minimized wait for the first picture on the %s receiver', async receiver => {
+  const current = { ...session(), workspace, state: 'ready' as const };
+  native.answer.mockResolvedValue(undefined);
+  native.attach.mockResolvedValue({ session: current, language: 'en', native: receiver === 'native' ? waiting : null });
+  await openViewer();
+  await publishSession({ ...current, workspace: { ...workspace, visible: false } });
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(native.stop).not.toHaveBeenCalled();
+  await publishSession(current);
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+  expect(native.stop).toHaveBeenCalledExactlyOnceWith(false);
+});
 let sequence = 0;
 /** Publishes a native status as the next change, or with an explicit sequence. */
 async function publishPicture(status: Omit<NativeStatus, 'sequence'> & { sequence?: number }) {
@@ -356,11 +460,15 @@ it('leaves a natively presented stream to the window: no page receiver, no secon
     media_ready: true, geometry_revision: 1, rect: { x: 0, y: 0, width: 800, height: 600 },
   });
   expect(view.getByText('800 × 600')).toBeTruthy();
+  act(() => native.rate?.({ payload: [1, 28] }));
+  expect(view.getByText('28 fps')).toBeTruthy();
   // The source resized: the picture of the previous geometry no longer admits input.
   const resized = { ...session().geometry, revision: 2, width: 1600, height: 900, rtp_timestamp: 9000 };
   await publishSession({ ...session(), state: 'ready', offer_sdp: null, geometry: resized });
   expect(native.bounds.mock.calls.at(-1)?.[0]).toMatchObject({ media_ready: false, geometry_revision: 2 });
   await publishPicture({ playing: true, presented_revision: 2, error: null });
+  act(() => native.rate?.({ payload: [1, 28] }));
+  expect(view.queryByText('28 fps')).toBeNull();
   expect(native.bounds.mock.calls.at(-1)?.[0]).toMatchObject({ media_ready: true, geometry_revision: 2 });
   await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
   expect(native.stop).not.toHaveBeenCalled();

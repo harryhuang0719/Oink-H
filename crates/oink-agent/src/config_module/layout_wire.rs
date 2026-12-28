@@ -375,6 +375,18 @@ pub fn sync_local_displays(
     detached: &super::detached::DetachedScreens,
     now_ms: u64,
 ) -> v1::Result<DisplaySync> {
+    sync_observed_displays(current, device, members, displays, detached, now_ms, None)
+}
+
+pub(super) fn sync_observed_displays(
+    current: &dto::LayoutValue,
+    device: DeviceId,
+    members: &[DeviceId],
+    displays: &[oink_display::DisplayInfo],
+    detached: &super::detached::DetachedScreens,
+    now_ms: u64,
+    dock: Option<&super::DisplayDock>,
+) -> v1::Result<DisplaySync> {
     validate(current)?;
     let mut groups = current.devices()?.0;
     let index = groups
@@ -420,6 +432,24 @@ pub fn sync_local_displays(
         history.restored_origin = memory.observe_frame(device, origin, scale, &before, displays);
     } else {
         memory.frame = None;
+    }
+    // Only the verified native extension can occupy its viewer's area.
+    // Remove that obstacle from this calculation, not from the retained
+    // register, its visibility metadata, or either owner's display facts.
+    if let Some(dock) = dock
+        && members.len() == 2
+        && dock.source.device == device
+        && dock.target.device != device
+        && displays
+            .iter()
+            .any(|d| d.key == dock.source.display && d.is_virtual && !d.is_primary)
+        && expanded.screen(&dock.target).is_some()
+        && expanded
+            .screens
+            .iter()
+            .all(|s| s.id.device != dock.target.device || s.id == dock.target)
+    {
+        expanded.screens.retain(|s| s.id != dock.target);
     }
     let origin = expanded.sync_device_with_history(device, displays, &history);
     if let Some(frame) = &mut memory.frame {
@@ -737,6 +767,114 @@ mod tests {
             is_virtual: false,
         }
     }
+    #[test]
+    fn dock_publication_never_translates_the_viewer_or_the_mac_and_does_not_persist_a_mask() {
+        use crate::config_module::DisplayDock;
+        use oink_foundation::session::Boot;
+        let mac = DeviceId([1; 32]);
+        let win = DeviceId([2; 32]);
+        let members = [mac, win];
+        let mut main = display("a", 0., 0.);
+        main.bounds = Rect::new(0., 0., 1728., 1117.);
+        let mut top = display("top", -192., -1080.);
+        top.bounds = Rect::new(-192., -1080., 1920., 1080.);
+        let mut portrait = display("portrait", 1728., -803.);
+        portrait.bounds = Rect::new(1728., -803., 1080., 1920.);
+        let physical = vec![main, top, portrait];
+        let mut viewer = display("windows", 0., 0.);
+        viewer.bounds = Rect::new(0., 0., 2880., 1800.);
+        viewer.is_primary = true;
+        let mut layout = Layout::auto(&[(mac, physical.clone()), (win, vec![viewer])]);
+        let scale = 0.5018144325252422 / 1728.;
+        let origin = Point::new(0.19628255740738265, -1.1102230246251565e-16);
+        layout.place_device(mac, origin, scale, true);
+        layout.place_device(
+            win,
+            Point::new(origin.x - 1667.83 * scale, origin.y),
+            1667.83 * scale / 2880.,
+            true,
+        );
+        let original = to_wire(&layout, dto::LayoutSource::Manual).unwrap();
+        let group = |wire: &dto::LayoutValue, device| {
+            wire.devices()
+                .unwrap()
+                .0
+                .into_iter()
+                .find(|g| native_device(&g.device().unwrap()) == Ok(device))
+                .unwrap()
+        };
+        let binding = DisplayDock {
+            source: ScreenId::new(mac, "extension"),
+            target: ScreenId::new(win, "windows"),
+            boot: Boot {
+                device_id: win,
+                nonce: [9; 16],
+            },
+            viewer: Rect::new(-1667.83, 0., 1667.83, 1042.39375),
+        };
+        let mut current = original.clone();
+        let mut memory = super::super::detached::DetachedScreens::default();
+        for w in [1920., 1280., 1440., 0., 1920., 0.] {
+            let mut actual = physical.clone();
+            if w > 0. {
+                let mut extension = display("extension", -w, 0.);
+                extension.bounds = Rect::new(-w, 0., w, w * 0.625);
+                extension.is_virtual = true;
+                actual.push(extension);
+            }
+            let update = sync_observed_displays(
+                &current,
+                mac,
+                &members,
+                &actual,
+                &memory,
+                1,
+                (w > 0.).then_some(&binding),
+            )
+            .unwrap();
+            assert_eq!(group(&update.layout, win), group(&original, win));
+            let ours = group(&update.layout, mac);
+            assert_eq!(ours.origin().unwrap(), group(&original, mac).origin().unwrap());
+            assert_eq!(ours.scale().unwrap(), group(&original, mac).scale().unwrap());
+            let expanded = from_wire(&update.layout).unwrap();
+            assert!(expanded.screens.iter().all(|s| !s.screen_hidden && !s.device_hidden));
+            for native in actual {
+                assert_eq!(
+                    expanded.screen(&ScreenId::new(mac, native.key)).unwrap().local,
+                    native.bounds
+                );
+            }
+            assert_eq!(expanded.screen(&binding.source).is_some(), w > 0.);
+            current = update.layout;
+            memory = update.detached;
+            let ids = current
+                .screens()
+                .unwrap()
+                .0
+                .iter()
+                .map(|s| s.id().unwrap())
+                .collect::<Vec<_>>();
+            memory.applied(&ids);
+        }
+
+        // The same stable UUID with no live binding is an ordinary obstacle
+        // again, as is a stale receipt for a replaced viewer or a real panel.
+        let mut actual = physical;
+        let mut extension = display("extension", -1200., 0.);
+        extension.is_virtual = true;
+        actual.push(extension);
+        let mut stale = binding;
+        stale.target.display = "retired".into();
+        for receipt in [None, Some(&stale)] {
+            let separate = sync_observed_displays(&current, mac, &members, &actual, &memory, 2, receipt).unwrap();
+            assert!(from_wire(&separate.layout).unwrap().overlaps().is_empty());
+        }
+        stale.target.display = "windows".into();
+        actual.last_mut().unwrap().is_virtual = false;
+        let separate = sync_observed_displays(&current, mac, &members, &actual, &memory, 2, Some(&stale)).unwrap();
+        assert!(from_wire(&separate.layout).unwrap().overlaps().is_empty());
+    }
+
     fn fixture() -> (DeviceId, dto::LayoutValue) {
         let device = DeviceId([11; 32]);
         let mut layout = Layout::auto(&[(device, vec![display("a", 0.0, 0.0), display("b", -1000.0, 100.0)])]);

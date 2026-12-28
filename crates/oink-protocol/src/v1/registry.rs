@@ -141,6 +141,7 @@ pub const CAPABILITIES: &[&str] = &[
     "oink.display-refresh/1",
     "meldow.display-key/1",
     "meldow.display-request/1",
+    "oink.display-workspace/1",
 ];
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Stream {

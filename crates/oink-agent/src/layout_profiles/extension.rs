@@ -66,6 +66,18 @@ impl Binding {
 }
 
 impl Node {
+    /// A shared slot presents a single physical destination. Never let an
+    /// automatic compact, a stale preview or an old undo commit the temporary
+    /// overlap. The source registration spans native open through teardown.
+    pub(super) fn display_position_locked(&self) -> bool {
+        #[cfg(test)]
+        if let Some(view) = crate::node::lock(&self.inner.profiles.extension_fixture).as_ref() {
+            return view.state == WindowState::Ready && view.workspace.as_ref().is_some_and(|w| w.docked_to.is_some());
+        }
+        self.inner.window_share.get().is_some_and(|h| h.docked())
+            || self.link_config().is_ok_and(|config| config.display_dock().is_some())
+    }
+
     /// Manual drags and undo/redo already autosave the source's native origin.
     /// This is only a preferred location, never a saved permission or a layout
     /// to replay over the current physical screens after a reconnect.

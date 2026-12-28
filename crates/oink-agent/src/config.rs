@@ -1293,6 +1293,7 @@ mod tests {
                     crate::api::HotkeyAction::ToggleMicrophoneMute
                         | crate::api::HotkeyAction::OpenWindow
                         | crate::api::HotkeyAction::MovePointerNext
+                        | crate::api::HotkeyAction::ToggleDisplayDesktop
                 )
         }));
         assert!(s.show_status_icon);

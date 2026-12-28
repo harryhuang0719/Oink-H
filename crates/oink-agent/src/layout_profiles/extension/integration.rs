@@ -38,6 +38,7 @@ fn session(peer: DeviceId, direction: WindowDirection) -> WindowSession {
         error: None,
         display: true,
         source_display_key: Some(EXTENDED.into()),
+        workspace: None,
     }
 }
 
@@ -339,6 +340,7 @@ fn extension_owner_rechecks_peer_scope_and_revocation_before_native_io() {
             ("viewer-reusing-owner", true, false, false),
             ("stopped", false, true, false),
             ("smuggled-visibility", false, false, true),
+            ("docked-after-preview", false, false, false),
         ] {
             let bits = if patch {
                 vec![Disabled {
@@ -358,7 +360,20 @@ fn extension_owner_rechecks_peer_scope_and_revocation_before_native_io() {
             if revoked {
                 live.source_display_key = None;
             }
+            if id == "docked-after-preview" {
+                live.workspace = Some(oink_foundation::window_share::DisplayWorkspace {
+                    visible: false,
+                    docked_to: Some("windows-panel".into()),
+                    ..Default::default()
+                });
+            }
             install_fixture(&owner, Some(live));
+            if id == "docked-after-preview" {
+                let locked = query(&owner).await;
+                assert!(locked.devices.iter().all(|d| d.editable_extension.is_none()));
+                let rejected: serde_json::Value = call(&owner, move_request(&locked, screen(&owner))).await;
+                assert_eq!(rejected["error"]["code"], "busy");
+            }
             let n = owner.clone();
             let peer = if pretending_viewer { viewer.id() } else { owner.id() };
             let reply = tokio::task::spawn_blocking(move || n.owner_arrangement(peer.into(), request))

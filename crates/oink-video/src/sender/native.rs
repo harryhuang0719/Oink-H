@@ -509,6 +509,18 @@ impl Sender {
         lock(&self.capture).as_ref()?.confirmed_bounds()
     }
 
+    /// Keep the peer connection, geometry and screen alive when the window
+    /// is minimized. Do not send an old prediction chain on restoration.
+    pub fn set_viewer_visible(&self, visible: bool) -> Result<()> {
+        self.state.check_open()?;
+        if self.frames.set_viewer_visible(visible)
+            && let Some(capture) = lock(&self.capture).as_ref()
+        {
+            capture.set_viewer_visible(visible);
+        }
+        Ok(())
+    }
+
     /// The viewer's rate ceiling, already fitted to the video dimensions.
     /// Repeated viewport reports must not undo a pressure-induced reduction.
     pub fn set_frame_rate(&self, fps: u32) -> Result<()> {
@@ -903,6 +915,10 @@ impl CursorLink {
                     _ => {}
                 },
                 _ = ticker.tick() => {
+                    if frames.hidden.load(Ordering::Acquire) {
+                        last_progress = Instant::now();
+                        continue;
+                    }
                     let geometry = *self.source.rect.borrow_and_update();
                     let Some(sample) = self.source.sample(geometry).await else { break };
                     match latest.send(self.channel.as_ref(), geometry.revision, sample).await {
@@ -1323,6 +1339,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Default)]
 struct FrameQueue {
     state: Mutex<Frames>,
+    hidden: AtomicBool,
     cadence: Mutex<FrameRate>,
     pacing_update: AtomicU64,
     changed: Notify,
@@ -1381,6 +1398,19 @@ impl Frames {
 }
 
 impl FrameQueue {
+    fn set_viewer_visible(&self, visible: bool) -> bool {
+        let mut state = lock(&self.state);
+        if self.hidden.swap(!visible, Ordering::AcqRel) != visible {
+            return false;
+        }
+        self.invalidate(&mut state);
+        drop(state);
+        if visible {
+            self.changed.notify_one();
+        }
+        true
+    }
+
     fn push(&self, frame: EncodedFrame) -> std::result::Result<(), String> {
         if frame.data.is_empty() || frame.data.len() > MAX_ACCESS_UNIT_BYTES || !frame.geometry.valid() {
             return Err("invalid window video frame".into());
@@ -1390,7 +1420,7 @@ impl FrameQueue {
         }
         let idr = contains_idr(&frame.data);
         let mut state = lock(&self.state);
-        if state.closed {
+        if state.closed || self.hidden.load(Ordering::Acquire) {
             return Ok(());
         }
         if state.frames.len() == FRAME_QUEUE_LIMIT {
@@ -1439,6 +1469,9 @@ impl FrameQueue {
 
     fn take_keyframe_request(&self) -> bool {
         let mut state = lock(&self.state);
+        if self.hidden.load(Ordering::Acquire) {
+            return false;
+        }
         match state.chain {
             Chain::Ready => return false,
             Chain::Requested(at) if at.elapsed() < IDR_RETRY => return false,
@@ -1747,6 +1780,12 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
             _ = tokio::time::sleep(FEEDBACK_WINDOW) => {}
         }
         let current = (Instant::now(), counters(&state, &capture, &frames));
+        if frames.hidden.load(Ordering::Acquire) {
+            previous = current;
+            recent = current;
+            geometry = None;
+            continue;
+        }
         let (width, height) = *lock(&state.size);
         let (last, b) = (recent.1, current.1);
         let interval = current.0.duration_since(recent.0);
@@ -2466,6 +2505,27 @@ mod tests {
                 rtp_timestamp: None,
             },
         }
+    }
+
+    #[test]
+    fn minimizing_drops_predictions_and_restoring_requires_one_new_decodable_chain() {
+        let queue = FrameQueue::default();
+        queue.push(frame(true)).unwrap();
+        queue.push(frame(false)).unwrap();
+        assert!(queue.set_viewer_visible(false));
+        queue.on_keyframe_request();
+        queue.push(frame(true)).unwrap();
+        assert!(!queue.take_keyframe_request());
+        assert!(queue.pop().is_none());
+        assert!(queue.set_viewer_visible(true));
+        assert!(queue.take_keyframe_request());
+        queue.push(frame(false)).unwrap();
+        assert!(queue.pop().is_none());
+        queue.push(frame(true)).unwrap();
+        assert!(!queue.set_viewer_visible(true));
+        assert!(queue.pop().unwrap().idr);
+        queue.push(frame(false)).unwrap();
+        assert!(!queue.pop().unwrap().idr);
     }
 
     #[test]

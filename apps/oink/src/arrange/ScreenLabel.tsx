@@ -18,7 +18,7 @@ export function moveTitle(screen: Screen) {
 export function ScreenLabel({ screen, resolution }: { screen: Screen; resolution: string }) {
   const { extension } = screen;
   return <span className="scr__label">
-    {screen.virtual && <span className="scr__kind" aria-hidden>
+    {(screen.virtual || extension) && <span className="scr__kind" aria-hidden>
       <svg viewBox="0 0 20 16" width="18" height="15" fill="none" stroke="currentColor"
         strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round">
         <rect x="1.5" y="1.5" width="13" height="10" rx="2"/>

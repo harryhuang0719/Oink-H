@@ -222,7 +222,9 @@ define_class!(
                     (config.settings.ui_language, config.settings.event_frequency)
                 };
                 let language = language.resolve(&system);
-                let model = crate::native_controls::model(&view, language, Some(rate));
+                let display = node.window_share_sessions().ok()
+                    .and_then(|sessions| sessions.first().and_then(crate::native_controls::DisplaySwitch::from_session));
+                let model = crate::native_controls::model(&view, language, Some(rate)).with_display(language, display.as_ref());
                 let links = node.links().ok().map(|layer| layer.links());
                 let now = crate::connection_quality::now_ms_at(Instant::now());
                 let lines = crate::native_controls::status_lines(&view, language, |peer| {

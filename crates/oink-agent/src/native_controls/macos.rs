@@ -5,7 +5,7 @@ use objc2_app_kit::{NSMenu, NSMenuItem};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 
 struct Actions {
-    ids: Vec<&'static str>,
+    ids: Vec<std::borrow::Cow<'static, str>>,
     invoke: Box<dyn Fn(&str)>,
 }
 define_class!(
@@ -55,7 +55,10 @@ impl Menu {
             .iter()
             .chain(model.groups.iter().flat_map(|g| &g.items))
             .chain(remaining)
-            .map(|i| i.id)
+            .map(|i| match &i.command {
+                Some(command) => std::borrow::Cow::Owned(command.clone()),
+                None => std::borrow::Cow::Borrowed(i.id),
+            })
             .collect();
         let target = Target::alloc(mtm).set_ivars(Actions {
             ids,

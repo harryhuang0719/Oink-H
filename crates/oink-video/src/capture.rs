@@ -197,6 +197,7 @@ mod platform {
             hot_y: *mut u16,
         ) -> bool;
         fn oink_video_keyframe(handle: *mut c_void);
+        fn oink_video_viewer_visible(handle: *mut c_void, visible: bool);
         fn oink_video_counters(handle: *mut c_void, out: *mut CaptureCounters);
         fn oink_video_stop(handle: *mut c_void);
         fn oink_video_free(value: *mut c_char);
@@ -253,6 +254,11 @@ mod platform {
             rect.valid().then_some(rect)
         }
 
+        pub(crate) fn set_viewer_visible(&self, visible: bool) {
+            // SAFETY: The handle is live and the serial capture queue retains
+            // the native owner until this transition has been consumed.
+            unsafe { oink_video_viewer_visible(self.native.as_ptr(), visible) };
+        }
         pub fn request_keyframe(&self) {
             // SAFETY: The native owner remains alive for the lifetime of self.
             unsafe { oink_video_keyframe(self.native.as_ptr()) };

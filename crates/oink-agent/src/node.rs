@@ -138,7 +138,7 @@ impl NodeOptions {
     }
 }
 pub(crate) struct Inner {
-    pub(crate) applied_hotkeys: Mutex<Option<Vec<crate::api::Hotkey>>>,
+    pub(crate) applied_hotkeys: Mutex<Option<crate::hotkeys::AppliedHotkeys>>,
     pub(crate) reports: crate::telemetry::Owner,
 
     pub(crate) update: Mutex<crate::update::Controller>,

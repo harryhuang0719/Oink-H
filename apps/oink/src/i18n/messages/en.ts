@@ -7,6 +7,12 @@ import type { Message } from '../catalog';
  */
 export const en = {
   // window-share/
+  '作为独立屏幕开启': "Open as a separate display",
+  '扩展屏正在使用 Windows 的位置。如需调整布局，请先停止扩展屏，再在 Mac 的设备菜单中选择“作为独立屏幕开启”。': "The extended display is using the Windows position. To move it, stop the session and choose “Open as a separate display” from the device menu on your Mac.",
+  '切换 Windows 桌面和扩展屏': "Switch between Windows and the extended display",
+  '扩展屏连接时，切到 Windows 桌面或返回扩展屏': "While connected, switch to the Windows desktop or return to the extended display",
+  '扩展屏 桌面 切换 Windows Mac': "extended display desktop switch Windows Mac",
+  '全屏时，将鼠标移到底部以显示控制栏': "In full screen, move the pointer to the bottom to show controls",
   '松开后贴到空闲边缘': "Release to snap to a free edge",
   '单独拖动扩展屏，松开时贴到空闲边缘。方向键移动，按住 Shift 微调。': "Drag the extended display on its own. Release to snap to a free edge. Use the arrow keys to move it and hold Shift for smaller steps.",
   'Mac 暂时没有响应，请稍后再共享': "The Mac is not responding right now. Try sharing again in a moment.",

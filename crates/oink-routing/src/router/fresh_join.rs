@@ -10,6 +10,7 @@ impl Router {
 
     /// Explicit group membership replacement (not transport reconnection).
     pub fn begin_group_join(&mut self) {
+        self.clear_window_share();
         self.local_click_cancel();
         self.local_click = Default::default();
         self.pending_focus_entry = None;

@@ -1,16 +1,18 @@
 //! Native shell controls resolve every click against current backend facts.
-use oink_agent::{config::UiLanguage, device_cards::DeviceCardsView};
+use oink_agent::{config::UiLanguage, device_cards::DeviceCardsView, native_controls::DisplaySwitch};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 #[derive(Default)]
 struct Snapshot {
     view: Option<DeviceCardsView>,
+    display: Option<DisplaySwitch>,
     language: UiLanguage,
     rate: Option<oink_agent::api::EventFrequency>,
     rendered: Option<oink_agent::native_controls::Model>,
 }
 static SNAPSHOT: Mutex<Snapshot> = Mutex::new(Snapshot {
     view: None,
+    display: None,
     language: UiLanguage::Auto,
     rate: None,
     rendered: None,
@@ -18,6 +20,16 @@ static SNAPSHOT: Mutex<Snapshot> = Mutex::new(Snapshot {
 
 pub fn cards(app: &AppHandle, view: &DeviceCardsView) {
     SNAPSHOT.lock().unwrap().view = Some(view.clone());
+    refresh(app);
+}
+pub fn display(app: &AppHandle, session: Option<&oink_foundation::window_share::WindowSession>) {
+    let display = session.and_then(DisplaySwitch::from_session);
+    let mut snapshot = SNAPSHOT.lock().unwrap();
+    if snapshot.display == display {
+        return;
+    }
+    snapshot.display = display;
+    drop(snapshot);
     refresh(app);
 }
 pub fn language(app: &AppHandle, language: UiLanguage) {
@@ -116,10 +128,14 @@ fn refresh(app: &AppHandle) {
     } else {
         snapshot.language
     };
-    let model = snapshot.view.as_ref().map_or_else(
-        || oink_agent::native_controls::disconnected_model(language),
-        |view| oink_agent::native_controls::model(view, language, snapshot.rate),
-    );
+    let model = snapshot
+        .view
+        .as_ref()
+        .map_or_else(
+            || oink_agent::native_controls::disconnected_model(language),
+            |view| oink_agent::native_controls::model(view, language, snapshot.rate),
+        )
+        .with_display(language, snapshot.display.as_ref());
     if snapshot.rendered.as_ref() == Some(&model) {
         return;
     }
@@ -161,7 +177,7 @@ fn windows_menu(app: &AppHandle, model: &oink_agent::native_controls::Model) -> 
     for item in &model.tasks {
         menu.append(&MenuItem::with_id(
             app,
-            format!("native-{}", item.id),
+            format!("native-{}", item.command()),
             &item.label,
             item.enabled,
             None::<&str>,

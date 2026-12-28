@@ -1,7 +1,8 @@
 import type { DisplayInfo, Layout, Placement } from '../api/types';
 import type { Screen } from './geometry';
 import type { Device } from '../devices/types';
-import { displayExtensions, type DisplaySessions } from './extensions';
+import { displayExtensions, type DisplayDock, type DisplaySessions } from './extensions';
+import { fixedResolutions } from '../window-share/extendScreen';
 
 // A fixed renderer scale keeps drag arithmetic precise; API values remain in the ratio plane.
 export const RENDER_SCALE = 4096;
@@ -79,6 +80,23 @@ export function presentScreens(
     return { ...screen, name: device?.name ?? screen.name, offline: device?.group === 'offline',
       paused: device?.paused, extension: extensions.get(screen) ?? undefined };
   });
+}
+
+/** View only. Never move or replace the viewer slot, even on minimize or
+ * HiDPI changes. The final close event can precede native screen removal. */
+export function projectDock(screens: Screen[], dock: DisplayDock | null, retiring?: string): Screen[] {
+  const sourceId = dock?.sourceTileId ?? retiring;
+  if (!sourceId) return screens;
+  const result = screens.filter(s => s.id !== sourceId || !s.virtual);
+  if (!dock?.workspace.visible) return result;
+  const index = result.findIndex(s => s.id === dock.target.id);
+  if (index < 0) return result;
+  const { resolution } = dock.workspace;
+  const pixels = resolution === 'follow' ? dock.geometry : fixedResolutions[resolution];
+  const source = screens.find(s => s.id === sourceId);
+  result[index] = { ...dock.target, extension: dock.extension, image: source?.image,
+    labelWidth: pixels?.width || source?.labelWidth, labelHeight: pixels?.height || source?.labelHeight };
+  return result;
 }
 
 export function hasScreenVisibility(screen: { visibility_pending?: boolean }, group?: Device['group']) {

@@ -152,6 +152,9 @@ impl ScrollActivity {
 }
 impl Router {
     pub fn set_window_share_surface(&mut self, peer: DeviceId, surface: WindowSurface) {
+        if !self.dock_accepts_surface(peer, &surface.session_id) {
+            return;
+        }
         if !surface.valid()
             || self.paused
             || self.fully_paused
@@ -159,7 +162,7 @@ impl Router {
             || peer == self.me()
             || !self.admitted_boots.contains_key(&peer)
         {
-            self.clear_window_share();
+            self.clear_window_input();
             return;
         }
         let same = self
@@ -202,6 +205,7 @@ impl Router {
     /// activating the exact source window. Repeated geometry updates retain seq.
     pub fn set_window_share_source(&mut self, session_id: String, peer: DeviceId, geometry: WindowGeometry) {
         if !oink_foundation::window_share::valid_session_id(&session_id)
+            || !self.dock_accepts_source(peer, &session_id)
             || !geometry.valid()
             || self.paused
             || self.fully_paused
@@ -274,6 +278,10 @@ impl Router {
         }
     }
     pub fn clear_window_share(&mut self) {
+        self.clear_window_input();
+        self.set_window_share_dock(None);
+    }
+    fn clear_window_input(&mut self) {
         self.retire_window_viewer();
         self.release_window_terminal_input();
         self.window_share.terminal = None;
@@ -388,6 +396,7 @@ impl Router {
     }
     fn window_viewer_ready(&self) -> bool {
         self.holder == self.me()
+            && self.dock_viewer_visible()
             && !self.paused
             && !self.fully_paused
             && !self.keyboard.session_locked
@@ -686,6 +695,7 @@ impl Router {
         if !ev.physical
             || self.cfg.os != Os::Windows
             || code != KeyCode::keyboard(0x41)
+            || !self.dock_viewer_visible()
             || !self
                 .window_share
                 .viewer
@@ -950,6 +960,7 @@ impl Router {
                     r.y + (v * r.height).min((r.height - 0.01).max(0.0)),
                 );
                 terminal.position = Some(p);
+                self.record_dock_pointer(p);
                 self.out.push(Output::Inject(InjectEvent::MoveTo { pos: p }));
             }
             WindowInputEvent::Key { code, pressed } => {
@@ -982,6 +993,7 @@ impl Router {
                     if !terminal.buttons.insert((origin, button)) {
                         return;
                     }
+                    self.record_dock_pointer(pos);
                     self.out.push(Output::Inject(InjectEvent::MoveTo { pos }));
                     let refs = self.button_refs.entry(button).or_default();
                     *refs += 1;
@@ -1117,6 +1129,7 @@ impl Router {
         }
     }
     pub(super) fn window_release_origin(&mut self, origin: DeviceId) {
+        self.retire_peer_dock(origin);
         if self.window_share.viewer.as_ref().is_some_and(|v| v.peer == origin) {
             self.retire_window_viewer();
         }
@@ -1151,6 +1164,7 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod dock;
     const MAC: DeviceId = DeviceId([1; 32]);
     const WIN: DeviceId = DeviceId([2; 32]);
     const SESSION: &str = "0123456789abcdef0123456789abcdef";

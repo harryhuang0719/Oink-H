@@ -9,6 +9,7 @@ mod request;
 mod screen;
 mod snapshot;
 pub(crate) mod wire;
+mod workspace;
 use crate::{
     api::{ApiError, ApiEvent, ApiResult},
     node::{Node, lock},
@@ -155,6 +156,7 @@ fn placeholder(peer: DeviceId, id: String, name: &str, direction: WindowDirectio
         error: None,
         display: true,
         source_display_key: None,
+        workspace: None,
     }
 }
 
@@ -166,7 +168,19 @@ enum Command {
     },
     Start {
         peer: DeviceId,
+        dock: bool,
         reply: Reply<WindowSession>,
+    },
+    Control {
+        id: String,
+        command: DisplayCommand,
+        reply: Reply<()>,
+    },
+    Report {
+        id: String,
+        visible: bool,
+        resolution: DisplayResolution,
+        reply: Reply<()>,
     },
     Answer {
         id: String,
@@ -228,11 +242,11 @@ impl Handle {
         lock(&self.peers).clone()
     }
     /// Opens an empty extended display shown on `peer`.
-    pub fn start(&self, peer: DeviceId) -> ApiResult<WindowSession> {
+    pub fn start(&self, peer: DeviceId, dock: bool) -> ApiResult<WindowSession> {
         if !self.display_peers().contains(&peer) {
             return Err(unsupported());
         }
-        self.request(|reply| Command::Start { peer, reply })
+        self.request(|reply| Command::Start { peer, dock, reply })
     }
     pub fn answer(&self, id: String, sdp: String) -> ApiResult<()> {
         if !valid_session_id(&id) || !wire::valid_sdp(&sdp) {
@@ -447,6 +461,7 @@ impl Session {
     ) -> [Option<WindowInput>; 2] {
         if self.view.direction != WindowDirection::Viewer
             || self.view.state != WindowState::Ready
+            || self.view.workspace.as_ref().is_some_and(|w| !w.visible)
             || self.view.peer != peer
             || self.view.id != input.session_id
             || self.view.geometry.revision != input.geometry_revision
@@ -522,6 +537,10 @@ impl Owner {
             return;
         };
         let session = lock(&self.handle.snapshot).publish(&session.view, session.viewer_initiated);
+        if let Some(dock) = workspace::dock(&session, self.node.id()) {
+            self.input(InputCommand::WindowShareDock(Some(dock)));
+        }
+        self.node.refresh_display_hotkey();
         self.node.emit(ApiEvent::WindowShare { session });
     }
     fn input(&self, command: InputCommand) {
@@ -552,6 +571,7 @@ impl Owner {
             "extended display session closed"
         );
         lock(&self.handle.snapshot).revoke(&session.view.id);
+        self.node.refresh_display_hotkey();
         session.view.source_display_key = None;
         session.drag.finish(Instant::now());
         if let Some(task) = session.preparing.take() {
@@ -560,6 +580,9 @@ impl Owner {
         self.input(InputCommand::WindowShareRelease {
             session_id: session.view.id.clone(),
         });
+        if session.view.workspace.take().is_some_and(|w| w.docked_to.is_some()) {
+            self.input(InputCommand::WindowShareDock(None));
+        }
         if notify {
             let _ = self.streams.send(
                 session.view.peer,
@@ -593,7 +616,7 @@ impl Owner {
             self.retired.pop_front();
         }
     }
-    async fn begin(&mut self, peer: DeviceId, request_id: Option<String>) -> ApiResult<WindowSession> {
+    async fn begin(&mut self, peer: DeviceId, request_id: Option<String>, dock: bool) -> ApiResult<WindowSession> {
         if !cfg!(target_os = "macos") || !self.node.inner.native_services {
             return Err(ApiError::Unsupported {
                 message: "Extended displays require a native macOS session".into(),
@@ -632,12 +655,14 @@ impl Owner {
             Some(id) => id,
             None => session_id()?,
         };
-        let view = placeholder(
+        let mut view = placeholder(
             peer,
             id.clone(),
             &self.node.device_name(self.node.id()),
             WindowDirection::Source,
         );
+        view.workspace = self.streams.workspace(peer).then(DisplayWorkspace::default);
+        let dock = dock && view.workspace.is_some();
         let (width, height) = (view.geometry.width, view.geometry.height);
         // A late callback from a retired capture cannot consume or overwrite
         // the next session's geometry or fault.
@@ -669,6 +694,7 @@ impl Owner {
             address: media_peer_address,
             viewer_initiated,
         };
+        self.input(InputCommand::WindowShareOpening);
         self.session = Some(Session::new(view.clone(), viewer_initiated));
         self.publish();
         let task = tokio::spawn(async move {
@@ -680,7 +706,7 @@ impl Owner {
                         request::verify_remote_source(&start.node, peer)?;
                     }
                     start.check()?;
-                    let (screen, rect) = ExtendedScreen::open(&start.node, peer, DEFAULT_SCREEN_POINTS)?;
+                    let (screen, rect) = ExtendedScreen::open(&start.node, peer, DEFAULT_SCREEN_POINTS, dock)?;
                     Ok::<_, String>((start, screen, rect))
                 })
                 .await
@@ -798,6 +824,9 @@ impl Owner {
         // the same revision may already have arrived from the sender.
         session.view.geometry = geometry;
         session.view.source_display_key = Some(source_display_key);
+        if let Some(workspace) = session.view.workspace.as_mut() {
+            workspace.docked_to = lock(&screen).docked_to().map(str::to_owned);
+        }
         session.view.source_window.rect = geometry.rect;
         if let Some(geometry) = latest
             && geometry_newer(session.view.geometry, geometry)
@@ -840,8 +869,19 @@ impl Owner {
                     self.close(None, true).await;
                 }
             }
-            Command::Start { peer, reply } => {
-                let result = self.begin(peer, None).await;
+            Command::Control { id, command, reply } => {
+                let _ = reply.send(self.control(id, command));
+            }
+            Command::Report {
+                id,
+                visible,
+                resolution,
+                reply,
+            } => {
+                let _ = reply.send(self.report(&id, visible, resolution));
+            }
+            Command::Start { peer, dock, reply } => {
+                let result = self.begin(peer, None, dock).await;
                 let started = result.is_ok();
                 if reply.send(result).is_err() && started {
                     self.close(None, true).await;
@@ -905,6 +945,7 @@ impl Owner {
                 let geometry = session.view.geometry;
                 if self.node.link_config().map(|g| g.applied().paused).unwrap_or(true)
                     || !self.send_geometry(peer, id, geometry)
+                    || !self.announce_dock()
                 {
                     self.close(Some("The paired connection is unavailable".into()), false)
                         .await;
@@ -913,15 +954,6 @@ impl Owner {
                 self.publish();
             }
             Command::Answer { id, sdp, reply } => {
-                if !self.session.as_ref().is_some_and(|s| {
-                    s.view.id == id
-                        && s.view.direction == WindowDirection::Viewer
-                        && !s.pending_offer()
-                        && s.view.state == WindowState::Connecting
-                }) {
-                    let _ = reply.send(Err(state_error("The viewer session is no longer waiting")));
-                    return;
-                }
                 let result = if let Some(session) = self.session.as_mut().filter(|s| {
                     s.view.id == id
                         && s.view.direction == WindowDirection::Viewer
@@ -936,12 +968,13 @@ impl Owner {
                         session.view.state = WindowState::Ready;
                         session.view.offer_sdp = None;
                         self.publish();
-                        Ok(())
+                        self.announce_viewer_state()
                     } else {
                         Err(unavailable("The paired connection is unavailable"))
                     }
                 } else {
-                    Err(state_error("The viewer session is no longer waiting"))
+                    let _ = reply.send(Err(state_error("The viewer session is no longer waiting")));
+                    return;
                 };
                 if result.is_err() {
                     self.close(Some("Video negotiation failed".into()), true).await;
@@ -963,6 +996,7 @@ impl Owner {
                     && session.view.id == surface.session_id
                     && session.view.direction == WindowDirection::Viewer
                     && session.view.state == WindowState::Ready
+                    && session.view.workspace.as_ref().is_none_or(|w| w.visible)
                     && surface.geometry_revision == session.view.geometry.revision
                 {
                     self.input(InputCommand::WindowShareSurface {
@@ -1004,6 +1038,7 @@ impl Owner {
                     && let Some(session) = self.session.as_mut()
                     && session.accept_requested_offer(peer, &id, window, geometry, sdp)
                 {
+                    self.input(InputCommand::WindowShareOpening);
                     self.publish();
                 }
                 return;
@@ -1029,7 +1064,9 @@ impl Owner {
                 error: None,
                 display: true,
                 source_display_key: None,
+                workspace: self.streams.workspace(peer).then(DisplayWorkspace::default),
             };
+            self.input(InputCommand::WindowShareOpening);
             self.session = Some(Session::new(view, false));
             self.publish();
             return;
@@ -1042,6 +1079,21 @@ impl Owner {
             return;
         }
         match action {
+            Action::Control { id, command } => self.receive_control(id, command),
+            Action::ViewerState {
+                id,
+                visible,
+                resolution,
+            } => {
+                if let Err(error) = self.receive_viewer_state(&id, visible, resolution) {
+                    self.close(Some(error), true).await;
+                }
+            }
+            Action::Dock { id, viewer_display } => {
+                if !self.accept_dock(&id, viewer_display) {
+                    self.close(Some(screen::IDENTITY_LOST.into()), true).await;
+                }
+            }
             Action::ViewerSize { size, .. } => {
                 let mut size = size.for_peer(self.streams.display_refresh(peer));
                 // Monitor Hz is a preference, not authority to raise the Mac's capture budget.
@@ -1490,6 +1542,7 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
                 .is_some_and(|s| s.sender.is_some() && s.view.state == WindowState::Ready);
             let mut check_bounds = false;
             let mut refresh_peers = false;
+            let mut check_dock = false;
             tokio::select! {
                 _=stop.changed()=>break,
                 _=bounds_check.tick(), if watch_display => check_bounds = true,
@@ -1498,6 +1551,7 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
                 _=wake.notified()=>{},
                 _=update_wake.notified()=>owner.captured().await,
                 _=timer.tick(), if owner.session.is_some() => {
+                    check_dock = true;
                     if owner.session.as_ref().is_some_and(|s| s.view.state == WindowState::Connecting
                         && s.opened.elapsed() > Duration::from_secs(30)) {
                         owner.close(Some(request::TIMEOUT.into()), true).await;
@@ -1514,6 +1568,7 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
                 },
                 change = changes.next() => {
                     refresh_peers = true;
+                    check_dock = true;
                     match change {
                         Some(crate::config_module::ConfigChange::Facts { device, capabilities_changed }) =>
                             owner.streams.facts_changed(device, capabilities_changed),
@@ -1540,6 +1595,8 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
             // suspending the W0 lane, while the peer can still receive Close.
             if let Some(error) = owner.access_failure() {
                 owner.close(Some(error.into()), true).await;
+            } else if check_dock && !owner.dock_current() {
+                owner.close(Some(screen::IDENTITY_LOST.into()), true).await;
             }
             if paused {
                 owner.streams.pause_changed(true);
@@ -1613,6 +1670,7 @@ fn input_admitted(
 ) -> bool {
     session.direction == WindowDirection::Source
         && session.state == WindowState::Ready
+        && session.workspace.as_ref().is_none_or(|w| w.visible)
         && session.geometry.rtp_timestamp.is_some()
         && session.peer == peer
         && session.id == input.session_id
@@ -1713,6 +1771,7 @@ mod tests {
             error: None,
             display: true,
             source_display_key: None,
+            workspace: None,
         };
         let input = WindowInput {
             session_id: id,
@@ -1757,6 +1816,64 @@ mod tests {
     }
 
     const DISPLAY_KEY: &str = "12345678-90AB-CDEF-0123-456789ABCDEF";
+
+    #[test]
+    fn workspace_binding_identifies_both_endpoints_and_dies_with_its_session() {
+        let mut source = fixture().0;
+        let local = DeviceId([1; 32]);
+        let peer = source.peer;
+        let id = source.id.clone();
+        let mut snapshot = Snapshot::default();
+        let mut session = Session::new(source.clone(), false);
+        assert!(!session.accepts_workspace(&id, true), "legacy viewer");
+        source.source_display_key = Some(DISPLAY_KEY.into());
+        source.workspace = Some(DisplayWorkspace::default());
+        assert!(workspace::dock(&source, local).is_none(), "separate positioning");
+        source.workspace.as_mut().unwrap().docked_to = Some("panel".into());
+        source.state = WindowState::Connecting;
+        assert!(workspace::dock(&snapshot.publish(&source, false), local).is_none());
+        assert!(!snapshot.docked());
+        source.state = WindowState::Ready;
+        let binding = workspace::dock(&snapshot.publish(&source, false), local).unwrap();
+        assert!(snapshot.docked());
+        assert_eq!((binding.source, binding.viewer), (local, peer));
+        assert_eq!(binding.viewer_display, "panel");
+        let mut viewer = source.clone();
+        viewer.peer = local;
+        viewer.direction = WindowDirection::Viewer;
+        assert_eq!(workspace::dock(&viewer, peer).unwrap(), binding);
+        session.view = viewer;
+        assert!(session.accepts_workspace(&id, true));
+        assert!(!session.accepts_workspace(&"a".repeat(32), true));
+        assert!(session.observe_viewer(false, DisplayResolution::Fixed1800p));
+        assert!(!workspace::dock(&session.view, peer).unwrap().visible);
+        assert!(!session.observe_viewer(false, DisplayResolution::Fixed1800p));
+        assert!(snapshot.stop(&id).unwrap());
+        assert!(!snapshot.docked());
+        assert!(snapshot.publish(&source, false).workspace.is_none());
+        assert!(snapshot.input_blocked(&id));
+    }
+
+    #[test]
+    fn minimizing_quarantines_late_presses_and_restore_keeps_the_sequence_fence() {
+        let (mut source, input) = fixture();
+        let local = DeviceId([1; 32]);
+        let peer = source.peer;
+        source.workspace = Some(DisplayWorkspace::default());
+        let mut session = Session::new(source, false);
+        session.input_active = true;
+        session.last_input = input.sequence - 1;
+        assert!(input_admitted(&session.view, session.last_input, local, peer, &input));
+        session.observe_viewer(false, DisplayResolution::Follow);
+        assert!(!session.input_active);
+        assert!(!input_admitted(&session.view, session.last_input, local, peer, &input));
+        session.observe_viewer(true, DisplayResolution::Follow);
+        assert!(input_admitted(&session.view, session.last_input, local, peer, &input));
+        assert!(!input_admitted(&session.view, input.sequence, local, peer, &input));
+        session.view.direction = WindowDirection::Viewer;
+        session.observe_viewer(false, DisplayResolution::Follow);
+        assert_eq!(session.viewer_input(local, peer, input, Instant::now()), [None, None]);
+    }
 
     #[test]
     fn binding_visible_only_when_ready_and_revoked_synchronously_on_stop_or_fault() {

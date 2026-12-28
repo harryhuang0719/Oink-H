@@ -112,7 +112,7 @@ async fn native_observation_is_visible_before_an_unrelated_publication() {
     let (local, queried, later, sequence, repeated) = nodes[0]
         .group
         .call(|owner| {
-            let sequence = owner.publish_native_arrangement("observed-native".into())?;
+            let sequence = owner.publish_native_arrangement("observed-native".into(), None)?;
             let local = owner.shared.local_facts.load().native_arrangement_token().unwrap();
             let queried = owner.shared.members.load().members[0]
                 .facts
@@ -127,7 +127,7 @@ async fn native_observation_is_visible_before_an_unrelated_publication() {
                 .unwrap()
                 .native_arrangement_token()
                 .unwrap();
-            let repeated = owner.publish_native_arrangement("observed-native".into())?;
+            let repeated = owner.publish_native_arrangement("observed-native".into(), None)?;
             Ok((local, queried, later, sequence, repeated))
         })
         .unwrap();

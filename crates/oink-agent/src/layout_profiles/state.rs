@@ -272,7 +272,8 @@ impl Node {
         }
         model::canonicalize(&mut snapshot);
         model::validate_snapshot(&snapshot)?;
-        if let Some(binding) = self.active_extension(self.id().into())
+        if !self.display_position_locked()
+            && let Some(binding) = self.active_extension(self.id().into())
             && let Some(device) = devices.iter_mut().find(|d| d.device == binding.screen.device)
             && device.availability == Availability::Ready
             && let Some(desktop) = snapshot.native.iter_mut().find(|n| n.device == device.device)

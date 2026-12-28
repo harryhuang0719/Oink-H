@@ -514,7 +514,7 @@ fn show_normal(app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result<
     if crate::viewer::registered(app, window.label()) {
         // An incoming session must not activate the application.
         window.show()?;
-        crate::viewer::refresh_surface(app, window.label());
+        crate::viewer::revealed(app, window);
         return Ok(());
     }
     crate::window_paint_macos::show(app, window)
@@ -528,7 +528,25 @@ fn show_normal(app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result<
         .lock()
         .unwrap()
         .take_activation(window.label());
-    show_windows(app, window, activation)
+    show_windows(app, window, activation)?;
+    if window.label().starts_with("viewer-") {
+        crate::viewer::revealed(app, window);
+    }
+    Ok(())
+}
+
+/// A paired source can return to an existing viewer, not grant foreground
+/// permission. Don't use Tao's set_focus or the main window's user grant.
+pub(crate) fn reveal_existing_viewer(app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    #[cfg(windows)]
+    show_windows(app, window, Activation::Background)?;
+    #[cfg(target_os = "macos")]
+    {
+        window.unminimize()?;
+        window.show()?;
+    }
+    crate::viewer::refresh_surface(app, window.label());
+    Ok(())
 }
 
 /// Called only for an explicit local action on the main window.
@@ -596,9 +614,6 @@ fn show_windows(app: &AppHandle, window: &tauri::WebviewWindow, activation: Acti
         }
     }
     tracing::info!(view = window.label(), "ready product window shown");
-    if activation == Activation::Background && window.label().starts_with("viewer-") {
-        crate::viewer::refresh_surface(app, window.label());
-    }
     crate::live_views::refresh(app);
     Ok(())
 }

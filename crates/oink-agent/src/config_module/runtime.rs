@@ -83,6 +83,7 @@ pub(super) struct Shared {
     // During a deferred native projection, the published table can still
     // contain a removed member. W0 must not rely on that stale authority.
     pub retired_display_members: Snapshot<Vec<DeviceId>>,
+    pub display_dock: Mutex<Option<Arc<DisplayDock>>>,
     pub members: Snapshot<MemberTable>,
     pub applied: Snapshot<AppliedState>,
     pub displays: Snapshot<LocalDisplays>,
@@ -302,6 +303,8 @@ pub(super) struct Owner {
     last_state: Instant,
     displays: Vec<DisplayInfo>,
     displays_observed: bool,
+    observed_dock: Option<Arc<DisplayDock>>,
+    single_native_display: Option<(String, Rect)>,
     #[cfg(windows)]
     pub(super) require_console_displays: bool,
     display_layout_dependency: Option<(GroupId, dto::ConfigVersion)>,
@@ -539,6 +542,7 @@ impl Owner {
         let shared = Arc::new(Shared {
             source_grants,
             retired_display_members: Snapshot::default(),
+            display_dock: Mutex::default(),
             members: Snapshot::default(),
             applied: Snapshot::new(applied),
             displays: Snapshot::new(LocalDisplays {
@@ -646,6 +650,8 @@ impl Owner {
             last_state: Instant::now(),
             displays: vec![],
             displays_observed: false,
+            observed_dock: None,
+            single_native_display: None,
             #[cfg(windows)]
             require_console_displays: false,
             display_layout_dependency: None,

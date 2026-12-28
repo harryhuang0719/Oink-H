@@ -65,8 +65,8 @@ pub struct PortalExit {
 pub struct Topology {
     screens: Vec<EffectiveScreen>,
     index: HashMap<ScreenId, usize>,
-    /// 是否参与传送门：启用且所属设备在线。
-    active: Vec<bool>,
+    /// Keep availability even for disabled screens: they can still be native sources.
+    online: Vec<bool>,
     /// `edges[i][side.index()]`：每条边的切分；隐藏屏只保留本机原生出口，离线屏全是墙。
     edges: Vec<[Vec<Seg>; 4]>,
     zones: Vec<[Vec<super::trigger::Zone>; 4]>,
@@ -94,7 +94,44 @@ impl Topology {
     }
 
     pub fn from_effective(layout: &EffectiveLayout, online: impl Fn(&DeviceId) -> bool) -> Self {
-        let screens: Vec<_> = layout.screens().iter().filter(|s| s.is_valid()).cloned().collect();
+        Self::compile(
+            layout.screens().iter().filter(|s| s.is_valid()).cloned().collect(),
+            layout.settings(),
+            &layout.source_origins,
+            &layout.source_scales,
+            online,
+        )
+    }
+
+    /// Input-only projection. A physical panel used as two desktops must not
+    /// produce a second portal, even as a native sibling of a hidden source.
+    /// Keep the original source calibration for both physical input devices.
+    pub fn without_screen(&self, id: &ScreenId) -> Option<Self> {
+        let &removed = self.index.get(id)?;
+        let mut screens = Vec::with_capacity(self.screens.len() - 1);
+        screens.extend_from_slice(&self.screens[..removed]);
+        screens.extend_from_slice(&self.screens[removed + 1..]);
+        Some(Self::compile(
+            screens,
+            &self.settings,
+            &self.source_origins,
+            &self.source_scales,
+            |device| {
+                self.screens
+                    .iter()
+                    .position(|s| s.id.device == *device)
+                    .is_some_and(|i| self.online[i])
+            },
+        ))
+    }
+
+    fn compile(
+        screens: Vec<EffectiveScreen>,
+        st: &EffectiveSettings,
+        source_origins: &HashMap<DeviceId, Point>,
+        source_scales: &HashMap<ScreenId, f64>,
+        online: impl Fn(&DeviceId) -> bool,
+    ) -> Self {
         let rects: Vec<Rect> = screens.iter().map(|s| s.rect).collect();
         // Hidden screens, like offline ones, are absent for every other screen:
         // they neither receive portals nor occlude or wall anything behind them.
@@ -112,7 +149,6 @@ impl Topology {
             })
             .collect();
         let no_targets = vec![false; screens.len()];
-        let st = layout.settings();
         let edges: Vec<[Vec<Seg>; 4]> = (0..screens.len())
             .map(|i| {
                 Side::ALL.map(|side| {
@@ -205,22 +241,31 @@ impl Topology {
             .collect();
         let scale = screens.iter().map(super::plane_gain).collect();
         let index = screens.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        // Reuse the compilation mask rather than allocating a second one.
+        let mut availability = active;
+        for (screen, available) in screens.iter().zip(&mut availability) {
+            if !screen.enabled {
+                *available = online(&screen.id.device);
+            }
+        }
         Self {
             screens,
             index,
-            active,
+            online: availability,
             edges,
             zones,
             scale,
             settings: st.clone(),
-            source_origins: layout.source_origins.clone(),
-            source_scales: layout.source_scales.clone(),
+            source_origins: source_origins.clone(),
+            source_scales: source_scales.clone(),
         }
     }
 
     /// 这块屏幕是否参与传送门（启用且所属设备在线）。未知屏幕为 `false`。
     pub fn is_active(&self, id: &ScreenId) -> bool {
-        self.index.get(id).is_some_and(|&i| self.active[i])
+        self.index
+            .get(id)
+            .is_some_and(|&i| self.online[i] && self.screens[i].enabled)
     }
 
     pub fn screens(&self) -> &[EffectiveScreen] {
@@ -238,8 +283,8 @@ impl Topology {
     pub fn contains_device(&self, device: DeviceId) -> bool {
         self.screens
             .iter()
-            .zip(&self.active)
-            .any(|(s, active)| *active && s.id.device == device)
+            .zip(&self.online)
+            .any(|(s, online)| *online && s.enabled && s.id.device == device)
     }
 
     /// Hiding a screen does not require changing the device's focus holder.
@@ -311,8 +356,8 @@ impl Topology {
     pub fn screen_at(&self, plane: Point) -> Option<&ScreenId> {
         self.screens
             .iter()
-            .zip(&self.active)
-            .find(|(s, a)| **a && s.rect.contains(plane))
+            .zip(&self.online)
+            .find(|(s, online)| **online && s.enabled && s.rect.contains(plane))
             .map(|(s, _)| &s.id)
     }
 

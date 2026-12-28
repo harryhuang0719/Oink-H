@@ -82026,6 +82026,188 @@
       "file": "dto-WindowShareRecord.hex",
       "kind": "dto",
       "schema": "WindowShareRecord"
+    },
+    {
+      "expected": {
+        "map": {
+          "1": {
+            "map": {
+              "1": {
+                "map": {
+                  "1": {
+                    "text": "ed25519"
+                  },
+                  "2": {
+                    "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+                  }
+                }
+              },
+              "2": {
+                "bytes": "00000000000000000000000000000000"
+              }
+            }
+          },
+          "10": {
+            "list": []
+          },
+          "11": {
+            "map": {
+              "1": {
+                "bool": false
+              },
+              "2": {
+                "uint": "0"
+              },
+              "4": {
+                "uint": "1"
+              },
+              "6": {
+                "list": [
+                  {
+                    "map": {
+                      "1": {
+                        "uint": "0"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "12": {
+            "list": [
+              {
+                "map": {
+                  "1": {
+                    "text": "windows-panel"
+                  },
+                  "10": {
+                    "bool": true
+                  },
+                  "11": {
+                    "bool": false
+                  },
+                  "12": {
+                    "bool": false
+                  },
+                  "2": {
+                    "text": "synthetic"
+                  },
+                  "3": {
+                    "map": {
+                      "1": {
+                        "f64_bits": "3ff0000000000000"
+                      },
+                      "2": {
+                        "f64_bits": "3ff0000000000000"
+                      },
+                      "3": {
+                        "f64_bits": "3ff0000000000000"
+                      },
+                      "4": {
+                        "f64_bits": "3ff0000000000000"
+                      }
+                    }
+                  },
+                  "5": {
+                    "uint": "1"
+                  },
+                  "6": {
+                    "uint": "1"
+                  },
+                  "8": {
+                    "uint": "1"
+                  },
+                  "9": {
+                    "f64_bits": "3ff0000000000000"
+                  }
+                }
+              }
+            ]
+          },
+          "13": {
+            "map": {
+              "1": {
+                "list": []
+              },
+              "2": {
+                "uint": "0"
+              },
+              "3": {
+                "list": []
+              },
+              "4": {
+                "list": []
+              }
+            }
+          },
+          "14": {
+            "map": {
+              "1": {
+                "bool": false
+              },
+              "2": {
+                "bool": false
+              },
+              "3": {
+                "f32_bits": "3f800000"
+              },
+              "4": {
+                "bool": false
+              },
+              "5": {
+                "bool": false
+              },
+              "6": {
+                "bool": false
+              }
+            }
+          },
+          "15": {
+            "list": []
+          },
+          "2": {
+            "uint": "1"
+          },
+          "22": {
+            "text": "single-monitor-token"
+          },
+          "25": {
+            "text": "windows-panel"
+          },
+          "3": {
+            "map": {
+              "1": {
+                "uint": "1"
+              },
+              "2": {
+                "uint": "0"
+              }
+            }
+          },
+          "4": {
+            "text": "synthetic"
+          },
+          "5": {
+            "bytes": "00000000000000000000000000000000"
+          },
+          "6": {
+            "text": "synthetic"
+          },
+          "7": {
+            "text": "windows"
+          },
+          "8": {
+            "text": "synthetic"
+          },
+          "9": {
+            "text": "synthetic"
+          }
+        }
+      },
+      "file": "dto-DeviceFacts-single-native-display.hex",
+      "kind": "dto",
+      "schema": "DeviceFacts"
     }
   ],
   "frozen": false,
@@ -82038,5 +82220,5 @@
     "reliable_frame": 16384
   },
   "revision": "2026-10-15-ui-freeze",
-  "schema_sha256": "4253fdd64d5e79aaef09fdf7715fbfd626a78dd004f21de22a9ef82c9a8b1e8b"
+  "schema_sha256": "d5f4d65114d9219581b75a36535c378e7fa265bd1ee5ba7c1e1871bdce314325"
 }

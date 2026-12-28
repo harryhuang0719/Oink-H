@@ -95,6 +95,11 @@ impl WindowStreams {
     pub fn display_key(&self, peer: DeviceId) -> bool {
         self.agreed(peer, Some(oink_foundation::window_share::DISPLAY_KEY_CAPABILITY))
     }
+    pub fn workspace(&self, peer: DeviceId) -> bool {
+        !self.paused
+            && self.display_key(peer)
+            && self.agreed(peer, Some(oink_foundation::window_share::WORKSPACE_CAPABILITY))
+    }
     pub fn display_request(&self, peer: DeviceId) -> bool {
         !self.paused && self.agreed(peer, Some(oink_foundation::window_share::DISPLAY_REQUEST_CAPABILITY))
     }
@@ -107,6 +112,7 @@ impl WindowStreams {
     fn permits(&self, peer: DeviceId, action: &Action) -> bool {
         match action {
             Action::RequestDisplay { .. } => self.display_request(peer),
+            Action::Control { .. } | Action::ViewerState { .. } | Action::Dock { .. } => self.workspace(peer),
             Action::Geometry {
                 source_display_key: Some(_),
                 ..

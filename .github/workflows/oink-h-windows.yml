@@ -65,7 +65,9 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p oink-protocol --test v1_framing --test v1_golden --test v1_negotiation
-          cargo test --locked -p oink-foundation -p oink-routing -p oink-agent --lib -- window_share:: display_access:: extension_access::
+          cargo test --locked -p oink-foundation -p oink-display -p oink-routing -p oink-agent --lib -- \
+            window_share window_dock display_dock docked_ desktop_presets display_access:: extension_access:: \
+            hotkeys::tests::display_ native_observation_is_visible_before_an_unrelated_publication
           cargo test --locked -p oink-video -p oink-present --lib
           cargo test --locked -p oink-ui --lib -- viewer --test-threads=1
       - name: Copy a file and a folder via Shell from a private Cloud Files root

@@ -10,7 +10,9 @@ impl Router {
             let old = self.admitted_boots[&boot.device_id];
             self.retire_boot(old);
         }
-        self.admitted_boots.insert(boot.device_id, boot);
+        if self.admitted_boots.insert(boot.device_id, boot).is_none() {
+            self.refresh_display_dock();
+        }
     }
     pub fn retire_boot(&mut self, boot: oink_foundation::session::Boot) {
         if boot.device_id == self.me() || self.admitted_boots.get(&boot.device_id) != Some(&boot) {
@@ -29,6 +31,7 @@ impl Router {
         self.local_click_reset_peer(boot.device_id);
         self.peers.remove(&boot.device_id);
         self.admitted_boots.remove(&boot.device_id);
+        self.refresh_display_dock();
     }
 
     pub fn attach_input(
@@ -65,6 +68,7 @@ impl Router {
         state.feel = feel;
         state.connected = true;
         state.focus_ready = false;
+        self.refresh_display_dock();
         if controllable {
             self.local_click_cancel();
         } else {
@@ -160,14 +164,19 @@ impl Router {
     /// Handshake OS precedes device facts; later facts may overwrite it without
     /// replacing either input stream or changing the router's held-key ledger.
     pub fn set_peer_os(&mut self, peer: DeviceId, os: Os, now: Micros) {
-        self.peers.entry(peer).or_insert_with(|| Peer::new(now)).os = os;
+        let state = self.peers.entry(peer).or_insert_with(|| Peer::new(now));
+        if state.os != os {
+            state.os = os;
+            self.refresh_display_dock();
+        }
         self.refresh_windows_locks();
     }
-    /// Display facts are metadata only; topology arrives already compiled by config.
+    /// Topology comes from config. Native facts also attest the dock's two identities.
     pub fn set_peer_displays(&mut self, peer: DeviceId, displays: Vec<DisplayInfo>) {
         let state = self.peers.entry(peer).or_insert_with(|| Peer::new(0));
         if state.displays != displays {
             state.displays = displays;
+            self.refresh_display_dock();
             self.out.push(Output::Status(StatusEvent::PeerDisplaysChanged(peer)));
         }
     }

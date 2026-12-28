@@ -450,6 +450,28 @@ impl AgentApi for RemoteApi {
     fn window_share_start(&self, peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
         self.call(Request::WindowShareStart { peer })
     }
+    fn window_share_start_separate(&self, peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        self.call(Request::WindowShareStartSeparate { peer })
+    }
+    fn window_display_control(
+        &self,
+        session_id: String,
+        command: oink_foundation::window_share::DisplayCommand,
+    ) -> ApiResult<()> {
+        self.call(Request::WindowDisplayControl { session_id, command })
+    }
+    fn window_display_report(
+        &self,
+        session_id: String,
+        visible: bool,
+        resolution: oink_foundation::window_share::DisplayResolution,
+    ) -> ApiResult<()> {
+        self.call(Request::WindowDisplayReport {
+            session_id,
+            visible,
+            resolution,
+        })
+    }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         self.call(Request::WindowShareSessions)
     }

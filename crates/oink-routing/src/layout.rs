@@ -101,6 +101,11 @@ pub trait LayoutQuery: Send + Sync {
     ) -> Option<oink_display::layout::PortalExit> {
         None
     }
+    /// Recompile without one target or obstacle, preserving source scales and
+    /// the input owner's online mask. Only the production topology supports it.
+    fn without_screen(&self, _screen: &ScreenId) -> Option<std::sync::Arc<dyn LayoutQuery>> {
+        None
+    }
     /// Production portal geometry for optional gap travel; simple test layouts may omit it.
     fn gap_topology(&self) -> Option<&oink_display::layout::Topology> {
         None

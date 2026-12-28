@@ -9,9 +9,11 @@ impl Router {
         })
     }
     pub(super) fn hidden_entry(&self, device: DeviceId, display: &str) -> bool {
-        self.layout
-            .gap_topology()
-            .and_then(|t| t.screen(&oink_display::layout::ScreenId::new(device, display)))
-            .is_some_and(|s| !s.enabled)
+        self.dock_excludes(device, display)
+            || self
+                .layout
+                .gap_topology()
+                .and_then(|t| t.screen(&oink_display::layout::ScreenId::new(device, display)))
+                .is_some_and(|s| !s.enabled)
     }
 }

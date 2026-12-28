@@ -48,6 +48,8 @@ export type ScreenMove =
 export interface ArrangementProps {
     screens: Screen[];
     platform?: 'mac' | 'win';
+    /** Allow selection and context menus, but no projections or layout edits. */
+    readOnly?: boolean;
     /** Complete retained geometry, including hidden members used at release. */
     geometryScreens?: Screen[];
     onProjection?: (screens: Screen[] | null, held?: boolean) => void;
@@ -105,7 +107,7 @@ interface Interaction {
 const fmt = (n: number) => String(Math.round(n)).replace('-', '−');
 /** Parenthesised notes after a log sentence, e.g. "(snapped to edge)". */
 const noteSuffix = (notes: string[]) => notes.length ? tr('（{0}）', notes.join(tr('；'))) : '';
-export function Arrangement({ screens, platform = 'mac', geometryScreens = screens, onScreensChange, selectedId, selectedGroup, onSelect, settings, onLog, keyScope, hintId, notice, contextFor, onProjection, screenEditable, screenPreview, onScreenMove }: ArrangementProps) {
+export function Arrangement({ screens, platform = 'mac', readOnly = false, geometryScreens = screens, onScreensChange, selectedId, selectedGroup, onSelect, settings, onLog, keyScope, hintId, notice, contextFor, onProjection, screenEditable, screenPreview, onScreenMove }: ArrangementProps) {
     const root = useRef<HTMLDivElement>(null);
     const visible = useVisible(root);
     const springs = useSpringRects(visible);
@@ -162,7 +164,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
     useEffect(() => {
         // Native previews use the same wire arrangement DTO, but their geometry
         // comes from App's snapped backend reply rather than these rigid springs.
-        const show = visible && !screenPreview && drag.current?.mode !== 'screen' && (pressed || lingering
+        const show = !readOnly && visible && !screenPreview && drag.current?.mode !== 'screen' && (pressed || lingering
             || (projectionShown.current && screens.some(s => springs.isMoving(s.id))));
         projectionShown.current = show;
         projectionCallback.current?.(show
@@ -194,7 +196,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
             const original = interaction.group.find(s => s.id === interaction.id);
             const invalidScreen = interaction.mode === 'screen' && (!pressedScreen || !screenEditable?.(pressedScreen)
                 || !sameDisplaySession(original?.extension, pressedScreen.extension));
-            if (invalidScreen || screens.length !== interaction.visibleIds.length || screens.some(s => !interaction.visibleIds.includes(s.id)) || members(interaction.id).length !== interaction.group.length || current.length !== interaction.geometry.length || current.some(s => {
+            if (readOnly || invalidScreen || screens.length !== interaction.visibleIds.length || screens.some(s => !interaction.visibleIds.includes(s.id)) || members(interaction.id).length !== interaction.group.length || current.length !== interaction.geometry.length || current.some(s => {
                 const initial = interaction.geometry.find(m => m.id === s.id);
                 return !initial || !sameRect(s, initial);
             })) {
@@ -316,7 +318,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
         return { next, final, compacted: next.some((s, i) => s.x !== released[i].x || s.y !== released[i].y) };
     };
     /** Single-screen computers have no independent native arrangement to edit. */
-    const canMoveIndependently = (s: Screen) => !!onScreenMove && !!screenEditable?.(s) && membersOf(geometryScreens, s.id).length > 1;
+    const canMoveIndependently = (s: Screen) => !readOnly && !!onScreenMove && !!screenEditable?.(s) && membersOf(geometryScreens, s.id).length > 1;
     const editingScreen = (s: Screen) => !selectedGroup && canMoveIndependently(s);
     /** Shown selected: the single screen of a system-arranged computer, else whole units. */
     const isSelected = (s: Screen) => screenSelection && sameComputer(s, screenSelection) ? s.id === selectedId
@@ -336,6 +338,10 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
         if (e.button !== 0 || drag.current || zoom <= 0)
             return;
         e.stopPropagation();
+        if (readOnly) {
+            onSelect(s.id);
+            return;
+        }
         // The press focuses the screen; that focus must not re-select it plainly.
         pointerFocus.current = true;
         if (mode === 'move' && (platform === 'mac' ? e.metaKey : e.ctrlKey)) {
@@ -574,6 +580,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
                 return;
             }
             e.preventDefault();
+            if (readOnly) return;
             const own = screens.find(m => m.id === selectedId);
             if (!selectedGroup && own?.extension && (!editingScreen(own) || e.metaKey || e.ctrlKey)) return;
             const rest = others(s.id);
@@ -661,7 +668,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
     }, Math.max(0, (toolbar ? toolbar.left - paintOrigin.x - 8 : size.w - 12) - 12));
     // Yield to an actual move/resize gesture (`active`), not to every press: a
     // click that switches the selection must keep the same hint mounted.
-    const showHints = screens.some(s => s.id === selectedId) && !active && hintWidth >= 180 && size.h >= 48;
+    const showHints = !readOnly && screens.some(s => s.id === selectedId) && !active && hintWidth >= 180 && size.h >= 48;
     // A selected screen of a system-arranged computer is selected on its own:
     // solid ring on the screen, dashed bounding rectangle for its computer.
     const selectedScreen = screens.find(m => m.id === selectedId);
@@ -706,7 +713,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
             const title = displayTitle(s);
             const label = tr('{0}，{1} × {2}，位置 {3}, {4}', title, resW, resH, fmt(s.x), fmt(s.y));
             return (<div key={s.id} className="scr" style={style} data-screen-kind={s.extension ? 'extension' : s.virtual ? 'virtual' : 'physical'}
-                data-extension-state={s.extension?.state} title={s.virtual ? title : undefined} role="button" tabIndex={0} aria-pressed={selected} aria-label={s.paused ? tr('{0}，已暂停', label) : s.offline ? tr('{0}，离线', label) : label} aria-describedby={hintId} data-selected={selected && (!multi || alone) ? '' : undefined} data-active={isActive ? active!.mode : undefined} data-corner={isActive ? active!.corner : undefined} data-overlap={isActive && active!.overlap ? '' : undefined} data-ctx={contextFor?.(s)} onContextMenu={() => { if (contextFor?.(s))
+                data-extension-state={s.extension?.state} title={s.virtual || s.extension ? title : undefined} role="button" tabIndex={0} aria-pressed={selected} aria-label={s.paused ? tr('{0}，已暂停', label) : s.offline ? tr('{0}，离线', label) : label} aria-describedby={hintId} data-selected={selected && (!multi || alone) ? '' : undefined} data-active={isActive ? active!.mode : undefined} data-corner={isActive ? active!.corner : undefined} data-overlap={isActive && active!.overlap ? '' : undefined} data-ctx={contextFor?.(s)} onContextMenu={() => { if (contextFor?.(s))
                 onSelect(s.id); }} onFocus={() => { if (!pointerFocus.current) onSelect(s.id); }} onDoubleClick={() => onSelect(s.id, 'device')} onKeyDown={(e) => onScreenKeyDown(e, s)} onPointerDown={(e) => begin(e, s, 'move')} onPointerMove={move} onPointerUp={(e) => end(e)} onPointerCancel={(e) => end(e, true)} onLostPointerCapture={(e) => end(e)}>
             {/* Write radii on the painted node: the WebKit fallback rereads its
                 geometry on style mutations, including animated contact corners. */}
@@ -722,13 +729,13 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
               <ScreenLabel screen={s} resolution={`${resW} × ${resH}`}/>
               </span>
             </div>
-            {!multi && CORNERS.map((c) => (<div key={c} className="scr__hz" data-c={c} aria-hidden style={{
+            {!readOnly && !multi && CORNERS.map((c) => (<div key={c} className="scr__hz" data-c={c} aria-hidden style={{
                         width: hz + out, height: hz + out,
                         [c[1] === 'e' ? 'right' : 'left']: -out,
                         [c[0] === 's' ? 'bottom' : 'top']: -out,
                     } as CSSProperties} onPointerDown={(e) => begin(e, s, 'resize', c)}/>))}
             {selected && (!multi || alone) && <div className="scr__selection" aria-hidden style={{ borderTopLeftRadius: rc.nw, borderTopRightRadius: rc.ne, borderBottomRightRadius: rc.se, borderBottomLeftRadius: rc.sw }}/>}
-            {!multi && <svg className="scr__arcs" aria-hidden width={W + 2 * M} height={H + 2 * M} viewBox={`${-M} ${-M} ${W + 2 * M} ${H + 2 * M}`} style={{ left: -M, top: -M }}>
+            {!readOnly && !multi && <svg className="scr__arcs" aria-hidden width={W + 2 * M} height={H + 2 * M} viewBox={`${-M} ${-M} ${W + 2 * M} ${H + 2 * M}`} style={{ left: -M, top: -M }}>
               {CORNERS.map((c) => {
                     const d = cornerArcPath(c, W, H, gap, rc[c] + gap, shape.n);
                     return <path key={c} className="scr__arc" data-c={c} d={d} pathLength={1}/>;
@@ -779,7 +786,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
                     onLostPointerCapture={e => end(e)}
                 >
                     <div className="scr__group-border"/>
-                    {CORNERS.map(c => (
+                    {!readOnly && CORNERS.map(c => (
                         <div
                             key={c}
                             className="scr__hz"
@@ -794,7 +801,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
                             onPointerDown={e => begin(e, s, 'resize', c)}
                         />
                     ))}
-                    <svg
+                    {!readOnly && <svg
                         className="scr__arcs"
                         aria-hidden
                         width={W + 2 * M}
@@ -811,7 +818,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
                                 pathLength={1}
                             />
                         ))}
-                    </svg>
+                    </svg>}
                 </div>
             );
         })}
