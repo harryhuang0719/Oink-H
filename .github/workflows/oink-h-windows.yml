@@ -1,15 +1,17 @@
 name: Oink-H Windows x64
+run-name: ${{ inputs.sequence == 0 && 'Windows compatibility tests' || format('Oink-H Windows x64 · MSI build {0}', inputs.sequence) }}
 on:
   workflow_dispatch:
     inputs:
       sequence:
-        description: New build number within the current in-house version (1–999)
+        description: Build number within the current in-house version (1–999), or 0 for compatibility tests only
         type: number
         required: true
+        default: 0
 permissions:
   contents: read
 concurrency:
-  group: oink-h-windows
+  group: oink-h-windows-${{ inputs.sequence == 0 && 'test' || 'package' }}
   cancel-in-progress: false
 env:
   CARGO_INCREMENTAL: '0'
@@ -43,7 +45,7 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p oink-clipboard --lib -- --test-threads=1 \
-            windows::files::tests:: windows::cloud::tests::hdrop_only_object \
+            windows::files:: windows::cloud::tests::hdrop_only_object \
             lazy_real_directory_publication_does_not_enumerate_children \
             placeholders_are_lazy_hydration_uses_whole_verified_stream_and_consumed_cleanup \
             empty_placeholders_verify_eof_before_publication
@@ -67,7 +69,7 @@ jobs:
   package:
     runs-on: windows-2022
     timeout-minutes: 90
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: inputs.sequence != 0 && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
