@@ -30,6 +30,7 @@ enum OutputOrigin {
     Other,
     PointerShortcut,
     LocalMotion,
+    ViewerPointer,
 }
 #[derive(Default)]
 struct Pair {
@@ -97,6 +98,7 @@ struct PendingOwnerApply {
 pub(super) struct Driver {
     #[cfg(test)]
     heartbeat_refreshes: usize,
+    window_share_output: Option<tokio::sync::mpsc::Sender<(DeviceId, oink_foundation::window_share::WindowInput)>>,
     backlog_sequence: u64,
     backlog_check: Instant,
     resume_hotkey: Option<oink_input::capture_loop::ResumeHotkey>,
@@ -283,6 +285,7 @@ impl Driver {
         Self {
             #[cfg(test)]
             heartbeat_refreshes: 0,
+            window_share_output: None,
             backlog_sequence: 0,
             backlog_check: now,
             resume_hotkey: None,
@@ -890,10 +893,13 @@ impl Driver {
         self.command(queued.command);
     }
     fn command(&mut self, command: InputCommand) {
-        let origin = if matches!(command, InputCommand::MovePointerTo(_)) {
-            OutputOrigin::PointerShortcut
-        } else {
-            OutputOrigin::Other
+        let origin = match command {
+            InputCommand::MovePointerTo(_) => OutputOrigin::PointerShortcut,
+            InputCommand::WindowShareInput(oink_foundation::window_share::WindowInput {
+                event: oink_foundation::window_share::WindowInputEvent::Pointer { .. },
+                ..
+            }) => OutputOrigin::ViewerPointer,
+            _ => OutputOrigin::Other,
         };
         if self.stopping {
             return;
@@ -901,12 +907,50 @@ impl Driver {
         self.status_dirty |= !matches!(
             command,
             InputCommand::PointerSample { .. }
+                // A viewer pointer updates the terminal position and posts
+                // absolute motion. Neither changes the published peer status.
+                | InputCommand::WindowShareInput(oink_foundation::window_share::WindowInput {
+                    event: oink_foundation::window_share::WindowInputEvent::Pointer { .. },
+                    ..
+                })
                 | InputCommand::EdgeResistance(_)
                 | InputCommand::VolumeExit(..)
                 | InputCommand::EventFrequency(_)
                 | InputCommand::SendMessage { .. }
         );
         match command {
+            InputCommand::WindowShareOutput(sender) => self.window_share_output = Some(sender),
+            InputCommand::WindowShareSurface { .. }
+            | InputCommand::WindowShareSource { .. }
+            | InputCommand::WindowShareInput(_)
+                if self.window_share_output.is_none() =>
+            {
+                return;
+            }
+            InputCommand::WindowShareSurface { peer, surface } => {
+                self.adapter.router_mut().set_window_share_surface(peer, surface)
+            }
+            InputCommand::WindowShareSource {
+                session_id,
+                peer,
+                geometry,
+            } => self
+                .adapter
+                .router_mut()
+                .set_window_share_source(session_id, peer, geometry),
+            InputCommand::WindowShareInput(mut input) => {
+                if self.adapter.router().dnd_pointer_active() && !window_input_cleanup(&input.event) {
+                    // The native drag raced the owner's ordinary-thread preflight.
+                    // Release what the viewer still holds in place of this event.
+                    // The source stays installed, which keeps the owner's
+                    // input_active accurate, and the extended display stays open.
+                    input.event = oink_foundation::window_share::WindowInputEvent::Release;
+                }
+                self.adapter.router_mut().window_share_input(input);
+            }
+            InputCommand::WindowShareRelease { session_id } => {
+                self.adapter.router_mut().release_window_share(&session_id)
+            }
             InputCommand::ReceiveEmergency { reply } => {
                 let failures = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 self.inject
@@ -1527,6 +1571,8 @@ impl Driver {
             InputCommand::Stop => {
                 if !self.stopping {
                     self.stopping = true;
+                    self.adapter.router_mut().clear_window_share();
+                    self.window_share_output = None;
                     self.declarations.clear();
                     for peer in self.pairs.keys().copied().collect::<Vec<_>>() {
                         self.detach(peer);
@@ -2261,6 +2307,18 @@ impl Driver {
             }
             self.status_dirty |= matches!(output, Output::Status(_));
             match output {
+                Output::WindowInput { peer, input } => {
+                    let delivered = self
+                        .window_share_output
+                        .as_ref()
+                        .is_some_and(|sender| sender.try_send((peer, input)).is_ok());
+                    if !delivered {
+                        // Closing the sole sender notifies the owner to stop the
+                        // session; no input is retried or delivered out of order.
+                        self.window_share_output = None;
+                        self.adapter.router_mut().clear_window_share();
+                    }
+                }
                 Output::ExitVolumeKey {
                     source,
                     route,
@@ -2294,6 +2352,21 @@ impl Driver {
                     }
                 }
                 Output::Inject(event) => {
+                    // Only accepted viewer motion hides the overlay, never a
+                    // stale pointer discarded by the terminal or a drag guard.
+                    if origin == OutputOrigin::ViewerPointer && matches!(event, InjectEvent::MoveTo { .. }) {
+                        self.shared.viewer_pointer.store(true, Ordering::Release);
+                    } else if from.is_some()
+                        && matches!(
+                            event,
+                            InjectEvent::MoveTo { .. }
+                                | InjectEvent::MoveToWithDelta { .. }
+                                | InjectEvent::MoveRelative { .. }
+                        )
+                        && self.shared.viewer_pointer.load(Ordering::Relaxed)
+                    {
+                        self.shared.viewer_pointer.store(false, Ordering::Release);
+                    }
                     // Remote captured input carries its capture time; router-made releases do not.
                     if from.is_some() && self.input_time.is_some() {
                         crate::usage_days::mark(crate::usage_days::Feature::KeyboardMouse);
@@ -3018,6 +3091,18 @@ impl CaptureLoop for Driver {
             && !router.dnd_pointer_active()
             && !router.pointer_buttons_held();
         let disposition = self.adapter.router_mut().on_local_event(event, now);
+        // A release/blur leaves the Mac cursor parked at its last injected
+        // position. Only real motion transfers ownership back to macOS: this
+        // one from local hardware, and the one from another computer's mouse
+        // where its motion is injected.
+        if event.physical
+            && disposition == Disposition::Pass
+            && matches!(event.event, oink_foundation::input::InputEvent::PointerDelta {dx,dy} if dx != 0. || dy != 0.)
+            && self.shared.viewer_pointer.load(Ordering::Relaxed)
+            && self.adapter.router().focus().holder == self.local
+        {
+            self.shared.viewer_pointer.store(false, Ordering::Release);
+        }
         if let Some(trace) = &self.inject.trace {
             trace.finish_capture_path(
                 event,
@@ -3071,6 +3156,12 @@ impl CaptureLoop for Driver {
         while let Some(command) = self.shared.commands.pop() {
             match command {
                 super::commands::Batch::Action(command) => self.queued(command),
+                super::commands::Batch::WindowReset => {
+                    // The owner closes this session when its sole sender goes away.
+                    self.window_share_output = None;
+                    self.adapter.router_mut().clear_window_share();
+                    self.outputs(None);
+                }
                 super::commands::Batch::State => {
                     for command in self.shared.commands.take_state() {
                         self.queued(command.queued());
@@ -3283,4 +3374,21 @@ fn clip_decision(message: &Message) -> bool {
             message,
             Message::Control(ControlMsg::FocusEnter { .. } | ControlMsg::MovePointerEnter { .. })
         )
+}
+
+/// Releases still flow while native drag ownership refuses new window input.
+fn window_input_cleanup(event: &oink_foundation::window_share::WindowInputEvent) -> bool {
+    use oink_foundation::{input::ScrollPhase, window_share::WindowInputEvent};
+    match event {
+        WindowInputEvent::Key { pressed: false, .. }
+        | WindowInputEvent::ResolvedKey { pressed: false, .. }
+        | WindowInputEvent::Button { pressed: false, .. }
+        | WindowInputEvent::Release => true,
+        WindowInputEvent::Scroll { phase, .. } => matches!(
+            phase,
+            ScrollPhase::Ended | ScrollPhase::Cancelled | ScrollPhase::MomentumEnded
+        ),
+        WindowInputEvent::Gesture { gesture, .. } => gesture.phase().is_some_and(|phase| phase.is_end()),
+        _ => false,
+    }
 }

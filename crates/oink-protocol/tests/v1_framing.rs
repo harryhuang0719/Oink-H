@@ -205,6 +205,33 @@ fn registered_datagram_errors_retire_owner_unregistered_flow_is_only_dropped() {
     assert!(matches!(datagram(&known, |f| f == 8).unwrap(), Datagram::Active { .. }));
 }
 #[test]
+fn display_signaling_requires_the_negotiated_member_lane_and_bounded_payloads() {
+    let complete = all();
+    let legacy = Agreement::new(registry::BASELINE.iter().map(|s| s.to_string())).unwrap();
+    let signal = FrameHeader {
+        type_id: 0x1400,
+        payload_length: 32,
+    };
+    let mut ctx = context(&legacy);
+    ctx.kind = 16;
+    let unsupported = ctx.admit(signal).unwrap_err();
+    assert_eq!(unsupported.code, ErrorCode::UnnegotiatedCapability);
+    assert_eq!(unsupported.isolation, Isolation::Stream);
+    ctx.agreement = &complete;
+    ctx.phase = Phase::Admission;
+    assert_eq!(ctx.admit(signal).unwrap_err().code, ErrorCode::NotReady);
+    ctx.phase = Phase::Member;
+    ctx.admit(signal).unwrap();
+    ctx.kind = 3;
+    assert_eq!(ctx.admit(signal).unwrap_err().code, ErrorCode::InvalidChannel);
+    ctx.kind = 16;
+    ctx.transport = Transport::Datagram;
+    assert_eq!(ctx.admit(signal).unwrap_err().code, ErrorCode::InvalidChannel);
+    assert!(WindowShareRecord::from_raw([(1, V::Bytes(vec![0; 15360]))].into()).is_ok());
+    assert!(WindowShareRecord::from_raw([(1, V::Bytes(vec![0; 15361]))].into()).is_err());
+}
+
+#[test]
 fn known_unnegotiated_wrong_channel_and_error_reply_rules() {
     let agreement = Agreement::new(registry::BASELINE.iter().map(|s| s.to_string())).unwrap();
     let mut ctx = context(&agreement);

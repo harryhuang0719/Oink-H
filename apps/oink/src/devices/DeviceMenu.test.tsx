@@ -45,6 +45,25 @@ it.each(['request', 'nearby'] as const)('blocks the selected %s without starting
   expect(onReject).not.toHaveBeenCalled();
 });
 
+it.each([false, true])('can revoke an existing offline viewer grant but cannot add one (allowed=%s)', async allowed => {
+  setLanguage('zh-Hans');
+  const grant = { peer: remote.id, scope: 'a'.repeat(64), allowed };
+  const setAccess = vi.fn();
+  menu({ target: 'device:remote', devices: [{ ...remote, group: 'offline' }],
+    display: { role: 'source', active: new Set(), status: new Map(), pending: null, paused: false,
+      needsRecording: false, grants: [grant], saving: null, setAccess, start: vi.fn(), restore: vi.fn(), stop: vi.fn() } });
+  await screen.findByRole('menu');
+  const item = screen.queryByRole('menuitemcheckbox', { name: '允许这台设备发起扩展屏并回传键鼠' });
+  if (allowed) {
+    expect(item?.getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(item!);
+    expect(setAccess).toHaveBeenCalledExactlyOnceWith(grant);
+  } else {
+    expect(item).toBeNull();
+    expect(setAccess).not.toHaveBeenCalled();
+  }
+});
+
 it('draws device glyphs at menu icon size, like the prototype', async () => {
   menu({ target: 'device:remote' });
   for (const name of ['Input devices', 'Game mode', 'Set as audio output']) {
@@ -159,7 +178,7 @@ it('allows offline device rows to show hidden screens', async () => {
 });
 
 it('offers single-screen hide for an online rigid computer', async () => {
-  const handlers = menu({ target: 'screen:remote:1', editableScreenDevices: new Set(),
+  const handlers = menu({ target: 'screen:remote:1',
     screens: [{ id: 'remote:1', device: 'remote', name: 'One', hidden: false }] });
   fireEvent.click(await screen.findByRole('menuitem', { name: 'Hide this screen' }));
   expect(handlers.onHideScreen).toHaveBeenCalledWith('remote:1');

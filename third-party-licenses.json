@@ -241,6 +241,78 @@
       ]
     },
     {
+      "id": "cargo:aead@0.6.1",
+      "name": "aead",
+      "version": "0.6.1",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/traits",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/aead/0.6.1/download",
+        "integrity": "sha256:1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2019 MobileCoin, LLC",
+        "Copyright (c) 2019-2026 The RustCrypto Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/33b32a251d445c5c03a634e64c53314c55540fc367fabdd45d9b6c8f260c028c.txt",
+          "sha256": "33b32a251d445c5c03a634e64c53314c55540fc367fabdd45d9b6c8f260c028c"
+        },
+        {
+          "path": "licenses/texts/b1cf9a3333ca78152b859012cd4a804156e5243e9ca20ad1df7327ba5ea7405c.txt",
+          "sha256": "b1cf9a3333ca78152b859012cd4a804156e5243e9ca20ad1df7327ba5ea7405c"
+        }
+      ]
+    },
+    {
+      "id": "cargo:aes@0.9.4",
+      "name": "aes",
+      "version": "0.9.4",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/block-ciphers",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/aes/0.9.4/download",
+        "integrity": "sha256:fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2018 Artyom Pavlov",
+        "Copyright (c) 2018-2024 The RustCrypto Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/25f77efa393854f7c15eaf6a2589a2071db2d7337642742763adb12bdecf0445.txt",
+          "sha256": "25f77efa393854f7c15eaf6a2589a2071db2d7337642742763adb12bdecf0445"
+        },
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        }
+      ]
+    },
+    {
       "id": "cargo:aho-corasick@1.1.5",
       "name": "aho-corasick",
       "version": "1.1.5",
@@ -644,6 +716,174 @@
       ]
     },
     {
+      "id": "cargo:asn1-rs-derive@0.6.0",
+      "name": "asn1-rs-derive",
+      "version": "0.6.0",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rusticata/asn1-rs",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/asn1-rs-derive/0.6.0/download",
+        "integrity": "sha256:3109e49b1e4909e9db6515a30c633684d68cdeaa252f215214cb4fa1a5bfee2c"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 Pierre Chifflier"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513.txt",
+          "sha256": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
+      "id": "cargo:asn1-rs-impl@0.2.0",
+      "name": "asn1-rs-impl",
+      "version": "0.2.0",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rusticata/asn1-rs",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/asn1-rs-impl/0.2.0/download",
+        "integrity": "sha256:7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:asn1-rs@0.7.2",
+      "name": "asn1-rs",
+      "version": "0.7.2",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rusticata/asn1-rs",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/asn1-rs/0.7.2/download",
+        "integrity": "sha256:b7f43a50ac4fdca5df8e885c21b835997f0a1cdee65494a6847694a98652d9d8"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 Pierre Chifflier"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513.txt",
+          "sha256": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
+      "id": "cargo:async-broadcast@0.7.2",
+      "name": "async-broadcast",
+      "version": "0.7.2",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/smol-rs/async-broadcast",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/async-broadcast/0.7.2/download",
+        "integrity": "sha256:435a87a52755b8f27fcf321ac4f04b2802e337c8c4872923137471ec39c37532"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2020 Yoshua Wuyts",
+        "Copyright 2020 Yoshua Wuyts"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/24e5860bf589d8501643e6ea51ffb3df66db2867492b09033d486183efbfa970.txt",
+          "sha256": "24e5860bf589d8501643e6ea51ffb3df66db2867492b09033d486183efbfa970"
+        },
+        {
+          "path": "licenses/texts/e4705ddab847449a2cdcb3c88b005ea10330aa249d9148ca2eef9c84c5d29895.txt",
+          "sha256": "e4705ddab847449a2cdcb3c88b005ea10330aa249d9148ca2eef9c84c5d29895"
+        }
+      ]
+    },
+    {
+      "id": "cargo:async-channel@2.5.0",
+      "name": "async-channel",
+      "version": "2.5.0",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/smol-rs/async-channel",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/async-channel/2.5.0/download",
+        "integrity": "sha256:924ed96dd52d1b75e9c1a3e6275715fd320f5f9439fb5a4a11fa51f4221158d2"
+      },
+      "licenseExpression": "Apache-2.0 OR MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
       "id": "cargo:async-trait@0.1.92",
       "name": "async-trait",
       "version": "0.1.92",
@@ -660,6 +900,8 @@
         "runtime"
       ],
       "platforms": [
+        "macos-arm64",
+        "macos-x64",
         "windows-x64"
       ],
       "copyright": [],
@@ -1125,6 +1367,41 @@
       ]
     },
     {
+      "id": "cargo:block-buffer@0.12.3",
+      "name": "block-buffer",
+      "version": "0.12.3",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/utils",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/block-buffer/0.12.3/download",
+        "integrity": "sha256:43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2018-2025 The RustCrypto Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/98181e7249d0c01737645ec982499ce99a0f07eb8f7d625b8840d799d10dbc01.txt",
+          "sha256": "98181e7249d0c01737645ec982499ce99a0f07eb8f7d625b8840d799d10dbc01"
+        },
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        }
+      ]
+    },
+    {
       "id": "cargo:block2@0.6.2",
       "name": "block2",
       "version": "0.6.2",
@@ -1288,6 +1565,68 @@
         {
           "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
           "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
+      "id": "cargo:bytecheck@0.8.3",
+      "name": "bytecheck",
+      "version": "0.8.3",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rkyv/bytecheck",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/bytecheck/0.8.3/download",
+        "integrity": "sha256:26333eeac754f0ad8a6bcd0eb0ac012156302e4e16b852b72ee399aea4f12c29"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright 2023 David Koloski"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/744ba853c063f56a8d79385406413e5e3600adbc6aae359c74022701fb55a42a.txt",
+          "sha256": "744ba853c063f56a8d79385406413e5e3600adbc6aae359c74022701fb55a42a"
+        }
+      ]
+    },
+    {
+      "id": "cargo:bytecheck_derive@0.8.3",
+      "name": "bytecheck_derive",
+      "version": "0.8.3",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rkyv/bytecheck",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/bytecheck_derive/0.8.3/download",
+        "integrity": "sha256:46d07918caa9eeaaf06b7873925c53a61daac173539b4f7715090745e44e4e69"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright 2020 David Koloski"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/fd8fd6dd623c97a311881bac2621022a29d2bdf31caa784f029d965dfa9491b6.txt",
+          "sha256": "fd8fd6dd623c97a311881bac2621022a29d2bdf31caa784f029d965dfa9491b6"
         }
       ]
     },
@@ -1668,6 +2007,41 @@
       ]
     },
     {
+      "id": "cargo:ccm@0.6.1",
+      "name": "ccm",
+      "version": "0.6.1",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/AEADs",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/ccm/0.6.1/download",
+        "integrity": "sha256:0be9b34d99d395af800e996c5784f810f8400ccd64202f91859dc677825b5378"
+      },
+      "licenseExpression": "Apache-2.0 OR MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2020-2026 The RustCrypto Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/73b9dc2e79c7308998dd30296e073aefaefb944a68fb89aa412c23c0edcabcaa.txt",
+          "sha256": "73b9dc2e79c7308998dd30296e073aefaefb944a68fb89aa412c23c0edcabcaa"
+        },
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        }
+      ]
+    },
+    {
       "id": "cargo:cfb@0.14.0",
       "name": "cfb",
       "version": "0.14.0",
@@ -1805,6 +2179,41 @@
         {
           "path": "licenses/texts/b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0.txt",
           "sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0"
+        }
+      ]
+    },
+    {
+      "id": "cargo:cipher@0.5.3",
+      "name": "cipher",
+      "version": "0.5.3",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/traits",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/cipher/0.5.3/download",
+        "integrity": "sha256:45b4c992923b8e9b6bbf40cbc26a6e531c07c128d8baf2ec9ff67fddbfaf88b5"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2016-2025 RustCrypto Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/950d712c518a02fcb7cff96950aee304a1cc5283361712c980ea21e8d6d669a5.txt",
+          "sha256": "950d712c518a02fcb7cff96950aee304a1cc5283361712c980ea21e8d6d669a5"
+        },
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
         }
       ]
     },
@@ -2006,6 +2415,41 @@
       ]
     },
     {
+      "id": "cargo:cmov@0.5.4",
+      "name": "cmov",
+      "version": "0.5.4",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/utils",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/cmov/0.5.4/download",
+        "integrity": "sha256:0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+      },
+      "licenseExpression": "Apache-2.0 OR MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2022-2026 The RustCrypto Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/70c9d40f1f9545c3f133b8a67206e89da850f6468eed072281bb3701514114a9.txt",
+          "sha256": "70c9d40f1f9545c3f133b8a67206e89da850f6468eed072281bb3701514114a9"
+        },
+        {
+          "path": "licenses/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        }
+      ]
+    },
+    {
       "id": "cargo:colorchoice@1.0.5",
       "name": "colorchoice",
       "version": "1.0.5",
@@ -2035,6 +2479,74 @@
         {
           "path": "licenses/texts/c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08.txt",
           "sha256": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08"
+        }
+      ]
+    },
+    {
+      "id": "cargo:concurrent-queue@2.5.0",
+      "name": "concurrent-queue",
+      "version": "2.5.0",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/smol-rs/concurrent-queue",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/concurrent-queue/2.5.0/download",
+        "integrity": "sha256:4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
+      },
+      "licenseExpression": "Apache-2.0 OR MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
+      "id": "cargo:const-oid@0.10.3",
+      "name": "const-oid",
+      "version": "0.10.3",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/formats",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/const-oid/0.10.3/download",
+        "integrity": "sha256:be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+      },
+      "licenseExpression": "Apache-2.0 OR MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2020-2026 The RustCrypto Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/73b9dc2e79c7308998dd30296e073aefaefb944a68fb89aa412c23c0edcabcaa.txt",
+          "sha256": "73b9dc2e79c7308998dd30296e073aefaefb944a68fb89aa412c23c0edcabcaa"
+        },
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
         }
       ]
     },
@@ -2424,6 +2936,41 @@
       ]
     },
     {
+      "id": "cargo:cpubits@0.1.1",
+      "name": "cpubits",
+      "version": "0.1.1",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/utils",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/cpubits/0.1.1/download",
+        "integrity": "sha256:15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2023-2026 The RustCrypto Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/003736bc98408b53511b9cc8ff5d1af3bf0a8f17d53841cc39d8ab1b96a195b0.txt",
+          "sha256": "003736bc98408b53511b9cc8ff5d1af3bf0a8f17d53841cc39d8ab1b96a195b0"
+        },
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        }
+      ]
+    },
+    {
       "id": "cargo:cpufeatures@0.2.17",
       "name": "cpufeatures",
       "version": "0.2.17",
@@ -2477,6 +3024,7 @@
         "test"
       ],
       "platforms": [
+        "macos-arm64",
         "macos-x64",
         "windows-x64"
       ],
@@ -2491,6 +3039,72 @@
         {
           "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
           "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:crc-catalog@2.5.0",
+      "name": "crc-catalog",
+      "version": "2.5.0",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/akhilles/crc-catalog",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/crc-catalog/2.5.0/download",
+        "integrity": "sha256:217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2019 Akhil Velagapudi"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/5ef8fcfb6cccec8fcae043c834099a60c8b7406408db576e026d2b7e67dc5cf5.txt",
+          "sha256": "5ef8fcfb6cccec8fcae043c834099a60c8b7406408db576e026d2b7e67dc5cf5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:crc32c@0.6.9",
+      "name": "crc32c",
+      "version": "0.6.9",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/zowens/crc32c",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/crc32c/0.6.9/download",
+        "integrity": "sha256:7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2017-2025 Zack Owens"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/10ee639af58890becf8c0751984e576cf6ef7d3f619cbfc47603d7be5eb77e01.txt",
+          "sha256": "10ee639af58890becf8c0751984e576cf6ef7d3f619cbfc47603d7be5eb77e01"
+        },
+        {
+          "path": "licenses/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
         }
       ]
     },
@@ -2527,6 +3141,41 @@
         {
           "path": "licenses/texts/c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08.txt",
           "sha256": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08"
+        }
+      ]
+    },
+    {
+      "id": "cargo:crc@3.4.0",
+      "name": "crc",
+      "version": "3.4.0",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/mrhooray/crc-rs",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/crc/3.4.0/download",
+        "integrity": "sha256:5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 crc-rs Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/3488679340a49ecc34d342c4009d2dabf76f4a21f12aec2ca99b15805d656544.txt",
+          "sha256": "3488679340a49ecc34d342c4009d2dabf76f4a21f12aec2ca99b15805d656544"
+        },
+        {
+          "path": "licenses/texts/470355a7eed93fcc4281ec2e0f82ca3b94e7af1e4d83629f91de8cfac34d750e.txt",
+          "sha256": "470355a7eed93fcc4281ec2e0f82ca3b94e7af1e4d83629f91de8cfac34d750e"
         }
       ]
     },
@@ -2680,6 +3329,41 @@
       ]
     },
     {
+      "id": "cargo:crypto-common@0.2.2",
+      "name": "crypto-common",
+      "version": "0.2.2",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/traits",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/crypto-common/0.2.2/download",
+        "integrity": "sha256:ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2021-2026 RustCrypto Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        },
+        {
+          "path": "licenses/texts/d2e7ec5355c96eeade56b09187ceb48a6a30299da3ce7531a66d3d11405ab963.txt",
+          "sha256": "d2e7ec5355c96eeade56b09187ceb48a6a30299da3ce7531a66d3d11405ab963"
+        }
+      ]
+    },
+    {
       "id": "cargo:cssparser-macros@0.7.1",
       "name": "cssparser-macros",
       "version": "0.7.1",
@@ -2770,6 +3454,77 @@
         {
           "path": "licenses/texts/bccaa8b6c09f94e81f06696e179dbe058464bbdfbc823b6d49cada1d71e84ac3.txt",
           "sha256": "bccaa8b6c09f94e81f06696e179dbe058464bbdfbc823b6d49cada1d71e84ac3"
+        }
+      ]
+    },
+    {
+      "id": "cargo:ctr@0.10.1",
+      "name": "ctr",
+      "version": "0.10.1",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/block-modes",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/ctr/0.10.1/download",
+        "integrity": "sha256:baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2018 Artyom Pavlov",
+        "Copyright (c) 2018-2022 RustCrypto Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/63af4bea227c94d021e99427f6ca3a4b8efddadcca93ab6130f708cf6138cf68.txt",
+          "sha256": "63af4bea227c94d021e99427f6ca3a4b8efddadcca93ab6130f708cf6138cf68"
+        },
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:ctutils@0.4.9",
+      "name": "ctutils",
+      "version": "0.4.9",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/utils",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/ctutils/0.4.9/download",
+        "integrity": "sha256:46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
+      },
+      "licenseExpression": "Apache-2.0 OR MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2025-2026 The RustCrypto Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/91585c36e4fb9ab4ca0d3dfac5d66d3c0c62cc51f640a0e1196542daf2267eae.txt",
+          "sha256": "91585c36e4fb9ab4ca0d3dfac5d66d3c0c62cc51f640a0e1196542daf2267eae"
+        },
+        {
+          "path": "licenses/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
         }
       ]
     },
@@ -2971,6 +3726,38 @@
       ]
     },
     {
+      "id": "cargo:data-encoding@2.11.1",
+      "name": "data-encoding",
+      "version": "2.11.1",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/ia0/data-encoding",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/data-encoding/2.11.1/download",
+        "integrity": "sha256:4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2015-2020 Julien Cretin",
+        "Copyright (c) 2017-2020 Google Inc."
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b68ad1a3367b825447089e1f8d6829b97f47a89eb78d2f4ebaef4672f5606186.txt",
+          "sha256": "b68ad1a3367b825447089e1f8d6829b97f47a89eb78d2f4ebaef4672f5606186"
+        }
+      ]
+    },
+    {
       "id": "cargo:data-url@0.3.2",
       "name": "data-url",
       "version": "0.3.2",
@@ -3027,6 +3814,41 @@
       ],
       "copyright": [],
       "licenseFiles": [
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
+      "id": "cargo:der-parser@10.0.0",
+      "name": "der-parser",
+      "version": "10.0.0",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rusticata/der-parser",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/der-parser/10.0.0/download",
+        "integrity": "sha256:07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 Pierre Chifflier"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513.txt",
+          "sha256": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513"
+        },
         {
           "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
           "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
@@ -3244,6 +4066,42 @@
       ]
     },
     {
+      "id": "cargo:digest@0.11.3",
+      "name": "digest",
+      "version": "0.11.3",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/traits",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/digest/0.11.3/download",
+        "integrity": "sha256:f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 Artyom Pavlov",
+        "Copyright (c) 2017-2025 RustCrypto Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        },
+        {
+          "path": "licenses/texts/af59cea35d7f5e2777a713b8d155d65efa2c339eb43f3c14e868c6ac8506edad.txt",
+          "sha256": "af59cea35d7f5e2777a713b8d155d65efa2c339eb43f3c14e868c6ac8506edad"
+        }
+      ]
+    },
+    {
       "id": "cargo:dirs-sys@0.5.0",
       "name": "dirs-sys",
       "version": "0.5.0",
@@ -3426,7 +4284,8 @@
       "selectedLicense": "Apache-2.0 AND MIT",
       "modified": false,
       "scope": [
-        "runtime"
+        "runtime",
+        "test"
       ],
       "platforms": [
         "macos-arm64",
@@ -3898,6 +4757,72 @@
         {
           "path": "licenses/texts/8764a597675778ddfd4e25f81b08a05dbcf089ac05662df7613fe67f150e3aa2.txt",
           "sha256": "8764a597675778ddfd4e25f81b08a05dbcf089ac05662df7613fe67f150e3aa2"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
+      "id": "cargo:event-listener-strategy@0.5.4",
+      "name": "event-listener-strategy",
+      "version": "0.5.4",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/smol-rs/event-listener-strategy",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/event-listener-strategy/0.5.4/download",
+        "integrity": "sha256:8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
+      },
+      "licenseExpression": "Apache-2.0 OR MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
+      "id": "cargo:event-listener@5.4.2",
+      "name": "event-listener",
+      "version": "5.4.2",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/smol-rs/event-listener",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/event-listener/5.4.2/download",
+        "integrity": "sha256:5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
+      },
+      "licenseExpression": "Apache-2.0 OR MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
         },
         {
           "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
@@ -4605,6 +5530,8 @@
         "runtime"
       ],
       "platforms": [
+        "macos-arm64",
+        "macos-x64",
         "windows-x64"
       ],
       "copyright": [
@@ -4786,6 +5713,42 @@
       "scope": [
         "runtime",
         "test"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2016 Alex Crichton",
+        "Copyright (c) 2017 The Tokio Authors"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427.txt",
+          "sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
+        },
+        {
+          "path": "licenses/texts/6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd.txt",
+          "sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
+        }
+      ]
+    },
+    {
+      "id": "cargo:futures@0.3.34",
+      "name": "futures",
+      "version": "0.3.34",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rust-lang/futures-rs",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/futures/0.3.34/download",
+        "integrity": "sha256:9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
       ],
       "platforms": [
         "macos-arm64",
@@ -5303,6 +6266,41 @@
       ]
     },
     {
+      "id": "cargo:hmac@0.13.0",
+      "name": "hmac",
+      "version": "0.13.0",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/MACs",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/hmac/0.13.0/download",
+        "integrity": "sha256:6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 Artyom Pavlov"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/9e0dfd2dd4173a530e238cb6adb37aa78c34c6bc7444e0e10c1ab5d8881f63ba.txt",
+          "sha256": "9e0dfd2dd4173a530e238cb6adb37aa78c34c6bc7444e0e10c1ab5d8881f63ba"
+        },
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        }
+      ]
+    },
+    {
       "id": "cargo:html5ever@0.39.0",
       "name": "html5ever",
       "version": "0.39.0",
@@ -5473,6 +6471,41 @@
         {
           "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
           "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
+      "id": "cargo:hybrid-array@0.4.16",
+      "name": "hybrid-array",
+      "version": "0.4.16",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/hybrid-array",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/hybrid-array/0.4.16/download",
+        "integrity": "sha256:bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2022-2026 The RustCrypto Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/70c9d40f1f9545c3f133b8a67206e89da850f6468eed072281bb3701514114a9.txt",
+          "sha256": "70c9d40f1f9545c3f133b8a67206e89da850f6468eed072281bb3701514114a9"
+        },
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
         }
       ]
     },
@@ -6233,6 +7266,42 @@
       ]
     },
     {
+      "id": "cargo:inout@0.2.6",
+      "name": "inout",
+      "version": "0.2.6",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/utils",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/inout/0.2.6/download",
+        "integrity": "sha256:3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2022 Artyom Pavlov",
+        "Copyright (c) 2022-2025 The RustCrypto Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/a07fcacc3c60de4dc0fab10ac9d6aaba7379974e28451c99da7f7df09c25b28c.txt",
+          "sha256": "a07fcacc3c60de4dc0fab10ac9d6aaba7379974e28451c99da7f7df09c25b28c"
+        },
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        }
+      ]
+    },
+    {
       "id": "cargo:ipnet@2.12.2",
       "name": "ipnet",
       "version": "2.12.2",
@@ -6908,6 +7977,44 @@
       ]
     },
     {
+      "id": "cargo:md-5@0.11.0",
+      "name": "md-5",
+      "version": "0.11.0",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/hashes",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/md-5/0.11.0/download",
+        "integrity": "sha256:69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2006-2009 Graydon Hoare",
+        "Copyright (c) 2009-2013 Mozilla Foundation",
+        "Copyright (c) 2016 Artyom Pavlov",
+        "Copyright (c) 2016-2026 The RustCrypto Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/831e0f43ad0bf014c1c4fec5767aae470434c1d66d6e671be2d823e729063e25.txt",
+          "sha256": "831e0f43ad0bf014c1c4fec5767aae470434c1d66d6e671be2d823e729063e25"
+        },
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        }
+      ]
+    },
+    {
       "id": "cargo:mdns-sd@0.21.4",
       "name": "mdns-sd",
       "version": "0.21.4",
@@ -7015,6 +8122,36 @@
         {
           "path": "licenses/texts/0d25d03b5ab49576178ad0cae7a2648d12c17ad0452fe49c07e55e4b59aa5257.txt",
           "sha256": "0d25d03b5ab49576178ad0cae7a2648d12c17ad0452fe49c07e55e4b59aa5257"
+        }
+      ]
+    },
+    {
+      "id": "cargo:memoffset@0.9.1",
+      "name": "memoffset",
+      "version": "0.9.1",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/Gilnaa/memoffset",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/memoffset/0.9.1/download",
+        "integrity": "sha256:488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 Gilad Naaman"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/3234ac55816264ee7b6c7ee27efd61cf0a1fe775806870e3d9b4c41ea73c5cb1.txt",
+          "sha256": "3234ac55816264ee7b6c7ee27efd61cf0a1fe775806870e3d9b4c41ea73c5cb1"
         }
       ]
     },
@@ -7187,6 +8324,8 @@
         "runtime"
       ],
       "platforms": [
+        "macos-arm64",
+        "macos-x64",
         "windows-x64"
       ],
       "copyright": [
@@ -7446,6 +8585,68 @@
       ]
     },
     {
+      "id": "cargo:munge@0.4.7",
+      "name": "munge",
+      "version": "0.4.7",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/djkoloski/munge",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/munge/0.4.7/download",
+        "integrity": "sha256:5e17401f259eba956ca16491461b6e8f72913a0a114e39736ce404410f915a0c"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright 2024 David Koloski"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b9c981ef9c76c0188c3ea22dca3c54744ad228071229cde4ff532543e1146a88.txt",
+          "sha256": "b9c981ef9c76c0188c3ea22dca3c54744ad228071229cde4ff532543e1146a88"
+        }
+      ]
+    },
+    {
+      "id": "cargo:munge_macro@0.4.7",
+      "name": "munge_macro",
+      "version": "0.4.7",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/djkoloski/munge",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/munge_macro/0.4.7/download",
+        "integrity": "sha256:4568f25ccbd45ab5d5603dc34318c1ec56b117531781260002151b8530a9f931"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright 2024 David Koloski"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b9c981ef9c76c0188c3ea22dca3c54744ad228071229cde4ff532543e1146a88.txt",
+          "sha256": "b9c981ef9c76c0188c3ea22dca3c54744ad228071229cde4ff532543e1146a88"
+        }
+      ]
+    },
+    {
       "id": "cargo:native-tls@0.2.18",
       "name": "native-tls",
       "version": "0.2.18",
@@ -7560,6 +8761,8 @@
         "runtime"
       ],
       "platforms": [
+        "macos-arm64",
+        "macos-x64",
         "windows-x64"
       ],
       "copyright": [
@@ -7669,6 +8872,41 @@
       ]
     },
     {
+      "id": "cargo:num-bigint@0.4.8",
+      "name": "num-bigint",
+      "version": "0.4.8",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rust-num/num-bigint",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/num-bigint/0.4.8/download",
+        "integrity": "sha256:c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2014 The Rust Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb.txt",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
       "id": "cargo:num-conv@0.2.2",
       "name": "num-conv",
       "version": "0.2.2",
@@ -7720,6 +8958,41 @@
         "runtime"
       ],
       "platforms": [
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2014 The Rust Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb.txt",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
+      "id": "cargo:num-integer@0.1.47",
+      "name": "num-integer",
+      "version": "0.1.47",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rust-num/num-integer",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/num-integer/0.1.47/download",
+        "integrity": "sha256:7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
         "windows-x64"
       ],
       "copyright": [
@@ -8315,6 +9588,41 @@
       ]
     },
     {
+      "id": "cargo:oid-registry@0.8.1",
+      "name": "oid-registry",
+      "version": "0.8.1",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rusticata/oid-registry",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/oid-registry/0.8.1/download",
+        "integrity": "sha256:12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 Pierre Chifflier"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513.txt",
+          "sha256": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
       "id": "cargo:once_cell@1.21.4",
       "name": "once_cell",
       "version": "1.21.4",
@@ -8538,6 +9846,45 @@
       ]
     },
     {
+      "id": "cargo:parking@2.2.1",
+      "name": "parking",
+      "version": "2.2.1",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/smol-rs/parking",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/parking/2.2.1/download",
+        "integrity": "sha256:f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
+      },
+      "licenseExpression": "Apache-2.0 OR MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright 2014-2020 The Rust Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        },
+        {
+          "path": "licenses/texts/9a6d7a3c1b8edcc706c4b6c37f8dae9a77f02c7f9051df603f975db136b55419.txt",
+          "sha256": "9a6d7a3c1b8edcc706c4b6c37f8dae9a77f02c7f9051df603f975db136b55419"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
       "id": "cargo:parking_lot@0.12.5",
       "name": "parking_lot",
       "version": "0.12.5",
@@ -8692,6 +10039,37 @@
       "scope": [
         "runtime",
         "test"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2016 Jonathan Creekmore"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b7c76ff4466a3aeb6a7d903e81b651335e97d64ecb857e2ee9812a36c6fd1acf.txt",
+          "sha256": "b7c76ff4466a3aeb6a7d903e81b651335e97d64ecb857e2ee9812a36c6fd1acf"
+        }
+      ]
+    },
+    {
+      "id": "cargo:pem@4.0.1",
+      "name": "pem",
+      "version": "4.0.1",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/jcreekmore/pem-rs",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/pem/4.0.1/download",
+        "integrity": "sha256:2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
       ],
       "platforms": [
         "macos-arm64",
@@ -9418,6 +10796,68 @@
       ]
     },
     {
+      "id": "cargo:ptr_meta@0.3.2",
+      "name": "ptr_meta",
+      "version": "0.3.2",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rkyv/ptr_meta",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/ptr_meta/0.3.2/download",
+        "integrity": "sha256:743da816b98c921cdbe8628ef7381b76f25ecf4da599fc80aca90eae7ef70cc0"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright 2021 David Koloski"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/635111a955495b5d8d34b8052f69656e8e45f6437f9266329077b9aad5fbe8d3.txt",
+          "sha256": "635111a955495b5d8d34b8052f69656e8e45f6437f9266329077b9aad5fbe8d3"
+        }
+      ]
+    },
+    {
+      "id": "cargo:ptr_meta_derive@0.3.2",
+      "name": "ptr_meta_derive",
+      "version": "0.3.2",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rkyv/ptr_meta",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/ptr_meta_derive/0.3.2/download",
+        "integrity": "sha256:1c8d9ca532f185d5d4db7a7c9d51420b452168ea1c2b913953281bd6fe1fcbd0"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright 2021 David Koloski"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/635111a955495b5d8d34b8052f69656e8e45f6437f9266329077b9aad5fbe8d3.txt",
+          "sha256": "635111a955495b5d8d34b8052f69656e8e45f6437f9266329077b9aad5fbe8d3"
+        }
+      ]
+    },
+    {
       "id": "cargo:pxfm@0.1.30",
       "name": "pxfm",
       "version": "0.1.30",
@@ -9629,6 +11069,41 @@
       ]
     },
     {
+      "id": "cargo:quinn-udp@0.6.3",
+      "name": "quinn-udp",
+      "version": "0.6.3",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/quinn-rs/quinn",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/quinn-udp/0.6.3/download",
+        "integrity": "sha256:47091c86514c2e11452cb228dee77037334b99d92a23e4c69aa5982261f39247"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2018 The quinn Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/4b2d0aca6789fa39e03d6738e869ea0988cceba210ca34ebb59c15c463e93a04.txt",
+          "sha256": "4b2d0aca6789fa39e03d6738e869ea0988cceba210ca34ebb59c15c463e93a04"
+        },
+        {
+          "path": "licenses/texts/c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4.txt",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ]
+    },
+    {
       "id": "cargo:quinn@0.11.12",
       "name": "quinn",
       "version": "0.11.12",
@@ -9696,6 +11171,37 @@
         {
           "path": "licenses/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt",
           "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rancor@0.1.3",
+      "name": "rancor",
+      "version": "0.1.3",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rkyv/rancor",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rancor/0.1.3/download",
+        "integrity": "sha256:9b534442d0fcdb55d66f373d9cac6d33b6293a2335bc2136dbd06ce0e87d2572"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright 2023 David Koloski"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/744ba853c063f56a8d79385406413e5e3600adbc6aae359c74022701fb55a42a.txt",
+          "sha256": "744ba853c063f56a8d79385406413e5e3600adbc6aae359c74022701fb55a42a"
         }
       ]
     },
@@ -10152,7 +11658,8 @@
       "selectedLicense": "MIT",
       "modified": false,
       "scope": [
-        "runtime"
+        "runtime",
+        "test"
       ],
       "platforms": [
         "macos-arm64",
@@ -10211,6 +11718,41 @@
         {
           "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
           "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rcgen@0.14.12",
+      "name": "rcgen",
+      "version": "0.14.12",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rustls/rcgen",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rcgen/0.14.12/download",
+        "integrity": "sha256:583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2019-2026 est31 <MTest31@outlook.com> and contributors"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        },
+        {
+          "path": "licenses/texts/debe6fed7ac143217c7f533759c54b14f18cd01d5fe195c51d83c2ae2d136cb4.txt",
+          "sha256": "debe6fed7ac143217c7f533759c54b14f18cd01d5fe195c51d83c2ae2d136cb4"
         }
       ]
     },
@@ -10321,6 +11863,37 @@
         {
           "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
           "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rend@0.5.4",
+      "name": "rend",
+      "version": "0.5.4",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/djkoloski/rend",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rend/0.5.4/download",
+        "integrity": "sha256:663ba70707f96e871406fe10d68128412e619b06d1d47cb91c3a4c6501176240"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright 2021 David Koloski"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/635111a955495b5d8d34b8052f69656e8e45f6437f9266329077b9aad5fbe8d3.txt",
+          "sha256": "635111a955495b5d8d34b8052f69656e8e45f6437f9266329077b9aad5fbe8d3"
         }
       ]
     },
@@ -10546,6 +12119,72 @@
       ]
     },
     {
+      "id": "cargo:rkyv@0.8.18",
+      "name": "rkyv",
+      "version": "0.8.18",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rkyv/rkyv",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rkyv/0.8.18/download",
+        "integrity": "sha256:d9776093b7ca170454ab1406954f7b7d97a57c51dc6c0642957fb2ef25c2d399"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright 2021 David Koloski"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/635111a955495b5d8d34b8052f69656e8e45f6437f9266329077b9aad5fbe8d3.txt",
+          "sha256": "635111a955495b5d8d34b8052f69656e8e45f6437f9266329077b9aad5fbe8d3"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rkyv_derive@0.8.18",
+      "name": "rkyv_derive",
+      "version": "0.8.18",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rkyv/rkyv",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rkyv_derive/0.8.18/download",
+        "integrity": "sha256:1c25ef604ac7dd839d44d64648952ea23c97866f124ff671b0ed2cf3ad9bb06e"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright 2021 David Koloski"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652.txt",
+          "sha256": "30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652"
+        },
+        {
+          "path": "licenses/texts/635111a955495b5d8d34b8052f69656e8e45f6437f9266329077b9aad5fbe8d3.txt",
+          "sha256": "635111a955495b5d8d34b8052f69656e8e45f6437f9266329077b9aad5fbe8d3"
+        }
+      ]
+    },
+    {
       "id": "cargo:roxmltree@0.20.0",
       "name": "roxmltree",
       "version": "0.20.0",
@@ -10578,6 +12217,476 @@
         {
           "path": "licenses/texts/fffe218c1e349e1d482a05677f2ce850502f88298174d77f6ac7c04821db7899.txt",
           "sha256": "fffe218c1e349e1d482a05677f2ce850502f88298174d77f6ac7c04821db7899"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-crypto@0.21.5",
+      "name": "rtc-crypto",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-crypto/0.21.5/download",
+        "integrity": "sha256:5d8d97cafd8fb9a76f0bfe73b42d80c32455d22eefaee2a37fba6d697f617d95"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-datachannel@0.21.5",
+      "name": "rtc-datachannel",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-datachannel/0.21.5/download",
+        "integrity": "sha256:f5129dead6a4aa6611775c35e97b108edd9f256f17d9f4f75968249a347c15ef"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-dtls@0.21.5",
+      "name": "rtc-dtls",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-dtls/0.21.5/download",
+        "integrity": "sha256:4435dc4ec580ec5faa26bd987deb1fbf60d8f77a4eaed4c12de385751ea796e9"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-ice@0.21.5",
+      "name": "rtc-ice",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-ice/0.21.5/download",
+        "integrity": "sha256:377f4a3207a4dfc3da18806b71e0903112142fc2a44c51567bfab2a47719cef7"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-interceptor@0.21.5",
+      "name": "rtc-interceptor",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-interceptor/0.21.5/download",
+        "integrity": "sha256:bb6dc27ca0a2e7bcd96feaee466343719d03f8046c47258b0e139430cb941256"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-mdns@0.21.5",
+      "name": "rtc-mdns",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-mdns/0.21.5/download",
+        "integrity": "sha256:d84353697bb6e5b04b702b0b06cd91ced79d54fa79492dbd2c3fed02745d240a"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-media@0.21.5",
+      "name": "rtc-media",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-media/0.21.5/download",
+        "integrity": "sha256:c87b5d2af1098319d7ffb9aa4cb0b95cf4e804a3362bfdd08950d001ddc94e6d"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-rtcp@0.21.5",
+      "name": "rtc-rtcp",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-rtcp/0.21.5/download",
+        "integrity": "sha256:35df8a8a88dae5dd557233af026278ecaa0d935a112b86292170dca13be3a662"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-rtp@0.21.5",
+      "name": "rtc-rtp",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-rtp/0.21.5/download",
+        "integrity": "sha256:c161d753dcacdec9b8ad11b381ae55927cfb9b964ca133caa899b6aa4627e289"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-sctp@0.21.5",
+      "name": "rtc-sctp",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-sctp/0.21.5/download",
+        "integrity": "sha256:5819c9bcf16e079d29c449cff1d26819f48986dcc0ca747215a70c3f9a776ac7"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-sdp@0.21.5",
+      "name": "rtc-sdp",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-sdp/0.21.5/download",
+        "integrity": "sha256:b507410cb9cee6c6712396044af299233b4800624b2ce0b6f68641348a36df75"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-shared@0.21.5",
+      "name": "rtc-shared",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-shared/0.21.5/download",
+        "integrity": "sha256:a975993e542da47b32c6ef36631c6888cd4a82eeced1756a6e3b212f888719a3"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-srtp@0.21.5",
+      "name": "rtc-srtp",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-srtp/0.21.5/download",
+        "integrity": "sha256:9897cb13293c8573e7e3ecbbd6166945073c8caec673f237d702bff4b79c36bb"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-stun@0.21.5",
+      "name": "rtc-stun",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-stun/0.21.5/download",
+        "integrity": "sha256:329a19478d83feb285918ba6941c3faba48db63289ac1509faff694918547e81"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc-turn@0.21.5",
+      "name": "rtc-turn",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc-turn/0.21.5/download",
+        "integrity": "sha256:a0877bf323f45c88da283de19f00ddbbb746e4e097bff811da6bdb279211084e"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rtc@0.21.5",
+      "name": "rtc",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rtc/0.21.5/download",
+        "integrity": "sha256:b72ae76f3444669450dc085a058739abeccd53178d215c06a71c7c59b01d50bd"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2021 WebRTC.rs"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/56cc6c08157f4faf70d351b3a7ceac143399d5359a78c180e06dcd0390784f4d.txt",
+          "sha256": "56cc6c08157f4faf70d351b3a7ceac143399d5359a78c180e06dcd0390784f4d"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
         }
       ]
     },
@@ -10649,6 +12758,41 @@
         {
           "path": "licenses/texts/c9a75f18b9ab2927829a208fc6aa2cf4e63b8420887ba29cdb265d6619ae82d5.txt",
           "sha256": "c9a75f18b9ab2927829a208fc6aa2cf4e63b8420887ba29cdb265d6619ae82d5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:rusticata-macros@4.1.0",
+      "name": "rusticata-macros",
+      "version": "4.1.0",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rusticata/rusticata-macros",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/rusticata-macros/4.1.0/download",
+        "integrity": "sha256:faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 Pierre Chifflier"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513.txt",
+          "sha256": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
         }
       ]
     },
@@ -10989,6 +13133,41 @@
         {
           "path": "licenses/texts/cb3c929a05e6cbc9de9ab06a4c57eeb60ca8c724bef6c138c87d3a577e27aa14.txt",
           "sha256": "cb3c929a05e6cbc9de9ab06a4c57eeb60ca8c724bef6c138c87d3a577e27aa14"
+        }
+      ]
+    },
+    {
+      "id": "cargo:sansio@1.0.1",
+      "name": "sansio",
+      "version": "1.0.1",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/sansio",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/sansio/1.0.1/download",
+        "integrity": "sha256:c62751faa8bc286982334a082fe125184a29fc89d17775766e4f891b7d726980"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2021 WebRTC.rs"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/56cc6c08157f4faf70d351b3a7ceac143399d5359a78c180e06dcd0390784f4d.txt",
+          "sha256": "56cc6c08157f4faf70d351b3a7ceac143399d5359a78c180e06dcd0390784f4d"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
         }
       ]
     },
@@ -11838,6 +14017,44 @@
       ]
     },
     {
+      "id": "cargo:sha1@0.11.0",
+      "name": "sha1",
+      "version": "0.11.0",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/RustCrypto/hashes",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/sha1/0.11.0/download",
+        "integrity": "sha256:aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2006-2009 Graydon Hoare",
+        "Copyright (c) 2009-2013 Mozilla Foundation",
+        "Copyright (c) 2016 Artyom Pavlov",
+        "Copyright (c) 2016-2026 The RustCrypto Project Developers"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/831e0f43ad0bf014c1c4fec5767aae470434c1d66d6e671be2d823e729063e25.txt",
+          "sha256": "831e0f43ad0bf014c1c4fec5767aae470434c1d66d6e671be2d823e729063e25"
+        },
+        {
+          "path": "licenses/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        }
+      ]
+    },
+    {
       "id": "cargo:sha2@0.10.9",
       "name": "sha2",
       "version": "0.10.9",
@@ -12062,6 +14279,8 @@
         "runtime"
       ],
       "platforms": [
+        "macos-arm64",
+        "macos-x64",
         "windows-x64"
       ],
       "copyright": [],
@@ -12679,6 +14898,41 @@
       ]
     },
     {
+      "id": "cargo:substring@1.4.5",
+      "name": "substring",
+      "version": "1.4.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/Anders429/substring",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/substring/1.4.5/download",
+        "integrity": "sha256:42ee6433ecef213b2e72f587ef64a2f5943e7cd16fbd82dbe8bc07486c534c86"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2021 Anders Evensen"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/106653ff1a44c315af35725d5bbc88a3c9e5d83ecdd9ae7c76bb32312e1f4979.txt",
+          "sha256": "106653ff1a44c315af35725d5bbc88a3c9e5d83ecdd9ae7c76bb32312e1f4979"
+        },
+        {
+          "path": "licenses/texts/c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4.txt",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ]
+    },
+    {
       "id": "cargo:subtle@2.6.1",
       "name": "subtle",
       "version": "2.6.1",
@@ -12892,6 +15146,37 @@
       ]
     },
     {
+      "id": "cargo:synstructure@0.13.2",
+      "name": "synstructure",
+      "version": "0.13.2",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/mystor/synstructure",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/synstructure/0.13.2/download",
+        "integrity": "sha256:728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright 2016 Nika Layzell"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/219920e865eee70b7dcfc948a86b099e7f4fe2de01bcca2ca9a20c0a033f2b59.txt",
+          "sha256": "219920e865eee70b7dcfc948a86b099e7f4fe2de01bcca2ca9a20c0a033f2b59"
+        }
+      ]
+    },
+    {
       "id": "cargo:synstructure@0.14.0",
       "name": "synstructure",
       "version": "0.14.0",
@@ -13006,7 +15291,8 @@
       "selectedLicense": "Apache-2.0",
       "modified": true,
       "scope": [
-        "runtime"
+        "runtime",
+        "test"
       ],
       "platforms": [
         "macos-arm64",
@@ -14532,6 +16818,41 @@
       ]
     },
     {
+      "id": "cargo:unicase@2.10.0",
+      "name": "unicase",
+      "version": "2.10.0",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/seanmonstar/unicase",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/unicase/2.10.0/download",
+        "integrity": "sha256:357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2014-2026 Sean McArthur"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/4f6bd11a0f17fe5b085ace1daaedb7b002a08316850dd9577c246c6a68a68e8c.txt",
+          "sha256": "4f6bd11a0f17fe5b085ace1daaedb7b002a08316850dd9577c246c6a68a68e8c"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
       "id": "cargo:unicode-casefold@0.2.0",
       "name": "unicode-casefold",
       "version": "0.2.0",
@@ -14615,7 +16936,8 @@
       "selectedLicense": "MIT",
       "modified": false,
       "scope": [
-        "runtime"
+        "runtime",
+        "test"
       ],
       "platforms": [
         "windows-x64"
@@ -15187,6 +17509,41 @@
         {
           "path": "licenses/texts/e271993808fec50ab29350b39539cdec611a9103f827e0aa26d61da70e2d33f8.txt",
           "sha256": "e271993808fec50ab29350b39539cdec611a9103f827e0aa26d61da70e2d33f8"
+        }
+      ]
+    },
+    {
+      "id": "cargo:webrtc@0.21.5",
+      "name": "webrtc",
+      "version": "0.21.5",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/webrtc-rs/webrtc",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/webrtc/0.21.5/download",
+        "integrity": "sha256:5f2002ab11d130ba5a3a7e59c17c80a8b9d1e7e9cc77fed22e0e8c153a8729fe"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2021 WebRTC.rs"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/56cc6c08157f4faf70d351b3a7ceac143399d5359a78c180e06dcd0390784f4d.txt",
+          "sha256": "56cc6c08157f4faf70d351b3a7ceac143399d5359a78c180e06dcd0390784f4d"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
         }
       ]
     },
@@ -15938,7 +18295,8 @@
       "selectedLicense": "MIT",
       "modified": false,
       "scope": [
-        "runtime"
+        "runtime",
+        "test"
       ],
       "platforms": [
         "windows-x64"
@@ -16205,6 +18563,41 @@
       ]
     },
     {
+      "id": "cargo:x509-parser@0.18.1",
+      "name": "x509-parser",
+      "version": "0.18.1",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/rusticata/x509-parser",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/x509-parser/0.18.1/download",
+        "integrity": "sha256:d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 Pierre Chifflier"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513.txt",
+          "sha256": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        }
+      ]
+    },
+    {
       "id": "cargo:xmlwriter@0.1.0",
       "name": "xmlwriter",
       "version": "0.1.0",
@@ -16263,6 +18656,41 @@
         {
           "path": "licenses/texts/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt",
           "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+        }
+      ]
+    },
+    {
+      "id": "cargo:yasna@0.6.0",
+      "name": "yasna",
+      "version": "0.6.0",
+      "ecosystem": "cargo",
+      "repository": "https://github.com/qnighy/yasna.rs",
+      "source": {
+        "url": "https://crates.io/api/v1/crates/yasna/0.6.0/download",
+        "integrity": "sha256:b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
+      },
+      "licenseExpression": "MIT OR Apache-2.0",
+      "selectedLicense": "MIT",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2016 Masaki Hara"
+      ],
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/2a7df90e60fd5512b8bca35d3ce90e068f21c52d962855053fd1d9e2e7ca0f16.txt",
+          "sha256": "2a7df90e60fd5512b8bca35d3ce90e068f21c52d962855053fd1d9e2e7ca0f16"
+        },
+        {
+          "path": "licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
         }
       ]
     },

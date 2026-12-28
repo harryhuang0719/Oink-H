@@ -723,6 +723,7 @@ mod tests {
                     facts: Some(std::sync::Arc::new(facts)),
                     added_by: None,
                     added_at_ms: 0,
+                    membership: [1; 32],
                     last_connected_ms: None,
                     address_stale: false,
                     protocol_incompatible: false,

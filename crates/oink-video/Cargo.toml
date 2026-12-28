@@ -1,0 +1,45 @@
+[package]
+name = "oink-video"
+description = "Native extended-display capture and WebRTC video for Oink-H"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+oink-foundation.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+# The Mac sends an extended display; a Windows viewer receives it natively.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+async-trait = "0.1"
+socket2 = "0.6"
+getrandom = "0.3"
+# Keep the async driver, Sans-I/O core and locked SCTP stack on the same patch.
+webrtc = { version = "=0.21.5", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
+rtc = { version = "=0.21.5", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+serde.workspace = true
+
+[build-dependencies]
+cc = "1.2"
+
+[features]
+test-support = []
+
+[[example]]
+name = "rtc_probe"
+required-features = ["test-support"]
+
+[[test]]
+name = "receiver_loopback"
+required-features = ["test-support"]
+
+[lints]
+workspace = true

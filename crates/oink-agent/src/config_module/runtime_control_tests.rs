@@ -1181,6 +1181,17 @@ async fn online_removal_retires_authority_without_discarding_queued_revocation()
     assert!(until(|| ready(&nodes)).await);
     let peer = nodes[1].identity.id();
     let original = nodes[1].group.applied().group;
+    let table = nodes[0].group.members();
+    let local = table.members.iter().find(|m| m.is_self).unwrap();
+    let viewer = table.members.iter().find(|m| m.device == peer).unwrap();
+    let grant =
+        crate::config::display_request_scope(original, (local.device, &local.membership), (peer, &viewer.membership));
+    nodes[0]
+        .config
+        .lock()
+        .unwrap()
+        .update(|s| s.display_request_scopes.push(grant))
+        .unwrap();
     let receiver = nodes[1].group.clone();
     let (entered, entering) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel();
@@ -1215,6 +1226,15 @@ async fn online_removal_retires_authority_without_discarding_queued_revocation()
     let delivered =
         until(|| nodes[1].group.applied().group != original && nodes[1].group.members().members.len() == 1).await;
     stop(&nodes).await;
+    assert!(
+        nodes[0]
+            .config
+            .lock()
+            .unwrap()
+            .settings
+            .display_request_scopes
+            .is_empty()
+    );
     assert!(draining, "removal must drain its signed revocation before closing C0");
     assert!(delivered, "the retained C0 must deliver the signed revocation");
 }

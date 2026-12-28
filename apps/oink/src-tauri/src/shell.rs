@@ -74,11 +74,14 @@ pub async fn shell_titlebar_center(
     }
 }
 
-struct WindowRequest(
-    View,
-    Activation,
-    Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
-);
+enum WindowRequest {
+    Normal(
+        View,
+        Activation,
+        Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    ),
+    Viewer(String),
+}
 
 fn enqueue(app: &AppHandle, request: WindowRequest) {
     let shell = app.state::<Shell>();
@@ -90,8 +93,10 @@ fn enqueue(app: &AppHandle, request: WindowRequest) {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         handle.state::<Shell>().creation.drain(|mut request| {
-            let view = request.0;
-            let reply = request.2.take();
+            let (label, reply) = match &mut request {
+                WindowRequest::Normal(view, _, reply) => (view.label().to_owned(), reply.take()),
+                WindowRequest::Viewer(label) => (label.clone(), None),
+            };
             #[cfg(windows)]
             let result = execute_request(&handle, request);
             #[cfg(target_os = "macos")]
@@ -101,7 +106,16 @@ fn enqueue(app: &AppHandle, request: WindowRequest) {
             };
             let result = result.map_err(|error| error.to_string());
             if let Err(error) = &result {
-                tracing::error!(view = view.label(), %error, "could not open product window");
+                tracing::error!(view = label, %error, "could not open product window");
+                if label.starts_with("viewer-") {
+                    crate::viewer::creation_failed(&handle, &label);
+                    crate::app::on_main(&handle, move |app| {
+                        if let Some(window) = app.get_webview_window(&label) {
+                            let _ = window.destroy();
+                        }
+                        window_destroyed(app, &label);
+                    });
+                }
             }
             if let Some(reply) = reply {
                 let _ = reply.send(result);
@@ -111,7 +125,10 @@ fn enqueue(app: &AppHandle, request: WindowRequest) {
 }
 
 fn execute_request(app: &AppHandle, request: WindowRequest) -> tauri::Result<()> {
-    let WindowRequest(view, activation, _) = request;
+    let (view, activation) = match request {
+        WindowRequest::Viewer(label) => return create_viewer(app, &label),
+        WindowRequest::Normal(view, activation, _) => (view, activation),
+    };
     #[cfg(windows)]
     {
         // Do not construct a new main window while quitting or handing it
@@ -158,7 +175,11 @@ pub fn open_normal(app: &AppHandle, view: View) {
 }
 
 pub fn open_with_activation(app: &AppHandle, view: View, activation: Activation) {
-    enqueue(app, WindowRequest(view, activation, None));
+    enqueue(app, WindowRequest::Normal(view, activation, None));
+}
+
+pub(crate) fn open_viewer(app: &AppHandle, label: String) {
+    enqueue(app, WindowRequest::Viewer(label));
 }
 
 #[tauri::command]
@@ -166,7 +187,7 @@ pub async fn shell_open(app: AppHandle, view: View) -> Result<(), String> {
     let (send, receive) = tokio::sync::oneshot::channel();
     enqueue(
         &app,
-        WindowRequest(view, OpenTrigger::WindowAction.activation(), Some(send)),
+        WindowRequest::Normal(view, OpenTrigger::WindowAction.activation(), Some(send)),
     );
     receive.await.map_err(|error| {
         tracing::error!(view = view.label(), %error, "window creation worker ended without a result");
@@ -209,9 +230,98 @@ fn builder(app: &AppHandle, view: View) -> WebviewWindowBuilder<'_, tauri::Wry, 
     builder
 }
 
+fn viewer_title(window: &str, source: &str) -> String {
+    const SUFFIX: &str = " — Oink-H";
+    let mut title: String = format!("{source} · {window}")
+        .chars()
+        .take(160 - SUFFIX.chars().count())
+        .collect();
+    title.push_str(SUFFIX);
+    title
+}
+
+pub(crate) fn extended_display_title(source: &str, language: oink_agent::config::UiLanguage) -> String {
+    use oink_agent::config::UiLanguage;
+    let label = match language {
+        UiLanguage::Auto => return extended_display_title(source, crate::system_locale::auto_language()),
+        UiLanguage::English => "Extended display",
+        UiLanguage::SimplifiedChinese => "扩展屏",
+        UiLanguage::TraditionalChinese => "延伸螢幕",
+        UiLanguage::Japanese => "拡張ディスプレイ",
+        UiLanguage::Korean => "확장 디스플레이",
+        UiLanguage::BrazilianPortuguese => "Tela estendida",
+    };
+    viewer_title(label, source)
+}
+
+const VIEWER_PAGE: &str = "index.html?view=viewer";
+
+fn viewer_navigation(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
+    if let Some(base) = dev_url {
+        return base.join(VIEWER_PAGE).is_ok_and(|page| page == *url);
+    }
+    matches!(
+        url.as_str(),
+        "tauri://localhost/index.html?view=viewer" | "http://tauri.localhost/index.html?view=viewer"
+    )
+}
+
+fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
+    let shell = app.state::<Shell>();
+    let generation = shell.window_ready.lock().unwrap().begin_creation(label);
+    let Some(session) = crate::viewer::preparing(app, label, generation) else {
+        shell.window_ready.lock().unwrap().forget(label);
+        sync_activation(app);
+        return Ok(());
+    };
+    #[cfg(target_os = "macos")]
+    {
+        crate::app_icon::dock(app, true);
+        app.set_activation_policy(tauri::ActivationPolicy::Regular)?;
+    }
+    let title = viewer_title(&session.source_window.title, &session.source_window.app_name);
+    let width = (session.geometry.width as f64).clamp(480.0, 1280.0);
+    let height =
+        (width * session.geometry.height as f64 / session.geometry.width.max(1) as f64 + 44.0).clamp(320.0, 900.0);
+    let dev_url = if tauri::is_dev() {
+        app.config().build.dev_url.clone()
+    } else {
+        None
+    };
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(VIEWER_PAGE.into()))
+        .on_navigation(move |url| viewer_navigation(url, dev_url.as_ref()))
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .title(title)
+        .inner_size(width, height)
+        .min_inner_size(320.0, 240.0)
+        .prevent_overflow()
+        .center()
+        .visible(false)
+        .focused(false)
+        .decorations(true)
+        .initialization_script(crate::app::ERROR_REPORTER)
+        .initialization_script(crate::system_locale::initialization_script())
+        .initialization_script(format!(
+            "Object.defineProperty(window, '__OINK_WINDOW_GENERATION__', {{value: {generation}}});"
+        ));
+    #[cfg(windows)]
+    let builder = builder.data_directory(oink_foundation::paths::data_dir().join("WebView2"));
+    let window = builder.build()?;
+    #[cfg(windows)]
+    return finish_normal_windows(app, window, true, false);
+    #[cfg(target_os = "macos")]
+    {
+        let reveal = shell.window_ready.lock().unwrap().created(label);
+        if reveal {
+            show_normal(app, &window)?;
+        }
+        Ok(())
+    }
+}
+
 #[tauri::command]
 pub fn shell_ready(app: AppHandle, window: tauri::WebviewWindow, generation: u32) {
-    if View::from_label(window.label()).is_none() {
+    if View::from_label(window.label()).is_none() && !crate::viewer::registered(&app, window.label()) {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -401,6 +511,12 @@ fn finish_normal_windows(
 
 #[cfg(target_os = "macos")]
 fn show_normal(app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    if crate::viewer::registered(app, window.label()) {
+        // An incoming session must not activate the application.
+        window.show()?;
+        crate::viewer::refresh_surface(app, window.label());
+        return Ok(());
+    }
     crate::window_paint_macos::show(app, window)
 }
 
@@ -412,6 +528,38 @@ fn show_normal(app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result<
         .lock()
         .unwrap()
         .take_activation(window.label());
+    show_windows(app, window, activation)
+}
+
+/// Called only for an explicit local action on the main window.
+pub(crate) fn restore_viewer(app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    if !app
+        .state::<Shell>()
+        .window_ready
+        .lock()
+        .unwrap()
+        .can_show(window.label())
+    {
+        return Err(tauri::Error::WindowNotFound);
+    }
+    // The taskbar may have minimized a natively revealed viewer before
+    // Tao recorded its visibility. Synchronize it before changing styles.
+    #[cfg(windows)]
+    window.show()?;
+    window.unminimize()?;
+    #[cfg(windows)]
+    show_windows(app, window, Activation::User)?;
+    #[cfg(target_os = "macos")]
+    {
+        window.show()?;
+        window.set_focus()?;
+    }
+    crate::viewer::refresh_surface(app, window.label());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn show_windows(app: &AppHandle, window: &tauri::WebviewWindow, activation: Activation) -> tauri::Result<()> {
     let visible = window.is_visible()?;
     if window.label() == View::Main.label()
         && let Some(backend) = app.try_state::<crate::app::Backend>()
@@ -448,6 +596,9 @@ fn show_normal(app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result<
         }
     }
     tracing::info!(view = window.label(), "ready product window shown");
+    if activation == Activation::Background && window.label().starts_with("viewer-") {
+        crate::viewer::refresh_surface(app, window.label());
+    }
     crate::live_views::refresh(app);
     Ok(())
 }
@@ -458,7 +609,7 @@ pub fn sync_activation(app: &AppHandle) {
         let normal = app
             .webview_windows()
             .keys()
-            .any(|label| View::from_label(label).is_some());
+            .any(|label| View::from_label(label).is_some() || crate::viewer::registered(app, label));
         let policy = if normal {
             tauri::ActivationPolicy::Regular
         } else {
@@ -497,6 +648,7 @@ pub fn sync_activation(app: &AppHandle) {
 }
 
 pub fn shutdown(app: &AppHandle) {
+    crate::viewer::shutdown(app);
     app.state::<crate::app::Backend>().control.lock().unwrap().take();
     if let Some(remote) = &app.state::<crate::app::Backend>().remote {
         remote.stop_following();
@@ -513,6 +665,42 @@ pub fn window_destroyed(app: &AppHandle, label: &str) {
         crate::main_window_macos::closed();
     }
     sync_activation(app);
+}
+
+#[test]
+fn viewer_titles_keep_source_and_product_for_long_window_names() {
+    let title = viewer_title(&"文".repeat(200), "工作室 Mac");
+    assert_eq!(title.chars().count(), 160);
+    assert!(title.starts_with("工作室 Mac · "));
+    assert!(title.ends_with(" — Oink-H"));
+}
+
+#[test]
+fn viewer_cannot_navigate_to_the_main_app_or_remote_pages() {
+    let allow = |url| viewer_navigation(&tauri::Url::parse(url).unwrap(), None);
+    assert!(allow("http://tauri.localhost/index.html?view=viewer"));
+    assert!(allow("tauri://localhost/index.html?view=viewer"));
+    assert!(!allow("http://tauri.localhost/index.html?view=main"));
+    assert!(!allow("https://example.com/index.html?view=viewer"));
+    assert!(!allow("http://localhost:1440/index.html?view=viewer"));
+}
+
+#[test]
+fn extended_display_titles_use_the_viewing_devices_language() {
+    use oink_agent::config::UiLanguage;
+    for (language, label) in [
+        (UiLanguage::English, "Extended display"),
+        (UiLanguage::SimplifiedChinese, "扩展屏"),
+        (UiLanguage::TraditionalChinese, "延伸螢幕"),
+        (UiLanguage::Japanese, "拡張ディスプレイ"),
+        (UiLanguage::Korean, "확장 디스플레이"),
+        (UiLanguage::BrazilianPortuguese, "Tela estendida"),
+    ] {
+        assert_eq!(
+            extended_display_title("工作室 Mac", language),
+            format!("工作室 Mac · {label} — Oink-H")
+        );
+    }
 }
 
 #[cfg(all(test, windows))]

@@ -80,6 +80,9 @@ fn stopped() -> ApiError {
 }
 pub(super) struct Shared {
     pub source_grants: Option<oink_clipboard::content::grants::SourceGrants>,
+    // During a deferred native projection, the published table can still
+    // contain a removed member. W0 must not rely on that stale authority.
+    pub retired_display_members: Snapshot<Vec<DeviceId>>,
     pub members: Snapshot<MemberTable>,
     pub applied: Snapshot<AppliedState>,
     pub displays: Snapshot<LocalDisplays>,
@@ -475,6 +478,9 @@ impl Owner {
         {
             let _gate = deps.owner_gate.lock().map_err(|e| fail(&e))?;
             let mut owner_config = deps.config.lock().map_err(|e| fail(&e))?;
+            if author_group_registers {
+                owner_config.prune_display_access(device, state.roster());
+            }
             let mut next_owner = owner_config.owner().clone();
             next_owner.switch_group(anchor.group, device).map_err(|e| fail(&e))?;
             let pause = dto::LocalPauseState::from_raw(
@@ -506,6 +512,7 @@ impl Owner {
             members: state.roster().members().map(|m| m.device).collect(),
             layout: layout.clone(),
             owners: owners.clone(),
+            live_owners: owners.clone(),
             layout_source: value.source().map_err(|e| fail(&e))?,
             version: version.clone(),
             paused: false,
@@ -531,6 +538,7 @@ impl Owner {
         };
         let shared = Arc::new(Shared {
             source_grants,
+            retired_display_members: Snapshot::default(),
             members: Snapshot::default(),
             applied: Snapshot::new(applied),
             displays: Snapshot::new(LocalDisplays {

@@ -1,6 +1,6 @@
 //! Single-phase native owner transaction and exact-boot request deduplication.
 use super::{
-    model,
+    extension, model,
     state::{preference, unavailable},
     types::*,
     wire,
@@ -465,7 +465,14 @@ impl Node {
                 "Visibility references an unknown screen",
             ));
         }
-        {
+        let supplied = request.native_token().map_err(wire::invalid)?.map(|t| t.0);
+        if supplied.as_deref().is_some_and(extension::scoped) && (origins.is_empty() || !bits.is_empty()) {
+            return Err(fail(
+                ErrorCode::SettingDisabled,
+                "An extended display move cannot edit visibility",
+            ));
+        }
+        let (sync_enabled, disable_hidden) = {
             let stored = lock(&self.inner.config);
             let owner = stored.owner();
             if request.preference_revision().map_err(wire::invalid)?
@@ -473,31 +480,57 @@ impl Node {
             {
                 return Err(fail(ErrorCode::StaleState, "Owner preference changed"));
             }
-            if !origins.is_empty() {
-                if !stored.settings.sync_system_arrangement {
-                    return Err(fail(ErrorCode::SettingDisabled, "System arrangement sync is off"));
-                }
-                if request.native_token().map_err(wire::invalid)?.map(|t| t.0) != Some(model::hash(&current)) {
+            (
+                stored.settings.sync_system_arrangement,
+                stored.settings.disable_hidden_displays,
+            )
+        };
+        if !origins.is_empty() {
+            let token = model::hash(&current);
+            let bound_screen = if sync_enabled {
+                if supplied.as_ref() != Some(&token) {
                     return Err(fail(ErrorCode::NativeChanged, "Native display configuration changed"));
                 }
-                current
-                    .with_origins(&origins)
-                    .map_err(|e| fail(ErrorCode::Disconnected, e.to_string()))?;
+                None
+            } else {
+                // The source, not the requesting peer, chooses the only
+                // non-primary screen that this session is allowed to move.
+                let binding = self
+                    .active_extension(peer)
+                    .filter(|b| b.screen.device.0 == self.id())
+                    .ok_or_else(|| fail(ErrorCode::SettingDisabled, "System arrangement sync is off"))?;
+                if !bits.is_empty()
+                    || supplied.is_none()
+                    || supplied != binding.token(peer, &token)
+                    || current.displays.iter().any(|d| d.mirror_of.is_some())
+                {
+                    return Err(fail(ErrorCode::NativeChanged, "Extended display authorization changed"));
+                }
+                Some(binding.screen)
+            };
+            let target = current
+                .with_origins(&origins)
+                .map_err(|e| fail(ErrorCode::Disconnected, e.to_string()))?;
+            if let Some(screen) = bound_screen {
+                let applied = config.applied();
+                let snapshot = super::render::capture(&applied.layout, &applied.owners);
+                let baseline = native_state(screen.device, &current)?;
+                if !snapshot.native.iter().any(|n| model::same_native(n, &baseline)) {
+                    return Err(fail(ErrorCode::NativeChanged, "Extended display inventory changed"));
+                }
+                extension::move_one(&snapshot, &screen, &native_state(screen.device, &target)?)?;
             }
         }
-        let settings = self.settings();
-        let write_visibility =
-            cfg!(windows) && settings.sync_system_arrangement && settings.disable_hidden_displays && !bits.is_empty();
+        let write_visibility = cfg!(windows) && sync_enabled && disable_hidden && !bits.is_empty();
         if !origins.is_empty() || write_visibility {
             // The backend rechecks the complete snapshot immediately before one
             // session-scoped OS transaction, then re-enumerates the result.
             #[cfg(windows)]
             let result = {
-                let settings = self.settings();
                 let layout = config.applied().layout.clone();
                 let visibility = current
                     .sources()
-                    .filter(|_| settings.disable_hidden_displays)
+                    .filter(|_| sync_enabled && disable_hidden)
                     .filter_map(|s| {
                         let requested = bits.iter().find(|b| b.screen.display == s.key).map(|b| b.disabled);
                         native_visibility(&layout, self.id(), &s.key, requested)

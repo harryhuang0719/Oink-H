@@ -20,9 +20,10 @@ import type { SpeakerAction, MicrophoneAction } from './devices/VolumeRow';
 import { freeGroup, mergeVisibleGroups } from './arrange/groups';
 import { Arrangement, type ScreenMove } from './arrange/Arrangement';
 import type { DeviceKey, Rect } from './api/types';
-import { bounds, type Screen } from './arrange/geometry';
+import { bounds, overlaps, type Screen } from './arrange/geometry';
+import { useDisplayWorkspace } from './window-share/useDisplayWorkspace';
 import { useHistory } from './arrange/useHistory';
-import { RENDER_SCALE, renderLayout, layoutPlacements, presentScreens, visibleScreens } from './arrange/adapter';
+import { RENDER_SCALE, renderLayout, layoutPlacements, presentScreens, visibleScreens, hasScreenVisibility } from './arrange/adapter';
 import { effectiveSystemSync, LayoutProfileFailure, type ArrangementSnapshot, type CommitRequest, type LayoutOperation, type OperationReply, type PreviewReply, type ProfileSummary } from './api/layoutProfiles';
 import { nativeLayout, profileErrorText, profileName, sameArrangement } from './arrange/snapshot';
 import { runOperation } from './arrange/operations';
@@ -119,6 +120,7 @@ export function App() {
     useEffect(()=>()=>controls.dispose(),[controls]);
     useEffect(()=>{controls.snapshot();},[state.cards,controls]);
     const devices=presentControls(state.cards,controlTargets,state.permissions);
+    const display = useDisplayWorkspace(view === 'main', platform, devices, state.permissions);
     // Native/menu callbacks may run again before React renders. Always build the
     // next toggle from the newest intent, never a captured render's old value.
     const currentDevices=()=>presentControls(agent.get().cards,controls.targets(),agent.get().permissions);
@@ -130,7 +132,7 @@ export function App() {
     const [navMode, setNavModeState] = useState<'devices' | 'add' | 'settings'>('devices');
     const [navSwitched,setNavSwitched] = useState(false);
     const [settingsMounted,setSettingsMounted] = useState(false);
-    const [screenOnly,setScreenOnly] = useState(false);
+    const [selectionIntent, setSelectionIntent] = useState<SelectMode>('plain');
     const [query, setQuery] = useState('');
     const [section, setSection] = useState<SectionId>('general');
     const [jump, setJump] = useState<SettingsJump | null>(null);
@@ -185,7 +187,7 @@ export function App() {
     const [createOpen, setCreateOpen] = useState(false);
     const [screenPreview, setScreenPreview] = useState<Record<string, Rect> | null>(null);
     const geometry = state.layout ? nativeLayout(state.layout, history.value?.native, history.value) : null;
-    const screens = presentScreens(geometry ? renderLayout(geometry,state.wallpapers,history.value?.placements) : [], devices);
+    const screens = presentScreens(geometry ? renderLayout(geometry,state.wallpapers,history.value?.placements) : [], devices, display.live);
     // A device-local editing preference; only manual canvas edits compact.
     const compactLayout = prefs.presentation.compact_layout;
     const setNavMode = (mode: typeof navMode) => {
@@ -198,23 +200,27 @@ export function App() {
     const selectDevice = (id: string) => {
         if (navOpen && selectedDevice === id) { setSelectedDevice(null); setSelected(null); setSelection([]); return; }
         if (devices.find(d => d.id === id)?.group === 'offline') return;
-        setSelectedDevice(id); setScreenOnly(false);
+        setSelectedDevice(id); setSelectionIntent('device');
         setSelected(screens.find(s => s.device === id)?.id ?? null);
         setSelection(screens.filter(s => s.device === id).map(s => s.id));
     };
     const selectScreen = (id: string | null, mode?: Exclude<SelectMode, 'plain'>) => {
-        // Only a multi-screen computer writing its system arrangement has single screens.
+        // A live extension may move independently of its physical siblings.
         const single = (screen: string) => {
             const member = visible.find(s => s.id === screen), device = member?.device;
-            return !!member && !!device && independent(member) && editable.has(device) && screens.filter(s => s.device === device).length > 1;
+            return !!member && !!device && independent(member) && screens.filter(s => s.device === device).length > 1;
         };
         const next = id ? nextSelection(selection, visible, id, mode ?? 'plain', single) : [];
         const primary = id && next.includes(id) ? id : next[0] ?? null;
-        setSelected(primary); setSelection(next); setScreenOnly(true);
+        setSelected(primary); setSelection(next); setSelectionIntent(mode ?? 'plain');
         const screen = screens.find(s => s.id === primary);
         const device = devices.find(d => d.id === screen?.device);
         setSelectedDevice(device && device.group !== 'offline' ? device.id : null);
     };
+    // Only an explicit group selection persists when the extension becomes editable.
+    const selectedGroup = selectionIntent === 'device' && selectedDevice
+        ? new Set(screens.filter(s => s.device === selectedDevice).map(s => s.id))
+        : selectionIntent === 'toggle' && selection.length > 1 ? new Set(selection) : undefined;
     const selectedGone = !!selectedDevice && !devices.some(d => d.id === selectedDevice && d.group !== 'offline');
     useEffect(() => { if (selectedGone) { setSelectedDevice(null); setSelected(null); setSelection([]); } }, [selectedGone]);
 
@@ -361,7 +367,13 @@ export function App() {
             const op = await operate(request_id => api.commitArrangement({ request_id, expected_token: token(), ...request }));
             if (op.status !== 'failed' && op.after && op.history_required) {
                 const observed = op.after;
-                history.settle(observed, m => m && { ...m, after: observed, native_restore_devices: [...new Set([...m.native_restore_devices, ...op.native_restore_devices])] });
+                // A UUID can bind after geometry has arrived. A content-only
+                // history echo intentionally ignores tokens, so use the owner's
+                // endpoints for a native move unless it merged earlier edits.
+                history.settle(observed, m => m && {
+                    ...m, before: !merge && nativeDevices.length ? op.before : m.before,
+                    after: observed, native_restore_devices: [...new Set([...m.native_restore_devices, ...op.native_restore_devices])],
+                });
             }
             else history.restore(checkpoint);
             if (op.status === 'partial') toast.warning({ title: tr('排列只应用到了部分设备'), description: ownerProblems(op) });
@@ -382,7 +394,14 @@ export function App() {
         }
         projection.update(layoutPlacements(state.layout, mergeVisibleGroups(screens, next)));
     };
-    const independent = (s: Screen) => !!profiles?.devices.some(d => d.device === s.device && effectiveSystemSync(d.sync_system_arrangement, d.availability !== 'offline' && !s.offline));
+    const extensionOnly = (screen: Screen) => {
+        if (!screen.virtual || screen.offline || screen.extension?.state !== 'ready') return false;
+        return !!profiles?.devices.some(d => d.device === screen.device && d.availability === 'ready'
+            && d.editable_extension?.device === screen.device && !!screen.displayKey
+            && d.editable_extension?.display === screen.displayKey);
+    };
+    const independent = (s: Screen) => extensionOnly(s) || !!profiles?.devices.some(d => d.device === s.device
+        && d.can_edit_screens && effectiveSystemSync(d.sync_system_arrangement, d.availability === 'ready' && !s.offline));
     /** Compaction changes only placements. A native drag reuses its final normal
      * preview token, so the drag and whole-computer translation commit together. */
     const saveSnapshot = (after: ArrangementSnapshot, label: string, merge?: string, preview?: PreviewReply) => {
@@ -497,7 +516,6 @@ export function App() {
     };
     // One native screen dragged inside a system-arranged computer: coalesced backend
     // previews while moving, one commit with the final plan token on release.
-    const editable = new Set((profiles?.devices ?? []).filter(d => effectiveSystemSync(d.sync_system_arrangement, d.availability !== 'offline') && d.can_edit_screens).map(d => d.device));
     const previewRects = (reply: PreviewReply) => {
         const placement = reply.placements.find(p => p.device === reply.native.device);
         if (!placement) return {};
@@ -519,7 +537,10 @@ export function App() {
             return;
         }
         const screen = screens.find(s => s.id === move.id), key = state.layout?.geometry.screens.find(s => `${s.key.device}:${s.key.display}` === move.id)?.key;
-        if (!screen || !key) return;
+        if (!screen || !key || !independent(screen)) {
+            previewer.cancel(); projection.close(); setScreenPreview(null);
+            return;
+        }
         if (move.type === 'drag') {
             if (savingLayout && !previewer.active) return;
             if (!previewer.active) previewer.begin(key);
@@ -537,13 +558,32 @@ export function App() {
         projection.linger();
         const present = history.checkpoint().present;
         if (!present) { setScreenPreview(null); return; }
-        const placements = present.placements.map(p => reply.placements.find(r => r.device === p.device && r.device === reply.native.device) ?? p);
+        const scoped = extensionOnly(screen);
+        const placements = scoped ? present.placements : present.placements.map(p => reply.placements.find(r => r.device === p.device && r.device === reply.native.device) ?? p);
         const native = present.native.map(n => n.device === reply.native.device ? reply.native : n);
         const released = { ...present, placements, native };
         const draftGeometry = geometry && nativeLayout(geometry, native, released);
         if (!draftGeometry) { setScreenPreview(null); return; }
-        const draft = presentScreens(renderLayout(draftGeometry, state.wallpapers, placements), devices);
+        const draft = presentScreens(renderLayout(draftGeometry, state.wallpapers, placements), devices, display.live);
         const visibleIds = new Set(visible.map(s => s.id));
+        if (scoped) {
+            // A session grant never translates or compacts another computer.
+            const moved = draft.find(s => s.id === screen.id);
+            if (!moved || !moved.extension || moved.extension.sessionId !== screen.extension?.sessionId) {
+                projection.close(); setScreenPreview(null); return;
+            }
+            if (draft.some(s => s.device !== screen.device && visibleIds.has(s.id) && overlaps(s, moved))) {
+                projection.close(); setScreenPreview(null);
+                toast.danger({ title: tr('无法移动屏幕'), description: tr('这个位置已有屏幕，请移到空闲的边缘。') });
+                return;
+            }
+            projection.update(placements, released);
+            projection.linger();
+            const done = saveSnapshot(released, move.label, undefined, reply);
+            setScreenPreview(null);
+            await done;
+            return;
+        }
         // A native preview constrains this computer's internal geometry. Resolve
         // canvas collisions on release just like a rigid drag, before compaction:
         // move this computer (including hidden siblings), keeping every peer fixed.
@@ -600,28 +640,30 @@ export function App() {
         else if (id === 'audio')
             await api.requestPermission('audio_capture');
         else
-            await api.requestPermission(id === 'input' ? 'input_monitoring' : id === 'network' ? 'local_network' : id);
+            await api.requestPermission(id === 'input' ? 'input_monitoring' : id === 'network' ? 'local_network' : id === 'screen' ? 'screen_recording' : id);
     };
     const openPermissionSettings = async (id: PermissionId) => {
         if (id === 'files') await enableFileProvider();
-        else await api.openPermissionSettings(id === 'input' ? 'input_monitoring' : id === 'network' ? 'local_network' : id === 'audio' ? 'audio_capture' : 'accessibility');
+        else await api.openPermissionSettings(id === 'input' ? 'input_monitoring' : id === 'network' ? 'local_network' : id === 'audio' ? 'audio_capture' : id === 'screen' ? 'screen_recording' : 'accessibility');
     };
     const accessibilityGrant = useGrant(grant, openPermissionSettings);
     // A screen is hidden by its own bit or by its device's screen sharing being off.
-    const menuScreens = (geometry?.geometry.screens ?? []).map(s => {
+    const menuScreens = (geometry?.geometry.screens ?? []).filter(s =>
+        hasScreenVisibility(s, devices.find(d => d.id === s.key.device)?.group)).map(s => {
         const sharing = history.value?.screen_shared?.find(d => d.device === s.key.device);
         const own = history.value?.disabled.find(d => d.screen.device === s.key.device && d.screen.display === s.key.display)?.disabled ?? s.hidden;
         return { id: `${s.key.device}:${s.key.display}`, key: s.key, device: s.key.device, name: s.display.name, hidden: own || (sharing ? !sharing.shared : s.device_disabled) };
     });
     const hiddenScreens = new Map<string, number>();
     for (const s of menuScreens) if (s.hidden) hiddenScreens.set(s.device, (hiddenScreens.get(s.device) ?? 0) + 1);
+    const screenEditPending = (id: string) => savingLayout || (devices.find(d => d.id === id)?.group !== 'offline'
+        && !!geometry?.geometry.screens.some(s => s.key.device === id && s.visibility_pending));
     const menu: Omit<SideContextMenuProps, 'children'> = {
-        devices, screens: menuScreens,
-        screenEditPending: savingLayout, editableScreenDevices: editable,
+        devices, screens: menuScreens, display, screenEditPending,
         onHideScreen: id => {
             const present = history.value;
             const key = menuScreens.find(s => s.id === id)?.key;
-            if (!present || !key || savingLayout || devices.find(d => d.id === key.device)?.group === 'offline') return;
+            if (!present || !key || screenEditPending(key.device) || devices.find(d => d.id === key.device)?.group === 'offline') return;
             const patch = { screen: key, disabled: true };
             const disabled = [...present.disabled.filter(d => d.screen.device !== key.device || d.screen.display !== key.display), patch];
             void commitEdit({ ...present, disabled }, tr('隐藏此屏幕'), undefined,
@@ -630,17 +672,15 @@ export function App() {
         // Hiding all turns the device's screen sharing off; showing all turns it back on and
         // clears every per-screen hidden bit of the device, as one undoable edit.
         onScreensHidden: (id, hidden) => {
+            const present = history.value;
+            if (!present || screenEditPending(id)) return;
             if (devices.find(d => d.id === id)?.group === 'offline') {
-                const present = history.value;
-                if (!present || savingLayout) return;
                 const sharing = [{ device: id, shared: !hidden }];
                 const screen_shared = [...(present.screen_shared ?? []).filter(d => d.device !== id), ...sharing];
                 void commitEdit({ ...present, screen_shared }, hidden ? tr('隐藏全部屏幕') : tr('显示全部屏幕'), undefined,
                     { placements: present.placements, native_plan_tokens: [], disabled: [], screen_shared: sharing }, []);
                 return;
             }
-            const present = history.value;
-            if (!present || savingLayout) return;
             if (hidden) {
                 const sharing = [{ device: id, shared: false }];
                 const screen_shared = [...(present.screen_shared ?? []).filter(d => d.device !== id), ...sharing];
@@ -677,9 +717,9 @@ export function App() {
     };
     useEffect(()=>{if(selected&&!visible.some(s=>s.id===selected)){setSelected(null);setSelection([]);}},[visible,selected]);
     const permissions: Record<PermissionId, PermState> = {
-        accessibility: 'unknown', input: 'unknown', network: 'unknown', files: 'unknown', audio: 'unknown',
+        accessibility: 'unknown', input: 'unknown', network: 'unknown', files: 'unknown', audio: 'unknown', screen: 'unknown',
     };
-    for (const [id, kind] of [['accessibility','accessibility'],['input','input_monitoring'],['network','local_network']] as const) {
+    for (const [id, kind] of [['accessibility','accessibility'],['input','input_monitoring'],['network','local_network'],['screen','screen_recording']] as const) {
         const permission = state.permissions.find(p => p.kind === kind)?.state;
         permissions[id] = permission === 'Granted' ? 'granted' : permission === 'NotApplicable' ? 'not_required' : permission === 'NotGranted' ? 'not_granted' : permission === 'NotDetermined' ? 'not_determined' : permission === 'Denied' ? 'denied' : 'unknown';
     }
@@ -713,7 +753,7 @@ export function App() {
                     } }} version={state.boot?.version ?? version} sideExtra={navMode === 'add' ? <SelfInfo container={winEl}/> : null} titleEnd={<><UpgradeButton/><PromoArea sponsor={!prefs.presentation.hide_sponsor} container={winEl}/></>} titleCenter={self?.paused ? <span className="win__paused"><PauseGlyph/>{tr('共享已暂停')}</span> : null} navBack={!remotePaused && platform === 'win' && navMode !== 'devices' ? { title: navMode === 'add' ? tr('添加设备') : tr('设置'), label: tr('返回设备列表'), onBack: () => setNavMode('devices') } : null} nav={collapsed => remotePaused ? null : <>
           <div className="nav-stack">
             {platform === 'win' && <RequestsGroup pairing={pairing} collapsed={collapsed} onExpand={() => setNavOpen(true)} hidden={navMode === 'settings'}/>}
-            <div className="nav-view" key={navMode} data-view={navMode} data-anim={navSwitched ? '' : undefined}>{platform === 'mac' && <><AddHead open={navMode !== 'devices'} title={navMode === 'add' ? tr('添加设备') : tr('设置')} onBack={() => setNavMode('devices')}/><RequestsGroup pairing={pairing} collapsed={collapsed} onExpand={() => setNavOpen(true)} hidden={navMode === 'settings'}/></>}{navMode === 'add' ? <AddPanel pairing={pairing}/> : navMode === 'settings' ? <SettingsNav platform={platform} query={query} onQuery={setQuery} active={section} onJump={id => setJump({ section: id, n: Date.now() })}/> : <DeviceList onGrantPermission={grantDevicePermission} onGrantAccessibility={() => { void accessibilityGrant.grant('accessibility'); }} devices={devices} selectedId={selectedDevice} onSelect={id => { setNavOpen(true); selectDevice(id); }} onToggle={toggle} onPause={menu.onPause} onSpeaker={menu.onSpeaker} onMicrophone={microphone} hiddenScreens={hiddenScreens} collapsed={collapsed} now={Date.now()} onReorder={(id, placement) => api.moveDeviceOrder(id, placement)}/>}</div>
+            <div className="nav-view" key={navMode} data-view={navMode} data-anim={navSwitched ? '' : undefined}>{platform === 'mac' && <><AddHead open={navMode !== 'devices'} title={navMode === 'add' ? tr('添加设备') : tr('设置')} onBack={() => setNavMode('devices')}/><RequestsGroup pairing={pairing} collapsed={collapsed} onExpand={() => setNavOpen(true)} hidden={navMode === 'settings'}/></>}{navMode === 'add' ? <AddPanel pairing={pairing}/> : navMode === 'settings' ? <SettingsNav platform={platform} query={query} onQuery={setQuery} active={section} onJump={id => setJump({ section: id, n: Date.now() })}/> : <DeviceList display={display} onGrantPermission={grantDevicePermission} onGrantAccessibility={() => { void accessibilityGrant.grant('accessibility'); }} devices={devices} selectedId={selectedDevice} onSelect={id => { setNavOpen(true); selectDevice(id); }} onToggle={toggle} onPause={menu.onPause} onSpeaker={menu.onSpeaker} onMicrophone={microphone} hiddenScreens={hiddenScreens} collapsed={collapsed} now={Date.now()} onReorder={(id, placement) => api.moveDeviceOrder(id, placement)}/>}</div>
           </div>
         </>}>
         {remotePaused ? <div className="disp"><div className="disp__canvas"><StartupPanel raw="rdp"/></div></div> : <div className="disp" data-hidden={navMode === 'settings' ? '' : undefined} aria-hidden={navMode === 'settings' || undefined} inert={navMode === 'settings'}>
@@ -729,7 +769,7 @@ export function App() {
               {/* Two screens with arrows closing their gap: compaction after a manual edit. */}
               <Tooltip interactive={false} placement="bottom" content={tr('自动靠拢')}><Button variant="ghost" size="sm" iconOnly aria-label={tr('自动靠拢')} aria-pressed={compactLayout} disabled={savingLayout} onClick={toggleCompact}><CompactIcon/></Button></Tooltip>
             </div>
-            <Arrangement platform={platform} screens={visible} geometryScreens={screens} onProjection={previewScreens} onScreensChange={(next, change) => { void saveScreens(next, change.label, change.merge); }} selectedId={selected} onSelect={selectScreen} settings={{ showHotZones: false, snapping: true, compact: compactLayout, padding: navOpen ? 24 : 48, step: 10 }} keyScope={canvas} hintId={hint} selectedGroup={!screenOnly && selectedDevice ? new Set(screens.filter(s => s.device === selectedDevice).map(s => s.id)) : selection.length > 1 ? new Set(selection) : undefined} contextFor={s => `screen:${s.id}`} screenEditable={s => !!s.device && editable.has(s.device) && independent(s)} screenPreview={screenPreview} onScreenMove={move => { void moveScreen(move); }}/>
+            <Arrangement platform={platform} screens={visible} geometryScreens={screens} onProjection={previewScreens} onScreensChange={(next, change) => { void saveScreens(next, change.label, change.merge); }} selectedId={selected} onSelect={selectScreen} settings={{ showHotZones: false, snapping: true, compact: compactLayout, padding: navOpen ? 24 : 48, step: 10 }} keyScope={canvas} hintId={hint} selectedGroup={selectedGroup} contextFor={s => `screen:${s.id}`} screenEditable={independent} screenPreview={screenPreview} onScreenMove={move => { void moveScreen(move); }}/>
           </div>
         </div>
         }

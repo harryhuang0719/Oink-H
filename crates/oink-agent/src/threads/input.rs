@@ -31,6 +31,22 @@ pub enum LocalUnlockAdmission {
 /// the queue is bounded and `InputThread::send` never blocks.
 #[derive(Debug)]
 pub enum InputCommand {
+    /// A bounded, single-consumer output route owned by the window-share task.
+    WindowShareOutput(tokio::sync::mpsc::Sender<(DeviceId, oink_foundation::window_share::WindowInput)>),
+    WindowShareSurface {
+        peer: DeviceId,
+        surface: oink_foundation::window_share::WindowSurface,
+    },
+    /// Installed only after the ordinary owner activated the authenticated source window.
+    WindowShareSource {
+        session_id: String,
+        peer: DeviceId,
+        geometry: oink_foundation::window_share::WindowGeometry,
+    },
+    WindowShareInput(oink_foundation::window_share::WindowInput),
+    WindowShareRelease {
+        session_id: String,
+    },
     #[cfg(debug_assertions)]
     DndWatchdogSnapshotForTest(std::sync::mpsc::SyncSender<String>),
     PrepareUpdate {
@@ -393,6 +409,8 @@ mod rate_budget;
 mod trail;
 
 struct Shared {
+    /// Windows already displays its own pointer for input forwarded by the viewer.
+    viewer_pointer: Arc<std::sync::atomic::AtomicBool>,
     commands: commands::Commands,
     status: Snapshot<InputStatus>,
     status_changed: tokio::sync::Notify,
@@ -449,6 +467,7 @@ impl InputThread {
         let inject_timing = inject.timing();
         let (done, received) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared {
+            viewer_pointer: Arc::default(),
             commands: commands::Commands::new(),
             status: Snapshot::new(InputStatus {
                 focus: Some(local),
@@ -480,6 +499,13 @@ impl InputThread {
             InputNotices(notices),
         ))
     }
+    pub(crate) fn begin_display_pointer(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.shared
+            .viewer_pointer
+            .store(false, std::sync::atomic::Ordering::Release);
+        Arc::clone(&self.shared.viewer_pointer)
+    }
+
     pub fn send(&self, command: InputCommand) {
         if self.shared.stopped.load(std::sync::atomic::Ordering::Acquire) {
             return;

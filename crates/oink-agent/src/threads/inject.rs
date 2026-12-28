@@ -1345,6 +1345,13 @@ impl Held {
                 },
                 *pressed,
             ),
+            InjectEvent::ReturnedPress { button } => (
+                InjectEvent::Button {
+                    button: *button,
+                    pressed: false,
+                },
+                true,
+            ),
             _ => return,
         };
         let held = self.0.entry(owner).or_default();
@@ -1375,6 +1382,19 @@ impl Held {
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
+    #[test]
+    fn a_returned_press_is_held_and_released_like_an_ordinary_press() {
+        use super::*;
+        use oink_input::MouseButton;
+        let button = MouseButton::Left;
+        let up = InjectEvent::Button { button, pressed: false };
+        let mut held = Held::default();
+        held.record(None, &InjectEvent::ReturnedPress { button });
+        assert_eq!(held.0[&None].as_slice(), std::slice::from_ref(&up));
+        held.record(None, &up);
+        assert!(held.0.is_empty());
+    }
+
     #[test]
     fn remote_modifier_cleanup_keeps_only_an_up_until_submission_succeeds() {
         use super::*;

@@ -68,6 +68,7 @@ const KINDS: &[StreamKind] = &[
     StreamKind::Input,
     StreamKind::Wallpaper,
     StreamKind::Dnd,
+    StreamKind::WindowShare,
 ];
 impl<O: Owner> Fixture<O> {
     pub(crate) async fn start() -> Self {
@@ -342,6 +343,76 @@ async fn read(rx: &mut RecvStream) -> Message {
     })
     .await
     .expect("opening arrives")
+}
+
+#[test]
+fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disconnect() {
+    use super::{diagnostics::DiagnosticsStreams, window_share::WindowStreams};
+    use crate::window_share::wire::Action;
+    use oink_foundation::window_share::{DISPLAY_CAPABILITY, DISPLAY_REQUEST_CAPABILITY};
+
+    crate::test_watchdog::run(module_path!(), "window_share_link_authority", Some(4), async {
+        let request = Action::RequestDisplay { id: "a".repeat(32) };
+        let close = Action::Close {
+            id: request.id().to_string(),
+            reason: None,
+        };
+        for omitted in [None, Some(DISPLAY_CAPABILITY), Some(DISPLAY_REQUEST_CAPABILITY)] {
+            let mut fixture = Fixture::<DiagnosticsStreams>::start_profile(2, omitted).await;
+            let (links, config) = fixture.context(0);
+            let local = links.id();
+            let peer = fixture.peer;
+            let mut sender = WindowStreams::new(links, config);
+            sender.link_ready(fixture.link, peer);
+            if omitted.is_some() {
+                assert_eq!(sender.send(peer, &request), Err(PostError::Closed));
+                if omitted == Some(DISPLAY_CAPABILITY) {
+                    assert_eq!(sender.send(peer, &close), Err(PostError::Closed));
+                }
+            } else {
+                let (links, config) = fixture.context(1);
+                let mut receiver = WindowStreams::new(links, config);
+                receiver.link_ready(fixture.remote_link, local);
+                sender.send(peer, &request).unwrap();
+                receiver.inbound(fixture.remote_inbound(StreamKind::WindowShare).await);
+                let wake = receiver.wake();
+                let messages = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let messages = receiver.poll();
+                        if !messages.is_empty() {
+                            return messages;
+                        }
+                        wake.notified().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(messages, [(local, request.clone())]);
+                sender.pause_changed(true);
+                assert_eq!(sender.take_closed(), [peer]);
+                assert_eq!(sender.send(peer, &request), Err(PostError::Closed));
+                sender.pause_changed(false);
+                sender.link_lost(fixture.link, peer, LinkLost::ConnectionLost);
+                assert_eq!(sender.take_closed(), [peer]);
+                assert_eq!(sender.send(peer, &request), Err(PostError::Closed));
+            }
+            drop(sender);
+            fixture.stop().await;
+        }
+
+        let fixture = Fixture::<DiagnosticsStreams>::start_relayed().await;
+        let (links, config) = fixture.context(0);
+        assert!(matches!(
+            links.links().by_peer(fixture.peer).unwrap().path,
+            LinkPath::Relayed { .. }
+        ));
+        let mut sender = WindowStreams::new(links, config);
+        sender.link_ready(fixture.link, fixture.peer);
+        assert_eq!(sender.send(fixture.peer, &request), Err(PostError::Closed));
+        assert_eq!(sender.send(fixture.peer, &close), Err(PostError::Closed));
+        drop(sender);
+        fixture.stop().await;
+    });
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! IPC commands. The gate serializes catalog edits and user operations; the
 //! owner gate separately fences platform transactions against device edits.
 use super::{
-    model, native,
+    extension, model, native,
     state::{preference_token, unavailable},
     types::*,
     wire,
@@ -598,16 +598,18 @@ impl Node {
                 {
                     return Err(stale());
                 }
+                let plan = extension::restricted_plan(&current, &target, &state.devices, &native_devices, None)?
+                    .unwrap_or(model::RestorePlan {
+                        snapshot: target,
+                        native_devices,
+                        adjustments,
+                    });
                 json(self.apply_profile_plan(
                     v.request_id,
                     digest.clone(),
                     OperationKind::Edit,
                     current,
-                    model::RestorePlan {
-                        snapshot: target,
-                        native_devices,
-                        adjustments,
-                    },
+                    plan,
                     true,
                 )?)?
             }
@@ -652,7 +654,8 @@ impl Node {
     fn preview_arrangement(&self, v: PreviewRequest, state: &LayoutProfilesState) -> Result<PreviewReply> {
         check(&v.expected_token, &state.token)?;
         let device = state.devices.iter().find(|d| d.device == v.device).ok_or_else(stale)?;
-        if !device.can_edit_screens {
+        let scoped = device.editable_extension.as_ref() == Some(&v.moved_screen);
+        if !device.can_edit_screens && !scoped {
             return Err(ProfileError::new(
                 if device.availability == Availability::Offline {
                     ErrorCode::OwnerOffline
@@ -677,7 +680,7 @@ impl Node {
             .iter()
             .position(|n| n.device == v.device)
             .ok_or_else(stale)?;
-        let original_native = current.native[native_index].clone();
+        let original_native = &current.native[native_index];
         let desired = Point::new(
             ((v.desired_canvas_origin.x - p.origin.x) / p.scale).round(),
             ((v.desired_canvas_origin.y - p.origin.y) / p.scale).round(),
@@ -687,50 +690,57 @@ impl Node {
             .iter()
             .position(|s| s.screen == v.moved_screen)
             .ok_or_else(stale)?;
-        let snapped = model::snap_native(&original_native, &v.moved_screen, desired);
-        // A native arrangement can only accept an edge-connected desktop. If
-        // the requested screen origin is not one of those positions, keep the
-        // OS-owned relative geometry and translate this computer's shared
-        // placement so the dragged screen still reaches the requested canvas
-        // point. This is the same rigid transform used when system sync is off.
-        let rigid = match snapped {
-            Ok(ref candidate) => candidate.screens[moved_index].origin != desired,
-            Err(ref error) if error.code == ErrorCode::Disconnected => true,
-            Err(error) => return Err(error),
-        };
-        if rigid {
-            let current_screen = original_native.screens[moved_index].origin;
-            let placement = current
-                .placements
-                .iter_mut()
-                .find(|p| p.device == v.device)
-                .expect("placement");
-            placement.origin.x += v.desired_canvas_origin.x - (p.origin.x + current_screen.x * p.scale);
-            placement.origin.y += v.desired_canvas_origin.y - (p.origin.y + current_screen.y * p.scale);
+        if scoped {
+            // Never translate the entire computer to satisfy a constrained
+            // extension drag. Only snap this one screen against fixed peers.
+            let origin = model::snap_extension(&current, original_native, moved_index, &p, desired)?;
+            current.native[native_index].screens[moved_index].origin = origin;
         } else {
-            let mut n = snapped.expect("non-rigid native preview");
-            // Main-display origin must remain zero. Moving it in the canvas
-            // changes every other native origin and shifts the transform equally.
-            let anchor = n
-                .screens
-                .iter()
-                .find(|s| s.screen == n.primary)
-                .ok_or_else(stale)?
-                .origin;
-            for s in &mut n.screens {
-                s.origin.x -= anchor.x;
-                s.origin.y -= anchor.y;
+            let snapped = model::snap_native(original_native, &v.moved_screen, desired);
+            // A native arrangement can only accept an edge-connected desktop. If
+            // the requested screen origin is not one of those positions, keep the
+            // OS-owned relative geometry and translate this computer's shared
+            // placement so the dragged screen still reaches the requested canvas
+            // point. This is the same rigid transform used when system sync is off.
+            let rigid = match snapped {
+                Ok(ref candidate) => candidate.screens[moved_index].origin != desired,
+                Err(ref error) if error.code == ErrorCode::Disconnected => true,
+                Err(error) => return Err(error),
+            };
+            if rigid {
+                let current_screen = original_native.screens[moved_index].origin;
+                let placement = current
+                    .placements
+                    .iter_mut()
+                    .find(|p| p.device == v.device)
+                    .expect("placement");
+                placement.origin.x += v.desired_canvas_origin.x - (p.origin.x + current_screen.x * p.scale);
+                placement.origin.y += v.desired_canvas_origin.y - (p.origin.y + current_screen.y * p.scale);
+            } else {
+                let mut n = snapped.expect("non-rigid native preview");
+                // Main-display origin must remain zero. Moving it in the canvas
+                // changes every other native origin and shifts the transform equally.
+                let anchor = n
+                    .screens
+                    .iter()
+                    .find(|s| s.screen == n.primary)
+                    .ok_or_else(stale)?
+                    .origin;
+                for s in &mut n.screens {
+                    s.origin.x -= anchor.x;
+                    s.origin.y -= anchor.y;
+                }
+                let placement = current
+                    .placements
+                    .iter_mut()
+                    .find(|p| p.device == v.device)
+                    .expect("placement");
+                placement.origin.x += anchor.x * p.scale;
+                placement.origin.y += anchor.y * p.scale;
+                current.native[native_index] = n;
             }
-            let placement = current
-                .placements
-                .iter_mut()
-                .find(|p| p.device == v.device)
-                .expect("placement");
-            placement.origin.x += anchor.x * p.scale;
-            placement.origin.y += anchor.y * p.scale;
-            current.native[native_index] = n;
         }
-        let native = current.native[native_index].clone();
+        let native = current.native.swap_remove(native_index);
         // This preview constrains native geometry only. Manual canvas collision
         // release and compaction belong to the frontend, which translates the
         // edited computer against fixed peers before committing its placement.
@@ -773,12 +783,12 @@ impl Node {
                     data.unknown.remove(&old.id);
                 }
             }
-            let receipts = data.receipts(operations)?;
+            let receipts = data.receipts(&operations)?;
             // One atomic envelope publishes the autosaved catalog and completed
             // receipt together. Running receipts retain intent for crash recovery.
             super::store::save_with_operations(&self.inner.data_dir, &catalog, &receipts)?;
             data.catalog = Some(catalog);
-            data.operations = receipts.operations;
+            data.operations = operations;
         }
         self.inner.profiles.wake.notify_waiters();
         let state = self.profile_snapshot()?;
@@ -887,7 +897,20 @@ impl Node {
         plan: model::RestorePlan,
         mut operation: LayoutOperation,
     ) -> Result<OperationReply> {
-        let observed = self.observe_profiles()?;
+        let mut observed = self.observe_profiles()?;
+        let scoped = extension::has_scoped_edit(&plan.snapshot, &plan.native_devices);
+        if scoped {
+            // The viewer may have closed or the owner may have changed its
+            // displays while the accepted operation was awaiting this worker.
+            observed.snapshot.active_profile_id = before.active_profile_id.clone();
+            extension::restricted_plan(
+                &observed.snapshot,
+                &plan.snapshot,
+                &observed.devices,
+                &plan.native_devices,
+                None,
+            )?;
+        }
         for device in &observed.devices {
             let bits = plan
                 .snapshot
@@ -985,75 +1008,77 @@ impl Node {
                 }
             }
         }
-        let target = plan.snapshot;
-        let online = observed.device_state.online_devices;
-        let result = self
-            .link_config()
-            .map_err(unavailable)?
-            .edit_layout(
-                Box::new(move |layout| {
-                    let resistance = layout.settings.crossing_resistance;
-                    layout.settings = target.topology.clone();
-                    // Set in Settings, like the corner blocks below: a canvas edit
-                    // must not revert a value that arrived while it was running.
-                    if kind != OperationKind::Load
-                        && target.topology.crossing_resistance == before.topology.crossing_resistance
-                    {
-                        layout.settings.crossing_resistance = resistance;
-                    }
-                    // Offline geometry is retained drawing data. Online native geometry
-                    // comes exclusively from each owner's observed ConfigFacts/layout.
-                    for s in &mut layout.screens {
-                        // Placement-only edits must not turn unknown visibility into
-                        // an explicit show, or revert a newer remote hide while the
-                        // native operation was running. Load deliberately restores it.
-                        let device = DeviceKey(s.id.device);
-                        let shared = model::screen_shared(&target, device);
-                        if kind == OperationKind::Load || shared != model::screen_shared(&before, device) {
-                            s.device_hidden = !shared;
-                            s.device_visibility_known = true;
-                        }
-                        if let Some(bit) = target
-                            .disabled
-                            .iter()
-                            .find(|bit| bit.screen.device.0 == s.id.device && bit.screen.display == s.id.display)
-                            && (kind == OperationKind::Load || !before.disabled.contains(bit))
-                        {
-                            s.screen_hidden = bit.disabled;
-                            s.screen_visibility_known = true;
-                        }
-                        if !online.contains(&DeviceKey(s.id.device))
-                            && let Some(n) = target
-                                .native
-                                .iter()
-                                .find(|n| n.device.0 == s.id.device)
-                                .and_then(|n| n.screens.iter().find(|n| n.screen.display == s.id.display))
-                        {
-                            s.local.x = n.origin.x;
-                            s.local.y = n.origin.y;
-                            s.local.w = n.size.w;
-                            s.local.h = n.size.h;
-                        }
-                    }
-                    for p in &target.placements {
-                        let percent = model::corner_block(&target, p.device);
-                        if kind == OperationKind::Load || percent != model::corner_block(&before, p.device) {
-                            layout.set_corner_block(p.device.0, percent);
-                        }
-                    }
-                    for p in target.placements {
-                        layout.place_device(p.device.0, p.origin, p.scale, true);
-                    }
-                }),
-                if kind == OperationKind::Reset {
-                    dto::LayoutSource::Default
-                } else {
-                    dto::LayoutSource::Manual
-                },
-            )
-            .map_err(unavailable);
-        if let Err(e) = result {
-            operation.error = Some(e);
+        // A scoped operation has no shared placement or preference delta.
+        // Publish only the owner's factual readback, including on failure.
+        if !scoped {
+            let target = plan.snapshot;
+            let online = observed.device_state.online_devices;
+            let result =
+                self.link_config()
+                    .map_err(unavailable)?
+                    .edit_layout(
+                        Box::new(move |layout| {
+                            let resistance = layout.settings.crossing_resistance;
+                            layout.settings = target.topology.clone();
+                            // Set in Settings, like the corner blocks below: a canvas edit
+                            // must not revert a value that arrived while it was running.
+                            if kind != OperationKind::Load
+                                && target.topology.crossing_resistance == before.topology.crossing_resistance
+                            {
+                                layout.settings.crossing_resistance = resistance;
+                            }
+                            // Offline geometry is retained drawing data. Online native geometry
+                            // comes exclusively from each owner's observed ConfigFacts/layout.
+                            for s in &mut layout.screens {
+                                // Placement-only edits must not turn unknown visibility into
+                                // an explicit show, or revert a newer remote hide while the
+                                // native operation was running. Load deliberately restores it.
+                                let device = DeviceKey(s.id.device);
+                                let shared = model::screen_shared(&target, device);
+                                if kind == OperationKind::Load || shared != model::screen_shared(&before, device) {
+                                    s.device_hidden = !shared;
+                                    s.device_visibility_known = true;
+                                }
+                                if let Some(bit) = target.disabled.iter().find(|bit| {
+                                    bit.screen.device.0 == s.id.device && bit.screen.display == s.id.display
+                                }) && (kind == OperationKind::Load || !before.disabled.contains(bit))
+                                {
+                                    s.screen_hidden = bit.disabled;
+                                    s.screen_visibility_known = true;
+                                }
+                                if !online.contains(&DeviceKey(s.id.device))
+                                    && let Some(n) = target
+                                        .native
+                                        .iter()
+                                        .find(|n| n.device.0 == s.id.device)
+                                        .and_then(|n| n.screens.iter().find(|n| n.screen.display == s.id.display))
+                                {
+                                    s.local.x = n.origin.x;
+                                    s.local.y = n.origin.y;
+                                    s.local.w = n.size.w;
+                                    s.local.h = n.size.h;
+                                }
+                            }
+                            for p in &target.placements {
+                                let percent = model::corner_block(&target, p.device);
+                                if kind == OperationKind::Load || percent != model::corner_block(&before, p.device) {
+                                    layout.set_corner_block(p.device.0, percent);
+                                }
+                            }
+                            for p in target.placements {
+                                layout.place_device(p.device.0, p.origin, p.scale, true);
+                            }
+                        }),
+                        if kind == OperationKind::Reset {
+                            dto::LayoutSource::Default
+                        } else {
+                            dto::LayoutSource::Manual
+                        },
+                    )
+                    .map_err(unavailable);
+            if let Err(e) = result {
+                operation.error = Some(e);
+            }
         }
         operation.after = Some(snapshot(&self.profile_snapshot()?)?);
         finish(&mut operation);

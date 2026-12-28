@@ -16,6 +16,17 @@ Click the Mac menu bar icon to see the connection path and current round-trip ti
 
 Closing the last window releases the UI process after three seconds. The menu bar, device connections and sharing stay active. Use **Quit Oink-H** to stop the host.
 
+### Use a Windows PC as a Mac display (0.7)
+
+Upgrade both paired devices to 0.7 and connect directly on the same LAN. On the Mac, open the Windows device menu in Oink-H and select **Open extended display**. Allow Oink-H in System Settings → Privacy & Security → Screen & System Audio Recording. Reopen Oink-H if macOS requires it, then start again. Keyboard, mouse and clipboard sharing alone do not require this permission.
+
+- Drag Mac windows onto the new display. It is a separate desktop, not a mirror. Adjust its position in the display arrangement. The default stream targets 1920×1200 at 30 fps. **Follow window** adapts to the viewer, up to 60 fps.
+- In the Windows viewer, use **Switch to Windows** or F8. Restore the viewer from the taskbar or choose **Return to extended display**. Switching keeps video active. Use **Stop extended display** or close the viewer to end the stream.
+- Disconnecting, pausing sharing or quitting removes the virtual display. Oink-H moves ordinary movable windows back to a physical display where possible; macOS handles the rest. Reconnecting does not reopen the display.
+- To let Windows start a session, separately allow that device to request an extended display and send input from its device menu on the Mac. This allows future requests without per-session approval. Leave it off to start only from the Mac.
+
+Adapted from [Meldow v0.4.9](https://github.com/musterkill007/meldow/tree/v0.4.9). The virtual display uses private macOS interfaces that may change with an OS update. Windows needs H.264 decoding and compatible graphics drivers.
+
 ### Copy files from Mac to Windows
 
 Select files or folders in Finder and press `⌘C`. Open a destination folder in Windows File Explorer and use **Paste** or `Ctrl+V` on a Windows keyboard. **Paste as File** is for saving other clipboard content such as text or images. Keep the Mac online, the originals readable and the clipboard unchanged until the copy finishes: Windows fetches the bytes on demand.

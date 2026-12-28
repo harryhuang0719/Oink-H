@@ -40,6 +40,7 @@ pub mod remote;
 pub mod telemetry;
 mod usage_days;
 mod wallpaper;
+mod window_share;
 #[cfg(any(windows, test))]
 mod windows_permissions;
 #[cfg(windows)]

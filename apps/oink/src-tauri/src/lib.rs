@@ -49,6 +49,8 @@ mod native_controls;
 #[cfg(any(target_os = "macos", windows))]
 mod native_menu;
 #[cfg(any(target_os = "macos", windows))]
+mod native_viewer;
+#[cfg(any(target_os = "macos", windows))]
 mod shell;
 #[cfg(any(target_os = "macos", windows))]
 mod system_locale;
@@ -61,6 +63,8 @@ mod window_paint_macos;
 mod app;
 #[cfg(any(target_os = "macos", windows))]
 mod live_views;
+#[cfg(any(target_os = "macos", windows))]
+mod viewer;
 #[cfg(any(target_os = "macos", windows))]
 pub use app::run;
 

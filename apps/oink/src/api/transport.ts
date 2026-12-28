@@ -1,5 +1,6 @@
 // The product UI calls its native shell over Tauri IPC.
 import type { ApiError, UserFacingProblem, UpdateError } from './cards';
+import type { ProductEvent } from './store';
 
 export class ApiFailure extends Error {
   code: ApiError['code'];
@@ -26,7 +27,7 @@ export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
 export interface Transport {
   call<R>(request: { method: string; params?: Record<string, unknown> }): Promise<R>;
   shell<R>(command: string, args?: Record<string, unknown>): Promise<R>;
-  onEvent(handler: (e: import('./store').ProductEvent) => void): Promise<() => void>;
+  onEvent(handler: (e: ProductEvent) => void): Promise<() => void>;
 }
 
 const tauri: Transport = {
@@ -39,8 +40,9 @@ const tauri: Transport = {
     return invoke(command, args);
   },
   async onEvent(handler) {
-    const { listen } = await import('@tauri-apps/api/event');
-    return listen<import('./store').ProductEvent>('agent-event', e => handler(e.payload));
+    // Native-only module: browser previews do not have a Tauri window.
+    const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+    return getCurrentWebviewWindow().listen<ProductEvent>('agent-event', e => handler(e.payload));
   },
 };
 

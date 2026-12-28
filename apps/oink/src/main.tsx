@@ -16,7 +16,11 @@ declare global {
 const settingsPreview=import.meta.env.DEV && new URLSearchParams(location.search).get('fixture')==='settings';
 const preview=import.meta.env.DEV && new URLSearchParams(location.search).get('fixture')==='screen-groups';
 const hotkeyPreview=import.meta.env.DEV && new URLSearchParams(location.search).get('fixture')==='profile-hotkeys';
-if(hotkeyPreview) {
+if (new URLSearchParams(location.search).get('view') === 'viewer') {
+ void import('./window-share/ViewerApp').then(({ ViewerApp }) => createRoot(document.getElementById('root')!).render(<ViewerApp/>));
+} else if (import.meta.env.DEV && new URLSearchParams(location.search).get('fixture') === 'display') {
+ void import('./window-share/DisplayPreview').then(({ DisplayPreview }) => createRoot(document.getElementById('root')!).render(<StrictMode><DisplayPreview/></StrictMode>));
+} else if(hotkeyPreview) {
  void import('./arrange/ProfileHotkeyPreview').then(({ProfileHotkeyPreview})=>createRoot(document.getElementById('root')!).render(<StrictMode><ProfileHotkeyPreview/></StrictMode>));
 } else if(settingsPreview) {
  void import('./settings/SettingsPreview').then(({SettingsPreview})=>createRoot(document.getElementById('root')!).render(<StrictMode><SettingsPreview/></StrictMode>));

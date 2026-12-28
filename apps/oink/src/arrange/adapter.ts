@@ -1,6 +1,7 @@
 import type { DisplayInfo, Layout, Placement } from '../api/types';
 import type { Screen } from './geometry';
 import type { Device } from '../devices/types';
+import { displayExtensions, type DisplaySessions } from './extensions';
 
 // A fixed renderer scale keeps drag arithmetic precise; API values remain in the ratio plane.
 export const RENDER_SCALE = 4096;
@@ -30,7 +31,11 @@ export function renderLayout(
   wallpapers: Record<string, string>,
   placements?: Placement[],
 ): Screen[] {
-  return layout.geometry.screens.map((screen, index) => {
+  // Virtual outputs must not renumber physical displays.
+  const displays = layout.geometry.screens;
+  let physical = 0;
+  let virtual = displays.filter(s => !s.display.is_virtual).length;
+  return displays.map(screen => {
     const native = screen.display.bounds;
     const saved = placements?.find(placement => placement.device === screen.key.device);
     const origin = saved ? {
@@ -43,13 +48,15 @@ export function renderLayout(
     return {
       id,
       device: screen.key.device,
+      displayKey: screen.key.display === screen.display.key ? screen.key.display : undefined,
+      virtual: screen.display.is_virtual,
       name: screen.device_name,
       x: origin.x * RENDER_SCALE,
       y: origin.y * RENDER_SCALE,
       w: size.w * RENDER_SCALE,
       h: size.h * RENDER_SCALE,
       groupSize: layout.geometry.screens.filter(peer => peer.key.device === screen.key.device).length,
-      wallpaper: index,
+      wallpaper: screen.display.is_virtual ? virtual++ : physical++,
       image: wallpapers[id],
       cornerBlock: screen.corner_block ?? 0,
       labelWidth: resolution.w,
@@ -62,13 +69,20 @@ export function renderLayout(
 // Resolve card presentation after history so names and connectivity stay live.
 export function presentScreens(
   screens: Screen[],
-    devices: ReadonlyArray<Pick<Device, 'id' | 'name' | 'group' | 'paused'>>,
+  devices: ReadonlyArray<Pick<Device, 'id' | 'name' | 'group' | 'paused'>>,
+  live?: DisplaySessions,
 ): Screen[] {
-    const cards = new Map(devices.map(device => [device.id, device]));
-    return screens.map(screen => {
-        const device = cards.get(screen.device ?? '');
-        return { ...screen, name: device?.name ?? screen.name, offline: device?.group === 'offline', paused: device?.paused };
-    });
+  const cards = new Map(devices.map(device => [device.id, device]));
+  const extensions = displayExtensions(screens, cards, live);
+  return screens.map(screen => {
+    const device = cards.get(screen.device ?? '');
+    return { ...screen, name: device?.name ?? screen.name, offline: device?.group === 'offline',
+      paused: device?.paused, extension: extensions.get(screen) ?? undefined };
+  });
+}
+
+export function hasScreenVisibility(screen: { visibility_pending?: boolean }, group?: Device['group']) {
+  return !screen.visibility_pending || group === 'offline';
 }
 
 /** Empty drawing input captures the backend's current group placements. */
@@ -96,11 +110,12 @@ export function layoutPlacements(layout: Layout, screens: Screen[]): Placement[]
 export function visibleScreens(
   screens: Screen[],
   layout: Layout | null,
-  devices: ReadonlyArray<Pick<Device, 'id' | 'screenSharing' | 'screen' | 'paused' | 'accessibilityMissing'>>,
+  devices: ReadonlyArray<Pick<Device, 'id' | 'screenSharing' | 'screen' | 'paused' | 'accessibilityMissing'> & Partial<Pick<Device, 'group'>>>,
 ): Screen[] {
   return screens.filter(screen => {
     const owner = devices.find(device => device.id === screen.device);
     const backend = layout?.geometry.screens.find(item => `${item.key.device}:${item.key.display}` === screen.id);
+    if (backend && !hasScreenVisibility(backend, owner?.group)) return false;
     return !owner?.accessibilityMissing && owner?.screenSharing !== false && owner?.screen !== 'disabled' && !backend?.hidden && !backend?.device_disabled;
   });
 }

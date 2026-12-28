@@ -275,6 +275,9 @@ export const SECTIONS: SectionMeta[] = [
                     return tr('用于向本机粘贴和拖拽文件');
                 }, get keywords() { return tr('权限 文件 隐私'); } },
             { id: 'microphonePermission', get label() { return tr('麦克风'); }, get desc() { return tr('将本机麦克风共享给其他设备；仅在使用时采集'); } },
+            { id: 'perm-screen', get label() { return tr('屏幕录制'); },
+                get desc() { return tr('将这台 Mac 的桌面扩展到 Windows 电脑'); },
+                get keywords() { return tr('权限 扩展屏 屏幕 录屏 隐私'); } },
             { id: 'perm-audio', get label() {
                     return tr('系统音频录制');
                 }, get desc() {

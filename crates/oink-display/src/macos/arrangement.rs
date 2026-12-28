@@ -115,6 +115,28 @@ fn execute(api: &mut impl TransactionApi, calls: &[(CGDirectDisplayID, i32, i32)
     api.complete()
 }
 
+// A complete snapshot is the precondition, not permission to re-stage
+// every monitor. Quartz should see only the origins that actually changed.
+fn changed_origins(
+    current: &NativeConfiguration,
+    target: &NativeConfiguration,
+    handles: &BTreeMap<String, CGDirectDisplayID>,
+) -> Result<Vec<(CGDirectDisplayID, i32, i32)>, DisplayError> {
+    // Both snapshots are canonical and with_origins preserves the source set.
+    current
+        .sources()
+        .zip(target.sources())
+        .filter(|(old, new)| old.bounds != new.bounds)
+        .map(|(_, d)| {
+            Ok((
+                *handles.get(&d.key).ok_or(ArrangementError::Changed)?,
+                d.bounds.x as i32,
+                d.bounds.y as i32,
+            ))
+        })
+        .collect()
+}
+
 pub(super) fn apply(
     expected: &NativeConfiguration,
     origins: &[NativeOrigin],
@@ -133,16 +155,7 @@ pub(super) fn apply(
     if current.displays.iter().any(|d| d.mirror_of.is_some()) {
         return Err(DisplayError::Unsupported);
     }
-    let calls = target
-        .sources()
-        .map(|d| {
-            Ok((
-                *handles.get(&d.key).ok_or(ArrangementError::Changed)?,
-                d.bounds.x as i32,
-                d.bounds.y as i32,
-            ))
-        })
-        .collect::<Result<Vec<_>, DisplayError>>()?;
+    let calls = changed_origins(&current, &target, &handles)?;
     execute(&mut Quartz(std::ptr::null_mut()), &calls)?;
     let observed = configuration()?;
     if observed.displays.len() != current.displays.len()
@@ -186,6 +199,39 @@ mod tests {
             self.calls.push("cancel".into());
         }
     }
+    #[test]
+    fn moving_extension_stages_neither_primary_nor_manually_arranged_second_monitor() {
+        use oink_foundation::{Point, Rect};
+        let display = |key: &str, bounds: Rect, primary| NativeDisplay {
+            key: key.into(),
+            bounds,
+            primary,
+            mirror_of: None,
+            mode: key.into(),
+        };
+        let current = NativeConfiguration {
+            displays: vec![
+                display("external", Rect::new(-1920., -173., 1920., 1080.), false),
+                display("main", Rect::new(0., 0., 1440., 900.), true),
+                display("virtual", Rect::new(1440., 0., 1920., 1200.), false),
+            ],
+        };
+        let origins = current
+            .sources()
+            .map(|d| NativeOrigin {
+                key: d.key.clone(),
+                origin: if d.key == "virtual" {
+                    Point::new(0., -1200.)
+                } else {
+                    Point::new(d.bounds.x, d.bounds.y)
+                },
+            })
+            .collect::<Vec<_>>();
+        let target = current.with_origins(&origins).unwrap();
+        let handles = [("external".into(), 10), ("main".into(), 11), ("virtual".into(), 12)].into();
+        assert_eq!(changed_origins(&current, &target, &handles).unwrap(), [(12, 0, -1200)]);
+    }
+
     #[test]
     fn constructs_one_transaction_and_cancels_staging_failure() {
         let mut api = Fake::default();

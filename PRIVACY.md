@@ -4,6 +4,12 @@ Sharing follows the individual controls on each device. When clipboard sharing a
 
 Closing the window leaves the host running. Pausing sharing does not unpair devices or delete previously received files or caches. Audio and microphone routing still depend on the chosen devices and operating-system permissions.
 
+## Extended displays
+
+Screen Recording access on macOS is optional. The display feature captures the new virtual desktop, not a physical monitor, and does not capture audio. Anything shown on that desktop can be seen on the receiving PC. The paired connection carries session setup; encrypted WebRTC video travels directly between devices. Oink-H does not save a recording or upload the stream. The viewer sends keyboard and pointer input back to the Mac. Audio routing and clipboard sharing have separate controls.
+
+Pairing alone does not let a PC start a display. You can grant that device continuing permission to request one from the Mac device menu, and revoke it there. Switching back to Windows minimizes the viewer, **not** the stream. To stop sharing the display, close the viewer, stop the display, pause sharing, or quit Oink-H.
+
 ## Original Oink reporting and services notice
 
 Crash and performance reporting is **off by default**. If you opt in, Oink sends

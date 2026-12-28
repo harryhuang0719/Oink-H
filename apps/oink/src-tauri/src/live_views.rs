@@ -105,6 +105,10 @@ pub(crate) fn forward(app: &AppHandle, event: &ApiEvent) {
         delivery.snapshot(|| Arc::new(event.clone()));
     }
     for label in app.webview_windows().keys() {
+        // A viewer receives only its bound session and presentation events.
+        if crate::shell_policy::View::from_label(label).is_none() {
+            continue;
+        }
         if !delivery.visible(label)
             && matches!(
                 event,

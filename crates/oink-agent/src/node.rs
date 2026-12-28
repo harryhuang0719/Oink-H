@@ -219,6 +219,7 @@ pub(crate) struct Inner {
     platform_clock_held: AtomicBool,
     pub rt: tokio::runtime::Handle,
     pub(crate) projection: crate::projection::State,
+    pub(crate) window_share: OnceLock<crate::window_share::Handle>,
     /// 桌面壁纸缩略图。
     pub(crate) wallpaper: crate::wallpaper::State,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -483,6 +484,7 @@ impl Node {
                 platform_clock_held: AtomicBool::new(false),
                 rt: tokio::runtime::Handle::current(),
                 projection: crate::projection::State::default(),
+                window_share: OnceLock::new(),
                 wallpaper: crate::wallpaper::State::new(opts.display_backend),
                 tasks: Mutex::new(Vec::new()),
                 log_listener: Mutex::new(None),
@@ -915,16 +917,12 @@ impl Node {
             is_local: focus.holder == self.id(),
         })
     }
-    pub(crate) fn layout_owners(
-        &self,
-    ) -> std::sync::Arc<std::collections::BTreeMap<DeviceId, oink_display::layout::OwnerLayoutPreferences>> {
-        self.inner
-            .group
-            .get()
-            .map(|group| group.applied().owners.clone())
-            .unwrap_or_default()
-    }
     pub fn layout(&self) -> (Layout, Version, bool) {
+        let (layout, version, _) = self.layout_snapshot();
+        (layout, version, false)
+    }
+    /// Keep geometry and the owner preferences that produced it on the same publication.
+    pub(crate) fn layout_snapshot(&self) -> (Layout, Version, Option<Arc<crate::config_module::AppliedState>>) {
         let applied = self.inner.group.get().map(|g| g.applied());
         let version = Version {
             revision: applied
@@ -935,9 +933,9 @@ impl Node {
             }),
         };
         (
-            applied.map_or_else(Layout::default, |a| (*a.layout).clone()),
+            applied.as_ref().map_or_else(Layout::default, |a| (*a.layout).clone()),
             version,
-            false,
+            applied,
         )
     }
     pub fn online_set(&self) -> std::collections::BTreeSet<DeviceId> {

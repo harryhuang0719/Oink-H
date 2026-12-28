@@ -145,7 +145,7 @@ impl Router {
                 Output::Send {
                     msg: Message::Input(_) | Message::TimedInput { .. },
                     ..
-                }
+                } | Output::WindowInput { .. }
             )
         });
         let injected = self.local_rewrite.is_some()
@@ -173,6 +173,7 @@ impl Router {
         });
     }
     pub(super) fn apply_source_modes(&mut self, mouse: InputMode, keyboard: InputMode) {
+        self.retire_window_source_modes(mouse, keyboard);
         if keyboard != self.cfg.settings.keyboard_mode {
             let was_disabled = self.keyboard_disabled();
             self.retire_source_keyboard();

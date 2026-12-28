@@ -33,6 +33,21 @@ pub enum SettingsIssueKind {
 
 pub const SETTINGS_FILE: &str = "settings.json";
 
+/// A local grant is for one ordered pair of signed membership incarnations.
+pub(crate) fn display_request_scope(
+    group: oink_foundation::GroupId,
+    source: (oink_foundation::DeviceId, &[u8; 32]),
+    viewer: (oink_foundation::DeviceId, &[u8; 32]),
+) -> String {
+    let mut hash = blake3::Hasher::new_derive_key("Oink-H/display-request/1");
+    hash.update(&group.0);
+    for (device, membership) in [source, viewer] {
+        hash.update(&device.0);
+        hash.update(membership);
+    }
+    hash.finalize().to_hex().to_string()
+}
+
 /// An effective local snapshot. Owner fields are projections of the retained
 /// owner store; only local fields are serialized into the JSON `local` object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,6 +73,9 @@ pub struct Settings {
     pub hotkeys: Option<Vec<crate::api::Hotkey>>,
     pub clipboard: Option<oink_clipboard::policy::Settings>,
     pub file_provider_placeholder_pool: bool,
+    /// Local-only consent for a paired display to request this desktop.
+    /// Scope is the digest of this group and the two signed membership records.
+    pub(crate) display_request_scopes: Vec<String>,
     pub received_files_cleanup: crate::api::ReceivedFilesCleanup,
     pub log_level: LogLevel,
     pub log_max_mb: LogMaxMb,
@@ -113,6 +131,7 @@ impl Default for Settings {
             hotkeys: Some(crate::agent_api::default_hotkeys()),
             clipboard: Some(crate::clip::default_settings()),
             file_provider_placeholder_pool: true,
+            display_request_scopes: Vec::new(),
             received_files_cleanup: Default::default(),
             log_level: LogLevel::Info,
             log_max_mb: LogMaxMb::default(),
@@ -291,6 +310,42 @@ impl AgentConfig {
         }
         Ok(config)
     }
+    /// Remove obsolete grants on unpair and after interrupted roster changes.
+    /// Failure to save cannot extend a grant: every use also checks its live scope.
+    pub(crate) fn prune_display_access(
+        &mut self,
+        local: oink_foundation::DeviceId,
+        roster: &oink_network::roster::Roster,
+    ) {
+        let saved = &mut self.settings.display_request_scopes;
+        let before = saved.len();
+        if before == 0 {
+            return;
+        }
+        if let Some(source) = roster.member(local) {
+            let mut current = roster
+                .members()
+                .filter(|m| m.device != local)
+                .map(|viewer| {
+                    display_request_scope(
+                        roster.anchor().group,
+                        (local, &source.add),
+                        (viewer.device, &viewer.add),
+                    )
+                })
+                .collect::<Vec<_>>();
+            current.retain(|key| saved.contains(key));
+            *saved = current;
+        } else {
+            saved.clear();
+        }
+        if saved.len() != before
+            && let Err(error) = self.save()
+        {
+            tracing::warn!(%error, "could not remove expired display grants from local settings");
+        }
+    }
+
     pub fn settings_path(&self) -> PathBuf {
         self.data_dir.join(SETTINGS_FILE)
     }

@@ -19,7 +19,7 @@ beforeAll(() => {
 afterEach(() => { toast.dismiss(); cleanup(); vi.restoreAllMocks(); agent.reset(); });
 
 const prefs = { prefs: DEFAULT_PREFS, set() {}, canEdit: () => true } as unknown as PrefsApi;
-const perms: Record<PermissionId, PermState> = { accessibility: 'granted', input: 'granted', network: 'not_required', files: 'granted', audio: 'granted' };
+const perms: Record<PermissionId, PermState> = { accessibility: 'granted', input: 'granted', network: 'not_required', files: 'granted', audio: 'granted', screen: 'not_granted' };
 const overview = (name: string, computer = 'Computer') => ({ this_device: { id: 'self', name }, computer_name: computer }) as unknown as Overview;
 
 /** The backend's contract: a name of the user's own, or the computer name. */

@@ -229,6 +229,7 @@ impl Harness {
         };
         let (done, received) = mpsc::channel();
         let shared = Arc::new(Shared {
+            viewer_pointer: Arc::default(),
             commands: super::super::commands::Commands::new(),
             status: Snapshot::default(),
             status_changed: tokio::sync::Notify::new(),
@@ -1779,6 +1780,235 @@ fn manual_update_interrupts_pending_native_drag_and_keeps_injection_dormant_unti
         std::thread::yield_now();
     }
     assert!(!h.driver.inject.suspended());
+}
+
+#[test]
+fn native_drag_releases_window_share_input_without_retiring_the_extended_display() {
+    use oink_foundation::window_share::{WindowGeometry, WindowInput, WindowInputEvent, WindowRect};
+    use oink_input::KeyCode;
+    let (mut h, backend, _writer) = target_cursor_fixture();
+    let (out, _owner) = tokio::sync::mpsc::channel(4);
+    h.driver.command(InputCommand::WindowShareOutput(out));
+    let session_id = "0123456789abcdef0123456789abcdef".to_string();
+    let geometry = WindowGeometry {
+        revision: 1,
+        rtp_timestamp: Some(1),
+        rect: WindowRect {
+            x: 0.,
+            y: 0.,
+            width: 640.,
+            height: 480.,
+        },
+        width: 640,
+        height: 480,
+    };
+    h.driver.command(InputCommand::WindowShareSource {
+        session_id: session_id.clone(),
+        peer: peer(),
+        geometry,
+    });
+    let code = KeyCode::keyboard(4);
+    h.driver.command(InputCommand::WindowShareInput(WindowInput {
+        session_id: session_id.clone(),
+        sequence: 1,
+        origin: fixture_boot(peer()),
+        geometry_revision: geometry.revision,
+        event: WindowInputEvent::Key { code, pressed: true },
+    }));
+    // A drag that started on this Mac is crossing to the viewer's computer.
+    let router = h.driver.adapter.router_mut();
+    router.set_dnd_available(true);
+    router.dnd_source_learned(
+        oink_foundation::content::ClipId {
+            origin: DeviceId([1; 32]),
+            seq: 1,
+        },
+        peer(),
+        Vec::new(),
+    );
+    assert!(h.driver.adapter.router().dnd_pointer_active());
+    h.driver.command(InputCommand::WindowShareInput(WindowInput {
+        session_id,
+        sequence: 2,
+        origin: fixture_boot(peer()),
+        geometry_revision: geometry.revision,
+        event: WindowInputEvent::Pointer { u: 0.5, v: 0.5 },
+    }));
+    h.driver
+        .inject
+        .read_cursor(0)
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    let keys: Vec<_> = backend
+        .take_injected()
+        .into_iter()
+        .filter(|event| matches!(event, InjectEvent::Key { .. }))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            InjectEvent::Key { code, pressed: true },
+            InjectEvent::Key { code, pressed: false },
+        ]
+    );
+    assert!(!h.driver.shared.viewer_pointer.load(Ordering::Acquire));
+    assert!(
+        h.driver.window_share_output.is_some(),
+        "the dragged pointer crossing the viewer must not stop the extended display"
+    );
+}
+
+#[test]
+fn window_share_stop_and_overflow_release_keys_behind_queued_presses() {
+    use oink_foundation::window_share::{WindowGeometry, WindowInput, WindowInputEvent, WindowRect};
+    use oink_input::KeyCode;
+    for overflow in [false, true] {
+        let (mut h, backend, _writer) = target_cursor_fixture();
+        let (out, owner) = tokio::sync::mpsc::channel(4);
+        h.driver.command(InputCommand::WindowShareOutput(out));
+        let session_id = "0123456789abcdef0123456789abcdef".to_string();
+        let queue = &h.driver.shared.commands;
+        queue.push(InputCommand::WindowShareSource {
+            session_id: session_id.clone(),
+            peer: peer(),
+            geometry: WindowGeometry {
+                revision: 1,
+                rtp_timestamp: Some(1),
+                rect: WindowRect {
+                    x: 0.,
+                    y: 0.,
+                    width: 640.,
+                    height: 480.,
+                },
+                width: 640,
+                height: 480,
+            },
+        });
+        let code = KeyCode::keyboard(4);
+        let down = WindowInput {
+            session_id: session_id.clone(),
+            sequence: 1,
+            origin: fixture_boot(peer()),
+            geometry_revision: 1,
+            event: WindowInputEvent::Key { code, pressed: true },
+        };
+        queue.push(InputCommand::WindowShareInput(down.clone()));
+        if overflow {
+            // Replayed sequence numbers fill the bounded queue but must not
+            // create additional native DOWNs or lose the final release.
+            while queue.take_rejected() == 0 {
+                queue.push(InputCommand::WindowShareInput(down.clone()));
+            }
+        }
+        queue.push(InputCommand::WindowShareRelease { session_id });
+        h.poll();
+        h.driver
+            .inject
+            .read_cursor(0)
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(owner.is_closed(), overflow);
+        let keys: Vec<_> = backend
+            .take_injected()
+            .into_iter()
+            .filter(|event| matches!(event, InjectEvent::Key { .. }))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                InjectEvent::Key { code, pressed: true },
+                InjectEvent::Key { code, pressed: false },
+            ]
+        );
+    }
+}
+
+#[test]
+fn another_computers_mouse_takes_the_extended_display_pointer_back_from_the_viewer() {
+    use oink_foundation::window_share::{WindowGeometry, WindowInput, WindowInputEvent, WindowRect};
+    let backend = Arc::new(oink_test_support::input::FakeInput::new());
+    let mut h = Harness::with_backend(backend.clone());
+    h.driver.command(InputCommand::LocalDisplays(vec![fixture_display()]));
+    h.driver.adapter.router_mut().set_game_mode(GameMode::Off);
+    let (reader, _) = h.outbound(1);
+    h._target_outbound = Some(reader);
+    let (writer, _) = h.inbound(1);
+    opening(&writer, &remote(), true);
+    h.attach();
+    let (out, _owner) = tokio::sync::mpsc::channel(4);
+    h.driver.command(InputCommand::WindowShareOutput(out));
+    let session_id = "0123456789abcdef0123456789abcdef".to_string();
+    let geometry = WindowGeometry {
+        revision: 1,
+        rtp_timestamp: Some(1),
+        rect: WindowRect {
+            x: 0.,
+            y: 0.,
+            width: 640.,
+            height: 480.,
+        },
+        width: 640,
+        height: 480,
+    };
+    h.driver.command(InputCommand::WindowShareSource {
+        session_id: session_id.clone(),
+        peer: peer(),
+        geometry,
+    });
+    let viewer_pointer = Arc::clone(&h.driver.shared.viewer_pointer);
+    let viewer_moves = |h: &mut Harness, sequence| {
+        h.driver.command(InputCommand::WindowShareInput(WindowInput {
+            session_id: session_id.clone(),
+            sequence,
+            origin: fixture_boot(peer()),
+            geometry_revision: geometry.revision,
+            event: WindowInputEvent::Pointer { u: 0.5, v: 0.5 },
+        }));
+    };
+    let mac_cursor_shown = |h: &mut Harness| {
+        let until = Instant::now() + Duration::from_secs(2);
+        while viewer_pointer.load(Ordering::Acquire) && Instant::now() < until {
+            h.poll();
+            std::thread::yield_now();
+        }
+        !viewer_pointer.load(Ordering::Acquire)
+    };
+    viewer_moves(&mut h, 1);
+    assert!(
+        viewer_pointer.load(Ordering::Acquire),
+        "the viewer's own pointer leads, and its injected motion leaves that in place"
+    );
+    // The same mouse now reaches this Mac over the screen edge, as when a
+    // window is dragged from the Mac's own screen onto the extended display.
+    h.driver.message(
+        peer(),
+        Message::Control(ControlMsg::FocusEnter {
+            epoch: 2,
+            display: "screen".into(),
+            pos: oink_foundation::Point::new(100., 100.),
+            scope: Some(input_scope(&h.driver)),
+            pointer_source: Some(peer()),
+        }),
+    );
+    assert!(
+        mac_cursor_shown(&mut h),
+        "the viewer has to draw the Mac cursor once the pointer has arrived"
+    );
+    // A viewer event that was still on its way must not hide it for the stay.
+    viewer_moves(&mut h, 2);
+    assert!(viewer_pointer.load(Ordering::Acquire));
+    h.driver
+        .inject
+        .read_cursor(0)
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    backend.set_cursor(oink_foundation::Point::new(100., 100.));
+    target_cursor_move(&mut h, 1);
+    assert!(
+        mac_cursor_shown(&mut h),
+        "the next motion of that mouse shows the Mac cursor again"
+    );
+    assert_eq!(h.driver.adapter.router().focus().holder, h.driver.local);
 }
 
 #[test]

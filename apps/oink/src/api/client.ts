@@ -136,6 +136,7 @@ export const shell = {
   startTitleDrag: () => transport.shell<void>('shell_start_title_drag'),
   quit: () => transport.shell<void>('shell_quit'),
   openUrl: (url: string) => transport.shell<void>('shell_open_url', { url }),
+  openNotificationSettings: () => transport.shell<void>('shell_open_notification_settings'),
   attribution: (path: string) => transport.shell<string>('read_attribution', { path }),
   setLanguage: (language: import('../i18n').LanguageChoice) => transport.shell<void>('shell_set_language', {language}),
   setLogLevel: (level: string) => transport.shell<void>('shell_set_log_level', {level}),

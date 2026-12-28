@@ -3,6 +3,8 @@
 //! 命令可能阻塞（等网络）：异步的组网调用放到服务进程的运行时上执行，调用线程用通道等待结果，
 //! 所以可以从任意线程调用（界面在后台线程、命令行在主线程、本机 IPC 在阻塞线程池里）。
 
+mod display_access;
+
 use std::future::Future;
 
 use crate::config::SpeedMode;
@@ -338,8 +340,14 @@ fn platform_permission_kinds(os: Os, macos_major: i64) -> &'static [PermissionKi
     match os {
         // Local Network privacy and its Settings pane were introduced in macOS 15.
         // Earlier releases must not ask users to grant a permission that does not exist.
-        Os::Macos if macos_major >= 15 => &[Accessibility, InputMonitoring, LocalNetwork, Microphone],
-        Os::Macos => &[Accessibility, InputMonitoring, Microphone],
+        Os::Macos if macos_major >= 15 => &[
+            Accessibility,
+            InputMonitoring,
+            LocalNetwork,
+            Microphone,
+            ScreenRecording,
+        ],
+        Os::Macos => &[Accessibility, InputMonitoring, Microphone, ScreenRecording],
         Os::Windows => &[Firewall, SystemService, Microphone],
         Os::Linux | Os::Other => &[],
     }
@@ -439,9 +447,20 @@ fn permission_items_for(node: &Node, p: &InputPermissions) -> Vec<PermissionItem
                         _ => PermissionState::NotDetermined,
                     }
                 }
+                // The preflight never asks, and reports no reason for a refusal.
+                PermissionKind::ScreenRecording if node.inner.native_services => {
+                    if crate::window_share::recording::allowed() {
+                        PermissionState::Granted
+                    } else {
+                        PermissionState::NotGranted
+                    }
+                }
                 _ => PermissionState::NotDetermined,
             },
-            required: !matches!(kind, PermissionKind::SystemService | PermissionKind::Microphone),
+            required: !matches!(
+                kind,
+                PermissionKind::SystemService | PermissionKind::Microphone | PermissionKind::ScreenRecording
+            ),
         })
         .collect()
 }
@@ -664,7 +683,12 @@ pub(crate) fn display_fact(f: &dto::DisplayFact) -> Option<oink_foundation::disp
     })
 }
 
-pub(crate) fn geometry(node: &Node, layout: &dl::Layout) -> LayoutGeometry {
+fn geometry(node: &Node, layout: &dl::Layout, applied: Option<&crate::config_module::AppliedState>) -> LayoutGeometry {
+    // Input can attach before the owner sends its screen preferences. Read
+    // reachability only once so every display of a computer agrees.
+    let online = node.online_set();
+    let empty = Default::default();
+    let (owners, live) = applied.map_or((&empty, &empty), |a| (a.owners.as_ref(), a.live_owners.as_ref()));
     let os: std::collections::HashMap<DeviceId, String> = node
         .known_facts()
         .into_iter()
@@ -677,8 +701,9 @@ pub(crate) fn geometry(node: &Node, layout: &dl::Layout) -> LayoutGeometry {
         .collect();
     layout_geometry(
         layout,
-        &node.layout_owners(),
-        |d| node.online_set().contains(d),
+        owners,
+        live,
+        |d| online.contains(d),
         |id| {
             let display = node.device_facts(id.device).and_then(|f| {
                 f.displays()
@@ -698,14 +723,14 @@ pub(crate) fn geometry(node: &Node, layout: &dl::Layout) -> LayoutGeometry {
 }
 
 pub(crate) fn layout_api(node: &Node) -> ApiResult<Layout> {
-    let (layout, v, _) = node.layout();
+    let (layout, v, applied) = node.layout_snapshot();
     Ok(Layout {
         revision: v.revision,
         source: match v.source {
             Source::Default => LayoutSource::Default,
             Source::Manual => LayoutSource::Manual,
         },
-        geometry: geometry(node, &layout),
+        geometry: geometry(node, &layout, applied.as_deref()),
         crossing_resistance: layout.settings.crossing_resistance,
     })
 }
@@ -832,6 +857,82 @@ fn check_size(s: Size) -> ApiResult<()> {
 }
 
 impl AgentApi for Node {
+    fn window_display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
+        self.display_access()
+    }
+    fn set_window_display_access(
+        &self,
+        peer: DeviceKey,
+        scope: String,
+        allowed: bool,
+    ) -> ApiResult<Vec<DisplayAccess>> {
+        self.change_display_access(peer, &scope, allowed)
+    }
+    fn window_share_peers(&self) -> ApiResult<Vec<DeviceKey>> {
+        Ok(self
+            .inner
+            .window_share
+            .get()
+            .map(|h| h.display_peers().into_iter().map(DeviceKey::from).collect())
+            .unwrap_or_default())
+    }
+    fn window_share_sources(&self) -> ApiResult<Vec<DeviceKey>> {
+        Ok(self
+            .inner
+            .window_share
+            .get()
+            .map(|h| h.display_sources().into_iter().map(DeviceKey::from).collect())
+            .unwrap_or_default())
+    }
+    fn window_share_request(&self, peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .request_display(peer.0)
+    }
+    fn window_share_start(&self, peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .start(peer.0)
+    }
+    fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
+        Ok(self.inner.window_share.get().map(|h| h.sessions()).unwrap_or_default())
+    }
+    fn window_share_answer(&self, session_id: String, sdp: String) -> ApiResult<()> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .answer(session_id, sdp)
+    }
+    fn window_share_surface(&self, surface: oink_foundation::window_share::WindowSurface) -> ApiResult<()> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .surface(surface)
+    }
+    fn window_share_viewer_size(
+        &self,
+        session_id: String,
+        size: oink_foundation::window_share::ViewerSize,
+    ) -> ApiResult<()> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .viewer_size(session_id, size)
+    }
+    fn window_share_stop(&self, session_id: String) -> ApiResult<()> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .stop(session_id)
+    }
     fn auto_unlock_status(&self) -> ApiResult<crate::auto_unlock::Status> {
         crate::auto_unlock::status(self.data_dir())
     }
@@ -1361,20 +1462,21 @@ impl AgentApi for Node {
 
     fn preview_move_screen(&self, screen: ScreenKey, origin: Point) -> ApiResult<Option<LayoutGeometry>> {
         check_point(origin)?;
-        let l = Node::layout(self).0;
+        let (l, _, applied) = self.layout_snapshot();
         let id = screen_id(&screen);
         if l.screen(&id).is_none() {
             return Err(not_found("没有这块屏幕"));
         }
-        Ok(l.preview_move(&id, origin).map(|l| geometry(self, &l)))
+        Ok(l.preview_move(&id, origin)
+            .map(|l| geometry(self, &l, applied.as_deref())))
     }
 
     fn preview_move_device(&self, device: DeviceKey, delta: Point) -> ApiResult<Option<LayoutGeometry>> {
         check_point(delta)?;
-        Ok(Node::layout(self)
-            .0
+        let (layout, _, applied) = self.layout_snapshot();
+        Ok(layout
             .preview_move_device(device.0, delta)
-            .map(|l| geometry(self, &l)))
+            .map(|l| geometry(self, &l, applied.as_deref())))
     }
 
     fn move_screen(&self, screen: ScreenKey, origin: Point) -> ApiResult<Layout> {
@@ -1818,6 +1920,10 @@ impl AgentApi for Node {
     }
 
     fn permissions(&self) -> ApiResult<Vec<PermissionItem>> {
+        #[cfg(target_os = "macos")]
+        if self.inner.native_services {
+            crate::window_share::recording::refresh();
+        }
         self.refresh_permissions();
         let items = permission_items(self);
         self.emit(ApiEvent::Permissions(items.clone()));
@@ -1894,6 +2000,15 @@ impl AgentApi for Node {
                     let granted = match kind {
                         PermissionKind::Accessibility => mac_permissions::request_accessibility(),
                         PermissionKind::InputMonitoring => mac_permissions::request_input_monitoring(),
+                        PermissionKind::ScreenRecording => {
+                            // Grant is the only path allowed to register a new TCC request.
+                            // The running backend can retain a stale denial after Settings changes.
+                            if !crate::window_share::recording::refresh() {
+                                mac_permissions::request_screen_recording();
+                                crate::window_share::recording::refresh();
+                            }
+                            crate::window_share::recording::allowed()
+                        }
                         PermissionKind::Microphone => {
                             if let Err(error) = oink_audio::microphone::request_permission() {
                                 tracing::warn!(%error, "microphone authorization request unavailable");
@@ -1929,6 +2044,12 @@ impl AgentApi for Node {
     }
 
     fn open_permission_settings(&self, kind: PermissionKind) -> ApiResult<()> {
+        #[cfg(target_os = "macos")]
+        if !self.inner.native_services {
+            return Err(ApiError::Unsupported {
+                message: "Native permission requests are unavailable".into(),
+            });
+        }
         let (os, major) = local_permission_platform();
         let Some(url) = permission_settings_target(kind, os, major) else {
             return Err(ApiError::Unsupported {
@@ -2071,6 +2192,15 @@ pub(crate) fn status_view(node: &Node) -> ApiResult<StatusView> {
 /// macOS 键鼠权限的请求（没有现成绑定的系统函数）。
 #[cfg(target_os = "macos")]
 mod mac_permissions {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+
+    pub(super) fn request_screen_recording() {
+        // SAFETY: No arguments; this runs in the responsible macOS backend on explicit Grant only.
+        unsafe { CGRequestScreenCaptureAccess() };
+    }
     use std::ffi::c_void;
 
     use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
@@ -2230,7 +2360,13 @@ mod permission_tests {
     fn requests_do_not_open_settings_alongside_possible_dialogs() {
         use PermissionRequestOutcome::*;
         use std::cell::RefCell;
-        for kind in [Accessibility, InputMonitoring, LocalNetwork, AudioCapture] {
+        for kind in [
+            Accessibility,
+            InputMonitoring,
+            LocalNetwork,
+            AudioCapture,
+            ScreenRecording,
+        ] {
             for before in [
                 PermissionState::NotDetermined,
                 PermissionState::Denied,
@@ -2276,12 +2412,18 @@ mod permission_tests {
         );
         assert_eq!(
             platform_permission_kinds(Os::Macos, 14),
-            &[Accessibility, InputMonitoring, Microphone]
+            &[Accessibility, InputMonitoring, Microphone, ScreenRecording]
         );
         for major in [15, 26] {
             assert_eq!(
                 platform_permission_kinds(Os::Macos, major),
-                &[Accessibility, InputMonitoring, LocalNetwork, Microphone]
+                &[
+                    Accessibility,
+                    InputMonitoring,
+                    LocalNetwork,
+                    Microphone,
+                    ScreenRecording
+                ]
             );
         }
         for os in [Os::Linux, Os::Other] {
@@ -2291,8 +2433,20 @@ mod permission_tests {
 
     #[test]
     fn settings_targets_exist_on_the_reported_platform_and_version() {
-        for kind in [Accessibility, InputMonitoring, LocalNetwork, AudioCapture] {
+        for kind in [
+            Accessibility,
+            InputMonitoring,
+            LocalNetwork,
+            AudioCapture,
+            ScreenRecording,
+        ] {
             assert_eq!(permission_settings_target(kind, Os::Windows, 0), None);
+        }
+        for major in [14, 26] {
+            assert_eq!(
+                permission_settings_target(ScreenRecording, Os::Macos, major),
+                Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            );
         }
         for kind in [Firewall, SystemService] {
             assert_eq!(permission_settings_target(kind, Os::Macos, 26), None);
@@ -2335,15 +2489,19 @@ mod permission_tests {
             println!("permission platform={os:?}, macos_major={major}, items={json}");
             let decoded: Vec<PermissionItem> = serde_json::from_value(json).unwrap();
             assert_eq!(items, decoded);
+            assert!(items.iter().all(|item| item.kind != ScreenRecording || !item.required));
             for kind in [
                 Accessibility,
                 InputMonitoring,
                 LocalNetwork,
                 AudioCapture,
+                ScreenRecording,
                 Firewall,
                 SystemService,
             ] {
-                if permission_settings_target(kind, os, major).is_none() {
+                // On a Mac this node, which has no native services, must not
+                // open System Settings or ask for anything either.
+                if cfg!(target_os = "macos") || permission_settings_target(kind, os, major).is_none() {
                     for request in [
                         Request::RequestPermission { kind },
                         Request::OpenPermissionSettings { kind },

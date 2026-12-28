@@ -28,6 +28,8 @@ pub struct State {
     #[cfg(test)]
     pub catalog_publish_ready: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
     #[cfg(test)]
+    pub(super) extension_fixture: Mutex<Option<oink_foundation::window_share::WindowSession>>,
+    #[cfg(test)]
     pub unavailable_observation: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub defer_joins: std::sync::atomic::AtomicBool,
@@ -57,20 +59,51 @@ pub struct Data {
     pub previews: BTreeMap<String, (String, PreviewReply)>,
 }
 impl Data {
-    pub(super) fn receipts(&self, operations: VecDeque<LayoutOperation>) -> Result<store::Operations> {
-        let unknown = self
-            .unknown
-            .iter()
-            .flat_map(|(id, requests)| {
-                requests.iter().map(move |(device, request)| {
-                    Ok((
-                        id.clone(),
-                        *device,
-                        request.encode(model::MAX_BYTES).map_err(super::wire::invalid)?,
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+    // Keep scoped tokens for live undo/redo only. Recovery can query an
+    // interrupted operation, never reissue a previous session's move.
+    pub(super) fn receipts(&self, operations: &VecDeque<LayoutOperation>) -> Result<store::Operations> {
+        let mut operations = operations.clone();
+        for op in &mut operations {
+            for snapshot in std::iter::once(&mut op.before)
+                .chain(&mut op.after)
+                .chain(op.manual_save.iter_mut().map(|save| &mut save.intended))
+            {
+                for native in &mut snapshot.native {
+                    if super::extension::scoped(&native.token) {
+                        native.token.clear();
+                    }
+                }
+            }
+        }
+        let mut unknown = Vec::new();
+        for (id, requests) in &self.unknown {
+            for (device, request) in requests {
+                let status;
+                let receipt = if request
+                    .native_token()
+                    .map_err(super::wire::invalid)?
+                    .is_some_and(|token| super::extension::scoped(&token.0))
+                {
+                    status = dto::LayoutArrangementRequest::from_raw(
+                        [
+                            (1, request.request_id().map_err(super::wire::invalid)?.write()),
+                            (2, request.target().map_err(super::wire::invalid)?.write()),
+                            (3, oink_protocol::v1::RawValue::Bool(true)),
+                        ]
+                        .into(),
+                    )
+                    .map_err(super::wire::invalid)?;
+                    &status
+                } else {
+                    request
+                };
+                unknown.push((
+                    id.clone(),
+                    *device,
+                    receipt.encode(model::MAX_BYTES).map_err(super::wire::invalid)?,
+                ));
+            }
+        }
         Ok(store::Operations {
             operations,
             digests: self.operation_digests.clone(),
@@ -186,6 +219,7 @@ impl Node {
                 availability,
                 can_edit_screens: effective_system_sync(enabled, availability != Availability::Offline)
                     && availability == Availability::Ready,
+                editable_extension: None,
             });
             let Some((origin, scale)) = layout.device_transform(member.device) else {
                 continue;
@@ -238,6 +272,18 @@ impl Node {
         }
         model::canonicalize(&mut snapshot);
         model::validate_snapshot(&snapshot)?;
+        if let Some(binding) = self.active_extension(self.id().into())
+            && let Some(device) = devices.iter_mut().find(|d| d.device == binding.screen.device)
+            && !device.sync_system_arrangement
+            && device.availability == Availability::Ready
+            && let Some(desktop) = snapshot.native.iter_mut().find(|n| n.device == device.device)
+            && desktop.primary != binding.screen
+            && desktop.screens.iter().any(|s| s.screen == binding.screen)
+            && let Some(token) = binding.token(self.id().into(), &desktop.token)
+        {
+            desktop.token = token;
+            device.editable_extension = Some(binding.screen);
+        }
         Ok(Observation {
             layout_version: applied.version.clone(),
             physical_topology: super::topology::from_facts(&table),
@@ -323,7 +369,7 @@ impl Node {
             // Only recovery changes require a write. A retained source catalog
             // belongs to a different group and remains read-only.
             if changed && recovered.group == group {
-                let receipts = data.receipts(data.operations.clone())?;
+                let receipts = data.receipts(&data.operations)?;
                 store::save_with_operations(&self.inner.data_dir, &recovered, &receipts)?;
             }
             self.prune_profile_hotkeys(&recovered.profiles.iter().map(|p| p.id.clone()).collect::<Vec<_>>())?;
@@ -408,7 +454,7 @@ impl Node {
             }
         }
         let Some(catalog) = &data.catalog else { return Ok(()) };
-        let receipts = data.receipts(data.operations.clone())?;
+        let receipts = data.receipts(&data.operations)?;
         store::save_operations(&self.inner.data_dir, catalog.group, &receipts)
     }
     pub(super) fn persist_catalog(&self, catalog: Catalog) -> Result<()> {

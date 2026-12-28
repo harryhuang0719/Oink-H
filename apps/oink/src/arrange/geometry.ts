@@ -1,4 +1,5 @@
 import { facing, overlaps, tolerance } from './facing';
+import type { DisplayExtension } from './extensions';
 export { overlaps } from './facing';
 
 export interface Rect {
@@ -18,6 +19,9 @@ export interface Screen extends Rect {
     offline?: boolean;
     paused?: boolean;
     device?: string;
+    displayKey?: string;
+    virtual?: boolean;
+    extension?: DisplayExtension;
     groupSize?: number;
     /** Percent of half of each edge where the pointer cannot leave the device. */
     cornerBlock?: number;

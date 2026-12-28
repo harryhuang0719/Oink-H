@@ -64,6 +64,8 @@ pub struct MemberInfo {
     pub facts: Option<Arc<dto::DeviceFacts>>,
     pub added_by: Option<DeviceId>,
     pub added_at_ms: u64,
+    /// Signed add-record digest. A removed device that rejoins gets a new record.
+    pub(crate) membership: [u8; 32],
     /// Most recent local live-link observation, refreshed on the offline transition.
     pub last_connected_ms: Option<u64>,
     pub address_stale: bool,
@@ -84,6 +86,8 @@ pub struct AppliedState {
     pub layout: Arc<Layout>,
     /// Drawing preferences include retained offline owners; routing uses RouterLayout.
     pub owners: Arc<BTreeMap<DeviceId, OwnerLayoutPreferences>>,
+    /// The same live preferences as RouterLayout, before adding offline drawing data.
+    pub live_owners: Arc<BTreeMap<DeviceId, OwnerLayoutPreferences>>,
     pub layout_source: dto::LayoutSource,
     pub version: dto::ConfigVersion,
     pub paused: bool,
@@ -245,6 +249,13 @@ impl ConfigModule {
                 break;
             }
         }
+    }
+    pub(crate) fn display_members_current(&self) -> bool {
+        self.shared.retired_display_members.load().is_empty()
+    }
+    pub(crate) fn display_member_current(&self, peer: DeviceId) -> bool {
+        let retired = self.shared.retired_display_members.load();
+        !retired.contains(&peer) && !retired.contains(&self.links.id()) && self.applied().members.contains(&peer)
     }
     pub fn members(&self) -> Arc<MemberTable> {
         self.shared.members.load()

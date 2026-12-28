@@ -427,6 +427,48 @@ impl RemoteApi {
 }
 
 impl AgentApi for RemoteApi {
+    fn window_display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
+        self.call(Request::WindowDisplayAccess)
+    }
+    fn set_window_display_access(
+        &self,
+        peer: DeviceKey,
+        scope: String,
+        allowed: bool,
+    ) -> ApiResult<Vec<DisplayAccess>> {
+        self.call(Request::SetWindowDisplayAccess { peer, scope, allowed })
+    }
+    fn window_share_peers(&self) -> ApiResult<Vec<DeviceKey>> {
+        self.call(Request::WindowSharePeers)
+    }
+    fn window_share_sources(&self) -> ApiResult<Vec<DeviceKey>> {
+        self.call(Request::WindowShareSources)
+    }
+    fn window_share_request(&self, peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        self.call(Request::WindowShareRequest { peer })
+    }
+    fn window_share_start(&self, peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        self.call(Request::WindowShareStart { peer })
+    }
+    fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
+        self.call(Request::WindowShareSessions)
+    }
+    fn window_share_answer(&self, session_id: String, sdp: String) -> ApiResult<()> {
+        self.call(Request::WindowShareAnswer { session_id, sdp })
+    }
+    fn window_share_surface(&self, surface: oink_foundation::window_share::WindowSurface) -> ApiResult<()> {
+        self.call(Request::WindowShareSurface { surface })
+    }
+    fn window_share_viewer_size(
+        &self,
+        session_id: String,
+        size: oink_foundation::window_share::ViewerSize,
+    ) -> ApiResult<()> {
+        self.call(Request::WindowShareViewerSize { session_id, size })
+    }
+    fn window_share_stop(&self, session_id: String) -> ApiResult<()> {
+        self.call(Request::WindowShareStop { session_id })
+    }
     fn auto_unlock_status(&self) -> ApiResult<crate::auto_unlock::Status> {
         self.call(Request::AutoUnlockStatus)
     }

@@ -323,6 +323,9 @@ impl Router {
         if let Some(locked) = locked
             && locked != self.keyboard.session_locked
         {
+            if locked {
+                self.clear_window_share();
+            }
             // A held key still belongs to its original destination even if
             // focus has since come home.
             if locked

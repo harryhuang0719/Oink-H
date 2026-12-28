@@ -390,6 +390,7 @@ pub fn run() {
         // keyboard Raw Input registrations, avoiding WM_INPUT work at mouse rate.
         .device_event_filter(tauri::DeviceEventFilter::Always)
         .manage(crate::shell::Shell::default())
+        .manage(crate::viewer::Viewers::default())
         .manage(crate::app_icon::AppIcon::default())
         .manage(crate::live_views::Demand::default())
         .manage(Backend {
@@ -409,32 +410,52 @@ pub fn run() {
             control: Mutex::new(None),
             _ui_lock: ui_lock,
         })
-        .invoke_handler(tauri::generate_handler![
-            boot_info, identity_rebuilt_notice, startup_status, startup_retry, startup_details, startup_open_logs, startup_open_services,
-            open_diagnostics_folder,
-            frontend_error,
-            frontend_notice,
-            api_call,
-            crate::sponsor::shell_sponsor_list,
-            crate::live_views::live_views,
-            crate::shell::shell_open,
-            crate::shell::shell_ready,
-            crate::shell::shell_close,
-            #[cfg(windows)]
-            crate::main_window_windows::shell_main_caption,
-            crate::shell::shell_titlebar_center,
-            crate::shell::shell_start_title_drag,
-            crate::commands::read_attribution,
-            crate::commands::shell_alignment_haptic,
-            crate::commands::shell_open_url,
-            crate::commands::shell_quit,
-            #[cfg(target_os = "macos")]
-            crate::commands::shell_uninstall,
-            crate::commands::open_cache_folder,
-            crate::commands::shell_set_status_icon,
-            crate::commands::shell_set_log_level,
-            crate::native_menu::shell_set_language
-        ])
+        .invoke_handler(|invoke| {
+            // Guard even during teardown when there is no live session in the registry.
+            if invoke.message.webview_ref().label().starts_with("viewer-")
+                && !crate::viewer::allows_command(invoke.message.command())
+            {
+                invoke.resolver.reject("command not available in a viewer");
+                return true;
+            }
+            let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+                boot_info, identity_rebuilt_notice, startup_status, startup_retry, startup_details, startup_open_logs, startup_open_services,
+                open_diagnostics_folder,
+                frontend_error,
+                frontend_notice,
+                api_call,
+                crate::viewer::viewer_attach,
+                crate::viewer::viewer_answer,
+                crate::viewer::viewer_bounds,
+                crate::viewer::viewer_stop,
+                crate::viewer::viewer_fullscreen,
+                crate::viewer::viewer_minimize,
+                crate::viewer::viewer_restore,
+                crate::viewer::viewer_stats,
+                crate::sponsor::shell_sponsor_list,
+                crate::live_views::live_views,
+                crate::shell::shell_open,
+                crate::shell::shell_ready,
+                crate::shell::shell_close,
+                #[cfg(windows)]
+                crate::main_window_windows::shell_main_caption,
+                crate::shell::shell_titlebar_center,
+                crate::shell::shell_start_title_drag,
+                crate::commands::read_attribution,
+                crate::commands::shell_alignment_haptic,
+                crate::commands::shell_open_url,
+                crate::commands::shell_quit,
+                #[cfg(target_os = "macos")]
+                crate::commands::shell_uninstall,
+                #[cfg(target_os = "macos")]
+                crate::commands::shell_open_notification_settings,
+                crate::commands::open_cache_folder,
+                crate::commands::shell_set_status_icon,
+                crate::commands::shell_set_log_level,
+                crate::native_menu::shell_set_language
+            ];
+            handler(invoke)
+        })
         .setup(|app| {
             app.manage(crate::sponsor::SponsorList::start());
             #[cfg(target_os = "macos")]
@@ -564,6 +585,12 @@ pub fn run() {
                         if let Ok(preferences) = remote.ui_preferences() {
                             crate::app_icon::preferences(&connected, &preferences);
                         }
+                        // Reattach only to already-authorized, live sessions.
+                        if let Ok(sessions) = remote.window_share_sessions() {
+                            for session in sessions {
+                                crate::viewer::update(&connected, &session);
+                            }
+                        }
                         match remote.report_status() {
                             Ok(status) => apply_report_status(&connected, &status),
                             Err(error) => tracing::warn!(%error, "UI report status unavailable"),
@@ -664,6 +691,7 @@ pub fn run() {
             crate::app::on_main(handle, crate::app_icon::refresh);
         }
         if let tauri::RunEvent::WindowEvent { label, event, .. } = &event {
+            crate::viewer::window_event(handle, label, event);
             match event {
                 tauri::WindowEvent::Destroyed => {
                     crate::live_views::closed(handle, label);
@@ -789,6 +817,9 @@ fn forward_events(app: &AppHandle) {
     #[cfg(windows)]
     let data_dir = oink_foundation::paths::data_dir();
     api.subscribe(Arc::new(move |ev: &ApiEvent| {
+        if let ApiEvent::WindowShare { session } = ev {
+            crate::viewer::update(&handle, session);
+        }
         if let ApiEvent::DeviceCards(view) = ev {
             #[cfg(windows)]
             crate::app_icon::device_cards(&handle, view);

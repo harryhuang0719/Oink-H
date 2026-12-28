@@ -10,11 +10,13 @@ import { pairingApi } from './pairing';
 import type { PairingEvent, PairingSnapshot, NearbySnapshot } from './pairing';
 import type { LayoutProfilesState } from './layoutProfiles';
 import { createCardSignalsStore } from './cardSignals';
+import type { WindowShareEvent } from '../window-share/types';
 export type DurablePairingEvent = Extract<PairingEvent,{type:'pairing_failed'|'pairing_completed'}>;
 
 export type { BlockedDevice, BlockedDevicesSnapshot } from './cards';
 import type { BlockedDevicesSnapshot } from './cards';
 export type ProductEvent = T.ApiEvent | PairingEvent
+  | WindowShareEvent
   | {type:'update_status_changed';data:import('./update').UpdateStatus}
   | {type:'dnd_export_failed';data:'cancelled'|'timeout'|'failed'}
   | {type:'dnd_preparation_failed';data:string}

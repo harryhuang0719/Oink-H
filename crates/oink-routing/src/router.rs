@@ -55,6 +55,7 @@ mod input_pair;
 pub(crate) mod keyboard;
 mod local_click;
 mod local_modes;
+mod window_share;
 mod windows_lock;
 pub use windows_lock::WindowsLockPermit;
 mod source_foreground;
@@ -228,6 +229,11 @@ pub enum Output {
         to: DeviceId,
         msg: Message,
         delivery: Delivery,
+    },
+    /// Window-scoped input to the authenticated source owner; never ordinary I0.
+    WindowInput {
+        peer: DeviceId,
+        input: oink_foundation::window_share::WindowInput,
     },
     /// 注入到本机。
     Inject(InjectEvent),
@@ -540,6 +546,7 @@ pub struct Router {
     capture_available: bool,
     keyboard: keyboard::Keyboard,
     windows_lock: windows_lock::State,
+    window_share: window_share::State,
     displays: Vec<DisplayInfo>,
     display_revision: u64,
     feel: FeelProfile,
@@ -767,6 +774,7 @@ impl Router {
             mouse_release_actions: HashMap::new(),
             mouse_shortcut_recording: None,
             windows_lock: Default::default(),
+            window_share: Default::default(),
             keys: HashMap::new(),
             buttons: HashMap::new(),
             button_diagnostics: Default::default(),
@@ -841,6 +849,7 @@ impl Router {
             self.retire_received_multifinger();
         }
         if self.cfg.settings.forward_gestures && !settings.forward_gestures {
+            self.retire_window_gestures();
             self.cancel_source_contacts();
             self.cancel_local_gesture();
             if self
@@ -1090,7 +1099,8 @@ impl Router {
     /// All held input, including local pass-through keys and forwarded sequences.
     /// Maintenance tests check release directly without publishing held state to the UI.
     pub fn update_input_held(&self) -> bool {
-        !self.keys.is_empty()
+        self.window_input_held()
+            || !self.keys.is_empty()
             || !self.buttons.is_empty()
             || !self.forwarded.is_empty()
             || self
@@ -1112,7 +1122,9 @@ impl Router {
         let remote = |peer| peer != self.me() && self.input_ready(peer);
         let sharing =
             self.cfg.settings.mouse_mode == InputMode::Shared || self.cfg.settings.keyboard_mode == InputMode::Shared;
-        (self.control_peer.is_some_and(remote) && (self.holder == self.me() || (self.capture_available && sharing)))
+        self.window_control_peer().is_some_and(remote)
+            || (self.control_peer.is_some_and(remote)
+                && (self.holder == self.me() || (self.capture_available && sharing)))
             || self
                 .keys
                 .values()
@@ -1178,6 +1190,7 @@ impl Router {
     /// 其他设备（session admission），它们把本机当作离线。
     pub fn set_paused(&mut self, paused: bool) {
         if paused {
+            self.clear_window_share();
             self.local_click_cancel();
         }
         if paused {
@@ -1336,6 +1349,7 @@ impl Router {
         if !available {
             // The native capture generation ended; its UP can no longer arrive.
             // A fresh tap/hook must not inherit a consumed button or pending pause.
+            self.retire_window_capture();
             self.consumed_mouse_shortcuts.clear();
             self.mouse_release_actions.clear();
             self.local_click_cancel();
@@ -1392,6 +1406,7 @@ impl Router {
 
     /// Platform reports a transition to all local displays asleep.
     pub fn on_displays_asleep(&mut self) {
+        self.clear_window_share();
         self.set_owner_pointer_locked(false);
         if self.locked_device() == Some(self.me()) {
             self.end_focus_lock();
@@ -1494,6 +1509,7 @@ impl Router {
     /// 紧急暂停在本机生效：释放发往别处的键和按钮、释放为其他设备注入的键和按钮、暂停共享、回到本机
     /// 并显示光标。只改本机状态（「岛」：组内焦点 `claim` 不变），不依赖网络。
     fn apply_emergency(&mut self, origin: DeviceId) {
+        self.clear_window_share();
         // Escape emergency wins immediately over a mouse pause waiting for UP.
         self.mouse_release_actions.clear();
         self.set_owner_pointer_locked(false);
@@ -1848,6 +1864,16 @@ impl Router {
         if !source_local {
             self.enter_due = None;
         }
+        if self.window_return_shortcut(ev) {
+            self.keyboard.record_pass(ev, Disposition::Pass);
+            self.source_decision(&ev.event, Disposition::Pass, decision_start);
+            return Disposition::Pass;
+        }
+        if self.window_local_event(ev) {
+            self.keyboard.record_pass(ev, Disposition::Swallow);
+            self.source_decision(&ev.event, Disposition::Swallow, decision_start);
+            return Disposition::Swallow;
+        }
         let disposition = match ev.event {
             InputEvent::TouchpadSample(_) | InputEvent::TouchpadBoundary => Disposition::Pass,
             InputEvent::RawPointerDelta { dx, dy } => self.raw_motion(dx, dy),
@@ -1855,7 +1881,9 @@ impl Router {
                 if self.cfg.settings.mouse_mode != InputMode::Local && (!self.fresh_join || self.holder == self.me()) {
                     self.trail_motion(dx, dy, now);
                 }
-                self.local_motion(dx, dy, if local_mouse_woke { None } else { ev.cursor }, now)
+                let disposition = self.local_motion(dx, dy, if local_mouse_woke { None } else { ev.cursor }, now);
+                self.window_pointer(self.me());
+                disposition
             }
             InputEvent::Button { button, pressed } => {
                 let result = self.local_button(button, pressed);
@@ -2304,12 +2332,12 @@ impl Router {
             }
             if let Some(action) = self
                 .hotkeys
-                .matching(code, Mods::held(self.keys.keys().copied()))
+                .matching(code, self.window_local_hotkey_mods())
                 .filter(|action| *action != "pause_all")
                 .filter(|action| {
                     *action != "lock_remote_windows"
                         || code != KeyCode::keyboard(0x0f)
-                        || Mods::held(self.keys.keys().copied()) != Mods::META
+                        || self.window_local_hotkey_mods() != Mods::META
                 })
                 .filter(|action| *action != "lock_remote_windows" || self.windows_lock_target().is_some())
             {
@@ -2513,8 +2541,28 @@ impl Router {
             }
             Target::LocalInjected | Target::Dropped => return Disposition::Swallow,
         };
+        let message = self.normalized_scroll(d, source, dx, dy, unit, phase, wheel_steps, inverted);
+        self.send(d, Message::Input(message));
+        Disposition::Swallow
+    }
+
+    /// One source-owned normalization shared by ordinary I0 and window targets.
+    #[allow(clippy::too_many_arguments)]
+    fn normalized_scroll(
+        &self,
+        target: DeviceId,
+        source: SourceKind,
+        dx: f64,
+        dy: f64,
+        unit: ScrollUnit,
+        phase: ScrollPhase,
+        wheel_steps: Option<Point>,
+        inverted: Option<bool>,
+    ) -> InputMsg {
         let (k, amount) = match unit {
-            ScrollUnit::Pixel if self.peers.get(&d).is_some_and(|p| p.scroll_pixels) => (1.0, ScrollAmount::Pixels),
+            ScrollUnit::Pixel if self.peers.get(&target).is_some_and(|p| p.scroll_pixels) => {
+                (1.0, ScrollAmount::Pixels)
+            }
             ScrollUnit::Pixel => (LEGACY_SCROLL_REFERENCE_PER_PIXEL, ScrollAmount::Reference),
             ScrollUnit::Line => (self.feel.wheel_lines_per_notch.unwrap_or(1.0), ScrollAmount::Lines),
         };
@@ -2523,19 +2571,15 @@ impl Router {
             && phase == ScrollPhase::None
             && unit == ScrollUnit::Line)
             .then(|| wheel_steps.unwrap_or(Point::new(dx, dy)));
-        self.send(
-            d,
-            Message::Input(InputMsg::Scroll {
-                source,
-                dx: dx * k,
-                dy: dy * k,
-                unit: amount,
-                phase,
-                wheel_steps,
-                inverted,
-            }),
-        );
-        Disposition::Swallow
+        InputMsg::Scroll {
+            source,
+            dx: dx * k,
+            dy: dy * k,
+            unit: amount,
+            phase,
+            wheel_steps,
+            inverted,
+        }
     }
 
     /// 本机触摸板手势：一次手势从开始到结束发往开始时的目标（独立于滚动的焦点离开丢弃规则）。
@@ -3042,7 +3086,9 @@ impl Router {
             ..
         } = &msg
             && self.retired_scroll(origin, *phase)
+            && !self.window_owns_scroll(origin, *phase)
         {
+            self.window_finish_retired_scroll(origin, *phase);
             self.filter_multifinger(origin, contacts::MultiEvent::Scroll(*phase));
             return;
         }
@@ -3075,6 +3121,9 @@ impl Router {
                 );
                 return;
             }
+        }
+        if self.window_remote_event(origin, &msg) {
+            return;
         }
         // A keyboard-only source may take control without pointer motion.
         // Opening records, held-state sync and reflected releases do not start it.
@@ -3143,6 +3192,7 @@ impl Router {
                     tracing::debug!(?origin, "island: ignoring remote motion");
                 } else if self.holder == me {
                     self.remote_motion(origin, dx, dy, now);
+                    self.window_pointer(origin);
                 } else {
                     self.forward(origin, hops, msg);
                 }
@@ -3622,6 +3672,9 @@ impl Router {
     }
 
     fn held_sync(&mut self, from: DeviceId, origin: DeviceId, keys: &[KeyCode], buttons: &[MouseButton]) {
+        if from == origin {
+            self.reconcile_window_debt(origin, keys, buttons);
+        }
         if let Some(h) = self.held.get(&origin) {
             let stale_keys: Vec<KeyCode> = h.keys.keys().filter(|k| !keys.contains(k)).copied().collect();
             let mut stale_buttons: Vec<MouseButton> =
@@ -3906,6 +3959,7 @@ impl Router {
 
     /// 释放为某个源按下的所有键和按钮（断线、心跳超时）。
     fn release_origin(&mut self, origin: DeviceId) {
+        self.window_release_origin(origin);
         self.button_diagnostics.release_origin(origin);
         self.multifinger.remove(&origin);
         if self.pending_contacts.origin == Some(origin) {
@@ -4673,6 +4727,7 @@ impl Router {
             || self.system_clip_blocks_exit()
             || self.paused
             || self.handoff_blocked()
+            || self.window_viewer_dragging()
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -4853,6 +4908,9 @@ impl Router {
     }
 
     fn push_focus_status(&mut self) {
+        if self.holder != self.me() {
+            self.release_window_viewer_input();
+        }
         self.refresh_windows_locks();
         self.reset_game_focus();
         let info = self.focus();

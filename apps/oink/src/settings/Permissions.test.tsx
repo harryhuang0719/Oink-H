@@ -165,7 +165,7 @@ it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('offers three mouse trail 
   else expect(item.label).not.toBe('显示鼠标尾迹');
 });
 const prefs = { prefs: DEFAULT_PREFS, set() {}, canEdit: () => true } as unknown as PrefsApi;
-const initial: Record<PermissionId, PermState> = { accessibility: 'not_granted', input: 'not_granted', network: 'not_required', files: 'unknown', audio: 'not_determined' };
+const initial: Record<PermissionId, PermState> = { accessibility: 'not_granted', input: 'not_granted', network: 'not_required', files: 'unknown', audio: 'not_determined', screen: 'not_granted' };
 function view(perms = initial, query = '', onGrant = vi.fn(), onOpenPermissionSettings?: (id: PermissionId) => void, platform: Platform = 'mac', settings = prefs) {
   return <OinkProvider defaultMotion="reduced"><SettingsPage open platform={platform} api={settings} capsIme={false} query={query} jump={null} onActive={() => {}} version="test" upgrade={{available:false,next:''}} perms={perms} onGrant={onGrant} onOpenPermissionSettings={onOpenPermissionSettings} onLog={() => {}} onAbout={() => {}} onBlocklist={() => {}}/></OinkProvider>;
 }
@@ -321,7 +321,7 @@ describe('applicable independent permission rows', () => {
     setLanguage(language);
     const { container } = render(view({ ...initial, network: 'not_determined', files: 'not_granted' }));
     const rows = container.querySelectorAll('[data-item^="perm-"]');
-    expect(rows.length).toBe(5);
+    expect(container.querySelector('[data-item="perm-screen"]')).not.toBeNull();
     for (const row of rows) {
       expect(row.classList.contains('permission-row')).toBe(true);
       const button = row.querySelector('button');
@@ -348,17 +348,18 @@ describe('applicable independent permission rows', () => {
     expect(container.querySelector('[data-item="perm-network"]')?.textContent).toContain('Granted');
     expect(container.querySelector('[data-item="perm-audio"]')?.textContent).toContain('Granted');
   });
-  it('requests one permission first, then offers a separate explicit Settings fallback', async () => {
+  it.each(['audio', 'screen'] as const)('requests only %s on demand and offers an explicit Settings fallback', async id => {
     setLanguage('en');
     const request = vi.fn(); const settings = vi.fn();
     const { container } = render(view(initial, '', request, settings));
-    const button = container.querySelector('[data-item="perm-audio"] button')!;
+    const button = container.querySelector(`[data-item="perm-${id}"] button`)!;
+    expect(request).not.toHaveBeenCalled();
     fireEvent.click(button);
-    expect(request.mock.calls).toEqual([['audio']]);
+    expect(request.mock.calls).toEqual([[id]]);
     expect(settings).not.toHaveBeenCalled();
     await waitFor(() => expect(button.textContent).toContain('Open Settings'));
     fireEvent.click(button);
-    expect(settings.mock.calls).toEqual([['audio']]);
+    expect(settings.mock.calls).toEqual([[id]]);
     expect(request).toHaveBeenCalledTimes(1);
   });
 

@@ -81909,6 +81909,123 @@
       ],
       "schema": "ControlSyncLock",
       "type_id": 4872
+    },
+    {
+      "capabilities": [
+        "oink.window-share/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "7b226b696e64223a22636c6f7365222c226964223a223031323334353637383961626364656630313233343536373839616263646566222c22726561736f6e223a6e756c6c7d"
+          }
+        }
+      },
+      "file": "1400.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 16,
+          "transport": "Reliable"
+        }
+      ],
+      "schema": "WindowShareRecord",
+      "type_id": 5120
+    },
+    {
+      "capabilities": [
+        "oink.window-share/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "7b226b696e64223a22636c6f7365222c226964223a223031323334353637383961626364656630313233343536373839616263646566222c22726561736f6e223a6e756c6c7d"
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "1400-future.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 16,
+          "transport": "Reliable"
+        }
+      ],
+      "schema": "WindowShareRecord",
+      "type_id": 5120
+    },
+    {
+      "expected": {
+        "flow": 0,
+        "kind": 16,
+        "ordinal": 1,
+        "priority": 0,
+        "route_tag": 1
+      },
+      "file": "stream-16.hex",
+      "kind": "stream"
+    },
+    {
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "7b226b696e64223a22636c6f7365222c226964223a223031323334353637383961626364656630313233343536373839616263646566222c22726561736f6e223a6e756c6c7d"
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "dto-WindowShareRecord.hex",
+      "kind": "dto",
+      "schema": "WindowShareRecord"
     }
   ],
   "frozen": false,
@@ -81921,5 +82038,5 @@
     "reliable_frame": 16384
   },
   "revision": "2026-10-15-ui-freeze",
-  "schema_sha256": "26159afaf5584301fb7bdac11281fdd389d929267ba312125643502df8576c77"
+  "schema_sha256": "4253fdd64d5e79aaef09fdf7715fbfd626a78dd004f21de22a9ef82c9a8b1e8b"
 }

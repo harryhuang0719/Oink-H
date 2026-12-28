@@ -29,7 +29,7 @@ function fixture(extras: Partial<OnboardingProps> = {}) {
   const actions = { accept: vi.fn(), cancel: vi.fn().mockResolvedValue(undefined), dismiss: vi.fn(), exited: vi.fn(), connect: vi.fn(), refresh: vi.fn(), setInput: vi.fn(), submit: vi.fn(), search: vi.fn(), pairFound: vi.fn() };
   const props: OnboardingProps = {
     platform: 'win', pairing: { requests: [], nearby: [], dialog: { open: false, mode: 'manual', session: null, key: 0 }, actions, defaultPort: 47470 } as unknown as Pairing,
-    perms: { accessibility: 'not_granted', input: 'not_granted', network: 'not_required', files: 'denied', audio: 'not_determined' },
+    perms: { accessibility: 'not_granted', input: 'not_granted', network: 'not_required', files: 'denied', audio: 'not_determined', screen: 'not_granted' },
     onGrant: vi.fn(), onOpenSettings: vi.fn(), container: null, onSkip: vi.fn(), onFinish: vi.fn(), leaving: false, connected: false, version: '0.1.0-beta.1',
     preferences: { launchStatus: {state:'disabled',problem:null,configured:false}, confirmLaunchAtLogin: vi.fn().mockResolvedValue(undefined), ready: true, report: {}, chooseReport: vi.fn().mockResolvedValue(undefined), saveLocal: vi.fn().mockResolvedValue(undefined) } as unknown as PrefsApi,
     ...extras,
@@ -121,7 +121,7 @@ it.each(['en', 'zh-Hans'] as const)('granting audio permission does not turn on 
 });
 
 it('confirms login when grants are ready and skips Connect when already connected', async () => {
-  const { props, view } = fixture({ platform: 'mac', connected: true, perms: { accessibility: 'granted', input: 'granted', network: 'not_required', files: 'unsupported', audio: 'granted' } });
+  const { props, view } = fixture({ platform: 'mac', connected: true, perms: { accessibility: 'granted', input: 'granted', network: 'not_required', files: 'unsupported', audio: 'granted', screen: 'not_granted' } });
   render(view()); await next(); await screen.findByText('Help us improve Oink'); await next();
   expect(props.preferences.confirmLaunchAtLogin).toHaveBeenCalledWith(true);
   await waitFor(() => expect(props.onFinish).toHaveBeenCalledTimes(1));

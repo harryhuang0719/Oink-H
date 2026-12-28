@@ -91,6 +91,9 @@ impl Node {
                 links.register(&[oink_protocol::frame::StreamKind::LayoutProfilesV3]),
             )
         });
+        let window_share_port = components
+            .companions
+            .then(|| links.register(crate::streams::window_share::KINDS));
         let diagnostics_port = links.register(crate::streams::diagnostics::KINDS);
         self.inner
             .links
@@ -292,6 +295,14 @@ impl Node {
             );
             tasks.push(crate::layout_profiles::sync::start(self.clone(), profiles_port));
         }
+        if let Some(port) = window_share_port {
+            let (handle, task) = crate::window_share::start(self.clone(), port)?;
+            self.inner
+                .window_share
+                .set(handle)
+                .map_err(|_| anyhow::anyhow!("window sharing already started"))?;
+            tasks.push(task);
+        }
         let (diagnostics, diagnostics_task) =
             crate::diagnostics::collection::start_link_runtime(self.clone(), diagnostics_port, recorder)?;
         self.inner
@@ -399,6 +410,12 @@ fn offer_profile(components: super::Components) -> oink_network::negotiation::Of
     }
     if !components.companions {
         removed.extend([
+            oink_foundation::window_share::CAPABILITY,
+            oink_foundation::window_share::DISPLAY_CAPABILITY,
+            oink_foundation::window_share::FLEXIBLE_VIDEO_CAPABILITY,
+            oink_foundation::window_share::REFRESH_CAPABILITY,
+            oink_foundation::window_share::DISPLAY_KEY_CAPABILITY,
+            oink_foundation::window_share::DISPLAY_REQUEST_CAPABILITY,
             "oink.sync-lock/1",
             "oink.wallpaper/1",
             "oink.layout.projection/1",
@@ -453,6 +470,12 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
                 "oink.notify/1",
                 "oink.notify.microphone/1",
                 "oink.power/1",
+                oink_foundation::window_share::CAPABILITY,
+                oink_foundation::window_share::DISPLAY_CAPABILITY,
+                oink_foundation::window_share::FLEXIBLE_VIDEO_CAPABILITY,
+                oink_foundation::window_share::REFRESH_CAPABILITY,
+                oink_foundation::window_share::DISPLAY_KEY_CAPABILITY,
+                oink_foundation::window_share::DISPLAY_REQUEST_CAPABILITY,
                 "oink.wallpaper/1",
                 "oink.layout.projection/1",
                 "oink.layout.profiles/3",

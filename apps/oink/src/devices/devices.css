@@ -41,6 +41,28 @@
 .dev > :not(.dev__hit) { position: relative; z-index: 1; pointer-events: none; }
 
 .dev .dev-ico, .dev .os-cursor, .dev .os-game { pointer-events: auto; }
+.dev__display {
+  flex: 0 0 100%; display: flex; flex-wrap: wrap; gap: 5px; min-width: 0;
+  box-sizing: border-box; padding: 8px 0 0 36px;
+}
+.dev__display [role="status"] { align-self: center; color: var(--ok-text-2); font: 450 12px/1.35 var(--ok-font); }
+.dev__display > button {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 5px 8px;
+  max-width: 100%; border: none; border-radius: calc(7px * var(--ok-rk)); corner-shape: var(--ok-corner);
+  color: var(--ok-accent-text); background: var(--ok-accent-soft); cursor: pointer; pointer-events: auto;
+  font: 550 12px/1.35 var(--ok-font); text-align: start; text-wrap: balance; overflow-wrap: anywhere;
+}
+.dev__display > button > svg {
+  flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor;
+  stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
+}
+.dev__display [data-stop-display] { color: var(--ok-danger); background: color-mix(in srgb, currentColor 9%, transparent); }
+.dev__display > button:disabled { color: var(--ok-text-2); background: var(--ok-well); cursor: default; }
+.dev__display > button:is(:hover,:active):not(:disabled) { background: color-mix(in srgb, currentColor 15%, transparent); }
+.dev__grant-display {
+  display: flex; align-items: center; gap: 8px; margin-top: 3px;
+  color: var(--ok-text-2); font: 450 11.5px/1.4 var(--ok-font); pointer-events: auto;
+}
 
 .dev .os-signal, .dev .os-signal[data-shown], .devs[data-collapsed] .dev .os-cursor, .devs[data-collapsed] .dev .os-game { pointer-events: none; }
 .dev::after {

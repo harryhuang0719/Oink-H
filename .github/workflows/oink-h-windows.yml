@@ -61,6 +61,13 @@ jobs:
             native_controls:: connection_quality:: wake_ member_candidates_merge
           cargo test --locked -p oink-input --lib -- jitter:: cursor_reconciliation::
           cargo test --locked -p oink-network --test link_transport simultaneous_dials_and_all_direct_modes_have_complementary_roles
+      - name: Check display negotiation, WebRTC receiver, native viewer and input withdrawal
+        shell: bash
+        run: |
+          cargo test --locked -p oink-protocol --test v1_framing --test v1_golden --test v1_negotiation
+          cargo test --locked -p oink-foundation -p oink-routing -p oink-agent --lib -- window_share:: display_access:: extension_access::
+          cargo test --locked -p oink-video -p oink-present --lib
+          cargo test --locked -p oink-ui --lib -- viewer --test-threads=1
       - name: Copy a file and a folder via Shell from a private Cloud Files root
         shell: pwsh
         env:

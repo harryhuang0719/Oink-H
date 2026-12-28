@@ -1,6 +1,6 @@
 import { tr, problemText } from '../i18n';
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
-import { Tooltip } from 'oink-ui';
+import { Switch, Tooltip } from 'oink-ui';
 import { Badge, CursorMark, GameMark, Glyph, OsLogo, PauseMark, Signal, SignalMark } from './icons';
 import type { BadgeName, GlyphName } from './icons';
 import type { Device, DeviceGroup } from './types';
@@ -11,6 +11,7 @@ import type { SpeakerAction, MicrophoneAction } from './VolumeRow';
 import { PermissionHint, type PermissionHintKind } from '../permissions/PermissionHint';
 import './devices.css';
 import { useCardLatency } from './useCardLatency';
+import { displayAction, type DisplayControls } from '../window-share/extendScreen';
 import { applyPlacement, placementFor, slotAt, stepPlacement, type Placement } from './reorder';
 type Tone = 'accent' | 'muted' | 'good' | 'bad' | 'warn';
 interface Indicator {
@@ -275,6 +276,7 @@ function AccessibilityIndicator({ local, onGrant, tabbable }: { local: boolean; 
 
 export interface DeviceListProps {
     devices: Device[];
+    display?: DisplayControls;
     selectedId: string | null;
     onSelect: (id: string) => void;
     onToggle?: (id: string, kind: ShareKind, mode: 'single' | 'double') => void;
@@ -368,7 +370,7 @@ function useReorder(online: Device[], enabled: boolean, onReorder: DeviceListPro
     };
     return { shown, list, rowProps, reordering: !!drag };
 }
-export function DeviceList({ devices, selectedId, onSelect, onToggle, onSpeaker, onMicrophone, onPause, onGrantAccessibility, onGrantPermission, growIds, hiddenScreens, collapsed, now = Date.now(), onReorder }: DeviceListProps) {
+export function DeviceList({ devices, display, selectedId, onSelect, onToggle, onSpeaker, onMicrophone, onPause, onGrantAccessibility, onGrantPermission, growIds, hiddenScreens, collapsed, now = Date.now(), onReorder }: DeviceListProps) {
     const exit = devices.find(d => d.group !== 'offline' && d.speaker.mode === 'exit');
     const reorderable = !!onReorder && !collapsed;
     const reorder = useReorder(devices.filter(d => d.group === 'online'), reorderable, onReorder);
@@ -385,7 +387,7 @@ export function DeviceList({ devices, selectedId, onSelect, onToggle, onSpeaker,
             </h3>
             <ul className="devs__list" ref={online ? reorder.list : undefined} data-reordering={online && reorder.reordering ? '' : undefined}>
               {list.map((d) => (<li key={d.id} {...(online ? reorder.rowProps(d.id) : {})}>
-                  <DeviceItem onGrantPermission={onGrantPermission ? kind => onGrantPermission(d.id, kind) : undefined} onGrantAccessibility={onGrantAccessibility} d={d} now={now} selected={!collapsed && d.id === selectedId} collapsed={collapsed} exitName={exit?.name ?? null} onSelect={() => onSelect(d.id)} onToggle={onToggle ? (kind, mode) => onToggle(d.id, kind, mode) : undefined} onSpeaker={onSpeaker ? (a) => onSpeaker(d.id, a) : undefined} onPause={onPause ? (p) => onPause(d.id, p) : undefined} onMicrophone={onMicrophone ? a=>onMicrophone(d.id,a) : undefined} grow={collapsed && !!growIds?.has(d.id)} hiddenScreens={hiddenScreens?.get(d.id) ?? 0} reorderable={online && reorderable && list.length > 1}/>
+                  <DeviceItem display={display} onGrantPermission={onGrantPermission ? kind => onGrantPermission(d.id, kind) : undefined} onGrantAccessibility={onGrantAccessibility} d={d} now={now} selected={!collapsed && d.id === selectedId} collapsed={collapsed} exitName={exit?.name ?? null} onSelect={() => onSelect(d.id)} onToggle={onToggle ? (kind, mode) => onToggle(d.id, kind, mode) : undefined} onSpeaker={onSpeaker ? (a) => onSpeaker(d.id, a) : undefined} onPause={onPause ? (p) => onPause(d.id, p) : undefined} onMicrophone={onMicrophone ? a=>onMicrophone(d.id,a) : undefined} grow={collapsed && !!growIds?.has(d.id)} hiddenScreens={hiddenScreens?.get(d.id) ?? 0} reorderable={online && reorderable && list.length > 1}/>
                 </li>))}
             </ul>
           </section>);
@@ -409,8 +411,9 @@ function DeviceSignal({ d, shown }: { d: Device; shown: boolean }) {
     const latency = useCardLatency(d);
     return <SignalMark latency={latency} offline={d.group === 'offline'} shown={shown}/>;
 }
-export function DeviceItem({ d, now, selected, collapsed, exitName = null, onSelect, onToggle, onSpeaker, onMicrophone, volumeOpen = false, grow = false, hiddenScreens = 0, onGrantAccessibility, onGrantPermission, reorderable = false }: {
+export function DeviceItem({ d, display, now, selected, collapsed, exitName = null, onSelect, onToggle, onSpeaker, onMicrophone, volumeOpen = false, grow = false, hiddenScreens = 0, onGrantAccessibility, onGrantPermission, reorderable = false }: {
     d: Device;
+    display?: DisplayControls;
     now: number;
     selected: boolean;
     collapsed: boolean;
@@ -430,6 +433,9 @@ export function DeviceItem({ d, now, selected, collapsed, exitName = null, onSel
     reorderable?: boolean;
 }) {
     selected = selected && !collapsed;
+    const action = !collapsed && displayAction(d, display);
+    const grant = selected && display?.role === 'source' && d.os === 'win'
+        ? display.grants.find(row => row.peer === d.id && (row.allowed || display.status.get(d.id) === 'supported')) : undefined;
     const game = d.group !== 'offline' && gameActive(d) && (d.cursor === 'local' || d.cursor === 'locked');
     return (<div className="dev" data-ctx={`device:${d.id}`} data-group={d.group} data-current={selected ? '' : undefined} data-grow={grow && hasVolume(d) ? '' : undefined}>
       <DeviceHit d={d} now={now} selected={selected} collapsed={collapsed} onSelect={onSelect} reorderable={reorderable}/>
@@ -448,6 +454,19 @@ export function DeviceItem({ d, now, selected, collapsed, exitName = null, onSel
         <MetaLine onGrantPermission={onGrantPermission} onSelect={selected ? () => {} : onSelect} onSpeaker={onSpeaker} onMicrophone={onMicrophone} d={d} now={now} onToggle={onToggle} interactive={!collapsed} tabbable exitName={exitName}/>
       </span>
       <Connection d={d}/>
+      {action && <div className="dev__display">
+        {action.connecting && <span role="status">{tr('正在连接扩展屏…')}</span>}
+        {action.restore && <button type="button" className="ok-focusable" onClick={action.restore}>{tr('返回扩展屏')}</button>}
+        <button type="button" className="ok-focusable" data-stop-display={action.stop ? '' : undefined}
+          title={action.hint} disabled={action.disabled} onClick={action.run}>
+          <Glyph name="screen"/>{action.label}
+        </button>
+        {grant && display && <span className="dev__grant-display">
+          <Switch aria-label={tr('允许这台设备发起扩展屏并回传键鼠')} checked={grant.allowed}
+            disabled={!!display.saving} onChange={() => display.setAccess(grant)}/>
+          {tr('允许这台设备发起扩展屏并回传键鼠')}
+        </span>}
+      </div>}
       
       {onSpeaker && d.group !== 'offline' && <VolumeRow d={d} open={(selected || volumeOpen) && !collapsed} tabbable onSpeaker={onSpeaker}/>}
       {onMicrophone && d.group !== 'offline' && d.microphone?.mode==='source' && <VolumeRow d={d} microphone open={(selected || volumeOpen) && !collapsed} tabbable onSpeaker={onMicrophone}/>}

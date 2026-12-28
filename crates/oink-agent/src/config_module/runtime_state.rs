@@ -95,6 +95,29 @@ impl Owner {
             .filter(|member| !self.state.roster().contains(member.device))
             .map(|member| member.device)
             .collect::<Vec<_>>();
+        let published = self.shared.members.load();
+        let retired = published
+            .members
+            .iter()
+            .filter_map(|old| {
+                (changes_group
+                    || candidate
+                        .roster()
+                        .member(old.device)
+                        .is_none_or(|new| new.add != old.membership))
+                .then_some(old.device)
+            })
+            .collect::<Vec<_>>();
+        if !retired.is_empty() {
+            self.shared.retired_display_members.publish(retired);
+            if self.author_group_registers {
+                self.config
+                    .lock()
+                    .map_err(internal)?
+                    .prune_display_access(self.identity.id(), candidate.roster());
+            }
+            self.shared.emit(ConfigChange::Members);
+        }
         self.state = candidate;
         // Revoke synchronously before publishing the new membership. A failed
         // journal write also revokes live readers; the store fails closed.
@@ -464,6 +487,7 @@ impl Owner {
             members: members.clone(),
             layout: layout.clone(),
             owners: drawing_owners.clone(),
+            live_owners: owners,
             layout_source: value.source().map_err(internal)?,
             version: version.clone(),
             paused,
@@ -508,6 +532,7 @@ impl Owner {
                     facts,
                     added_by: Some(member.issuer),
                     added_at_ms: member.issued_ms,
+                    membership: member.add,
                     last_connected_ms: self
                         .presence
                         .last_connected(self.state.roster().anchor().group, member.device),
@@ -518,6 +543,9 @@ impl Owner {
             .collect();
         let _ = self.refresh_diagnostics();
         self.shared.members.publish(MemberTable { members: table });
+        if !self.shared.retired_display_members.load().is_empty() {
+            self.shared.retired_display_members.publish(Vec::new());
+        }
         self.shared.local_facts.publish(self.local.value().clone());
         let advert = Advert::local(
             self.identity.id(),

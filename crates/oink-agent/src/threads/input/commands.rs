@@ -6,7 +6,7 @@ use arc_swap::ArcSwapOption;
 use crossbeam_queue::ArrayQueue;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 const ACTION_CAPACITY: usize = 1024;
@@ -18,6 +18,12 @@ type StateKey = (u8, Option<oink_foundation::DeviceId>);
 fn state_key(command: &InputCommand) -> Option<StateKey> {
     use InputCommand::*;
     let kind = match command {
+        // Never coalesce blur, reactivation and stop around queued DOWN/UP edges.
+        WindowShareInput(_)
+        | WindowShareSource { .. }
+        | WindowShareSurface { .. }
+        | WindowShareRelease { .. }
+        | WindowShareOutput(_) => return None,
         DndPrepared(_) | RecordMouseShortcut { .. } => return None,
         #[cfg(debug_assertions)]
         DndWatchdogSnapshotForTest(_) => return None,
@@ -139,18 +145,22 @@ impl StateCommand {
 pub(super) enum Batch {
     Action(Queued),
     State,
+    WindowReset,
 }
 
 pub(super) struct Commands {
     queue: ArrayQueue<Batch>,
     actions: AtomicUsize,
+    window_reset: AtomicBool,
     state: ArcSwapOption<Vec<StateCommand>>,
     rejected: AtomicU64,
 }
 impl Commands {
     pub(super) fn new() -> Self {
         Self {
-            queue: ArrayQueue::new(ACTION_CAPACITY + 1),
+            // One reserved slot for state and one for a display-input barrier.
+            queue: ArrayQueue::new(ACTION_CAPACITY + 2),
+            window_reset: AtomicBool::new(false),
             actions: AtomicUsize::new(0),
             state: ArcSwapOption::empty(),
             rejected: AtomicU64::new(0),
@@ -198,14 +208,30 @@ impl Commands {
             .is_err()
         {
             self.rejected.fetch_add(1, Ordering::Relaxed);
+            // An overflowed UP or blur must release everything already queued.
+            // A replaceable state marker could run *before* those presses.
+            if matches!(
+                command,
+                InputCommand::WindowShareInput(_)
+                    | InputCommand::WindowShareSurface { .. }
+                    | InputCommand::WindowShareRelease { .. }
+                    | InputCommand::WindowShareSource { .. }
+            ) && !self.window_reset.swap(true, Ordering::Relaxed)
+            {
+                assert!(self.queue.push(Batch::WindowReset).is_ok());
+            }
             return;
         }
         assert!(self.queue.push(Batch::Action(Queued::prepare(command))).is_ok());
     }
     pub(super) fn pop(&self) -> Option<Batch> {
         let batch = self.queue.pop()?;
-        if matches!(batch, Batch::Action(_)) {
-            self.actions.fetch_sub(1, Ordering::Relaxed);
+        match batch {
+            Batch::Action(_) => {
+                self.actions.fetch_sub(1, Ordering::Relaxed);
+            }
+            Batch::WindowReset => self.window_reset.store(false, Ordering::Relaxed),
+            Batch::State => {}
         }
         Some(batch)
     }

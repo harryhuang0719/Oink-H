@@ -23,7 +23,7 @@ export function SettingsPreview() {
     { key: { device: 'self', display: 'main' }, device_name: 'Office Mac', display: { key: 'main', name: 'Main' }, corner_block: Number(q.get('corner') ?? 0) },
   ] }, crossing_resistance: q.get('resistance') ?? 'off' } as unknown as Layout));
   const api = { prefs, set: (k: keyof Prefs, v: never) => setPrefs(p => ({ ...p, [k]: v })), canEdit: () => true } as unknown as PrefsApi;
-  const perms: Record<PermissionId, PermState> = { accessibility: 'granted', input: 'granted', network: 'not_required', files: 'granted', audio: 'granted' };
+  const perms: Record<PermissionId, PermState> = { accessibility: 'granted', input: 'granted', network: 'not_required', files: 'granted', audio: 'granted', screen: 'not_granted' };
   const section = q.get('section');
   return <OinkProvider defaultTheme={theme} defaultMotion="reduced">
     <div style={{ height: '100vh', position: 'relative' }}>

@@ -622,6 +622,10 @@ pub struct Screen {
     pub hidden: bool,
     /// Visible/editable placement whose device cannot be a focus target.
     pub device_disabled: bool,
+    /// Cached geometry is still usable offline. On reconnect the owner must
+    /// report visibility before the canvas presents these screens as live.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub visibility_pending: bool,
     /// 所属设备当前是否已连接：`true` 画成亮屏，`false` 画成熄屏（传送门计算时视为不存在）。
     pub online: bool,
 }
@@ -715,10 +719,11 @@ impl From<dl::SizeSource> for SizeSource {
 pub fn layout_geometry(
     layout: &dl::Layout,
     owners: &std::collections::BTreeMap<DeviceId, dl::OwnerLayoutPreferences>,
+    live_owners: &std::collections::BTreeMap<DeviceId, dl::OwnerLayoutPreferences>,
     online: impl Fn(&DeviceId) -> bool,
     meta: impl Fn(&dl::ScreenId) -> Option<ScreenMeta>,
 ) -> LayoutGeometry {
-    let view = layout.view(owners, online);
+    let view = layout.view(owners, |id| online(id) && live_owners.contains_key(id));
     let screens: Vec<Screen> = view
         .screens
         .iter()
@@ -772,6 +777,7 @@ pub fn layout_geometry(
                 } else {
                     owners.get(&v.id.device).is_some_and(|owner| !owner.screen_shared)
                 },
+                visibility_pending: !live_owners.contains_key(&v.id.device),
                 online: v.online,
             })
         })
@@ -1639,6 +1645,8 @@ pub enum PermissionKind {
     AudioCapture,
     /// Optional microphone capture, requested only by an explicit Grant action.
     Microphone,
+    /// Optional macOS screen recording, which the extended display captures with.
+    ScreenRecording,
     /// Windows 防火墙入站规则（按应用放行 QUIC/发现 UDP 与 Low TCP，包含系统分配的端口）。
     Firewall,
     /// Windows 系统服务：锁屏、管理员授权弹窗也能被远端键鼠操作（可选）。
@@ -1661,6 +1669,9 @@ impl PermissionKind {
             Self::LocalNetwork => Some("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"),
             Self::Microphone => Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"),
             Self::AudioCapture => Some("x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"),
+            Self::ScreenRecording => {
+                Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            }
             Self::Firewall | Self::SystemService => None,
         }
     }
@@ -1715,6 +1726,9 @@ impl From<oink_routing::GameModeStatus> for GameModeStatus {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)] // 只用于传递与序列化，装箱没有收益
 pub enum ApiEvent {
+    WindowShare {
+        session: oink_foundation::window_share::WindowSession,
+    },
     MouseShortcutRecorded {
         token: String,
         keys: Vec<String>,
@@ -1855,9 +1869,77 @@ pub struct SubscriptionId(pub u64);
 
 // ───────────────────────────── trait ─────────────────────────────
 
+/// The local user can authorize a particular paired display. Stale UI actions
+/// cannot grant access after either side leaves and rejoins a group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayAccess {
+    pub peer: DeviceKey,
+    pub scope: String,
+    pub allowed: bool,
+}
+
 /// 界面调用服务进程的接口。实现必须线程安全；命令可能阻塞（例如 `connect_by_ip` 等待网络），
 /// 界面在后台线程调用。
 pub trait AgentApi: Send + Sync {
+    fn window_display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
+        Ok(Vec::new())
+    }
+    fn set_window_display_access(
+        &self,
+        _peer: DeviceKey,
+        _scope: String,
+        _allowed: bool,
+    ) -> ApiResult<Vec<DisplayAccess>> {
+        Err(ApiError::Unsupported {
+            message: "Display requests unavailable".into(),
+        })
+    }
+    /// Paired devices that can show this Mac's extended display.
+    fn window_share_peers(&self) -> ApiResult<Vec<DeviceKey>> {
+        Ok(Vec::new())
+    }
+    /// Paired desktop sources that can accept a request from this display.
+    fn window_share_sources(&self) -> ApiResult<Vec<DeviceKey>> {
+        Ok(Vec::new())
+    }
+    fn window_share_request(&self, _peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        Err(ApiError::Unsupported {
+            message: "Display requests unavailable".into(),
+        })
+    }
+    /// Opens an empty extended display shown on `peer`.
+    fn window_share_start(&self, _peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        Err(ApiError::Unsupported {
+            message: "Window sharing unavailable".into(),
+        })
+    }
+    fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
+        Ok(Vec::new())
+    }
+    fn window_share_answer(&self, _session_id: String, _sdp: String) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "Window sharing unavailable".into(),
+        })
+    }
+    fn window_share_surface(&self, _surface: oink_foundation::window_share::WindowSurface) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "Window sharing unavailable".into(),
+        })
+    }
+    fn window_share_viewer_size(
+        &self,
+        _session_id: String,
+        _size: oink_foundation::window_share::ViewerSize,
+    ) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "Window sharing unavailable".into(),
+        })
+    }
+    fn window_share_stop(&self, _session_id: String) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "Window sharing unavailable".into(),
+        })
+    }
     fn auto_unlock_status(&self) -> ApiResult<crate::auto_unlock::Status> {
         Err(ApiError::Unavailable {
             message: "自动解锁不可用".into(),
@@ -2200,6 +2282,35 @@ pub trait AgentApi: Send + Sync {
 #[serde(tag = "method", content = "params", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
+    WindowDisplayAccess,
+    SetWindowDisplayAccess {
+        peer: DeviceKey,
+        scope: String,
+        allowed: bool,
+    },
+    WindowSharePeers,
+    WindowShareSources,
+    WindowShareRequest {
+        peer: DeviceKey,
+    },
+    WindowShareStart {
+        peer: DeviceKey,
+    },
+    WindowShareSessions,
+    WindowShareAnswer {
+        session_id: String,
+        sdp: String,
+    },
+    WindowShareSurface {
+        surface: oink_foundation::window_share::WindowSurface,
+    },
+    WindowShareViewerSize {
+        session_id: String,
+        size: oink_foundation::window_share::ViewerSize,
+    },
+    WindowShareStop {
+        session_id: String,
+    },
     AutoUnlockStatus,
     SaveAutoUnlock {
         password: crate::auto_unlock::Password,
@@ -2535,6 +2646,10 @@ pub enum Request {
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum Reply {
+    WindowDisplayAccess(Vec<DisplayAccess>),
+    WindowSharePeers(Vec<DeviceKey>),
+    WindowShareSession(oink_foundation::window_share::WindowSession),
+    WindowShareSessions(Vec<oink_foundation::window_share::WindowSession>),
     AutoUnlockStatus(crate::auto_unlock::Status),
     LayoutProfile(serde_json::Value),
     ConnectionQuality(ConnectionQuality),
@@ -2596,6 +2711,19 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
     use Request as R;
     let unit = |r: ApiResult<()>| r.map(|()| Reply::Unit);
     match req {
+        R::WindowDisplayAccess => api.window_display_access().map(Reply::WindowDisplayAccess),
+        R::SetWindowDisplayAccess { peer, scope, allowed } => api
+            .set_window_display_access(peer, scope, allowed)
+            .map(Reply::WindowDisplayAccess),
+        R::WindowSharePeers => api.window_share_peers().map(Reply::WindowSharePeers),
+        R::WindowShareSources => api.window_share_sources().map(Reply::WindowSharePeers),
+        R::WindowShareRequest { peer } => api.window_share_request(peer).map(Reply::WindowShareSession),
+        R::WindowShareStart { peer } => api.window_share_start(peer).map(Reply::WindowShareSession),
+        R::WindowShareSessions => api.window_share_sessions().map(Reply::WindowShareSessions),
+        R::WindowShareAnswer { session_id, sdp } => unit(api.window_share_answer(session_id, sdp)),
+        R::WindowShareSurface { surface } => unit(api.window_share_surface(surface)),
+        R::WindowShareViewerSize { session_id, size } => unit(api.window_share_viewer_size(session_id, size)),
+        R::WindowShareStop { session_id } => unit(api.window_share_stop(session_id)),
         R::AutoUnlockStatus => api.auto_unlock_status().map(Reply::AutoUnlockStatus),
         R::SaveAutoUnlock { password } => unit(api.save_auto_unlock(password)),
         R::DisableAutoUnlock => unit(api.disable_auto_unlock()),

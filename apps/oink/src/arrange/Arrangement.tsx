@@ -16,6 +16,8 @@ import { Icon, ICONS, Kbd, VisuallyHidden } from 'oink-ui';
 import { CORNERS, fitArrangement, bounds, clampMove, facingGap, cornerPoint, cornerClearance, pickRect, resizeAroundCenter, resizeFromCorner, sameRect, snap, } from './geometry';
 import type { Camera, Corner, Rect, Screen, SnapEdges } from './geometry';
 import { BlockedOutline } from './BlockedOutline';
+import { sameDisplaySession } from './extensions';
+import { displayTitle, moveTitle, ScreenLabel } from './ScreenLabel';
 import { useSpringRects } from './springs';
 import { useVisible } from '../window/useVisible';
 import { cornerArcPath, useCornerShape } from './cornerShape';
@@ -188,13 +190,18 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
         const interaction = drag.current;
         if (interaction) {
             const current = geometryScreens;
-            if (screens.length !== interaction.visibleIds.length || screens.some(s => !interaction.visibleIds.includes(s.id)) || members(interaction.id).length !== interaction.group.length || current.length !== interaction.geometry.length || current.some(s => {
+            const pressedScreen = screens.find(s => s.id === interaction.id);
+            const original = interaction.group.find(s => s.id === interaction.id);
+            const invalidScreen = interaction.mode === 'screen' && (!pressedScreen || !screenEditable?.(pressedScreen)
+                || !sameDisplaySession(original?.extension, pressedScreen.extension));
+            if (invalidScreen || screens.length !== interaction.visibleIds.length || screens.some(s => !interaction.visibleIds.includes(s.id)) || members(interaction.id).length !== interaction.group.length || current.length !== interaction.geometry.length || current.some(s => {
                 const initial = interaction.geometry.find(m => m.id === s.id);
                 return !initial || !sameRect(s, initial);
             })) {
                 // Any factual geometry change invalidates this gesture and its compaction plan.
                 // Let current backend geometry retarget all screen springs.
                 drag.current = null;
+                pointerFocus.current = false;
                 setPressed(false);
                 setLingering(false);
                 clearTimeout(projectionTimer.current);
@@ -309,7 +316,8 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
         return { next, final, compacted: next.some((s, i) => s.x !== released[i].x || s.y !== released[i].y) };
     };
     /** Single-screen computers have no independent native arrangement to edit. */
-    const editingScreen = (s: Screen) => !selectedGroup && !!onScreenMove && !!screenEditable?.(s) && membersOf(geometryScreens, s.id).length > 1;
+    const canMoveIndependently = (s: Screen) => !!onScreenMove && !!screenEditable?.(s) && membersOf(geometryScreens, s.id).length > 1;
+    const editingScreen = (s: Screen) => !selectedGroup && canMoveIndependently(s);
     /** Shown selected: the single screen of a system-arranged computer, else whole units. */
     const isSelected = (s: Screen) => screenSelection && sameComputer(s, screenSelection) ? s.id === selectedId
         : (!!selectedId && members(selectedId).some(m => m.id === s.id)) || !!selectedGroup?.has(s.id);
@@ -334,7 +342,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
             onSelect(s.id, 'toggle');
             return;
         }
-        if (mode === 'move' && !selectedGroup?.has(s.id) && !!onScreenMove && !!screenEditable?.(s) && membersOf(geometryScreens, s.id).length > 1) {
+        if (mode === 'move' && !selectedGroup?.has(s.id) && canMoveIndependently(s)) {
             // A plain press on a system-arranged computer's screen selects that screen
             // alone and moves it on its own; snapping is the backend's.
             const wasSelected = !!screenSelection && selectedId === s.id;
@@ -504,7 +512,8 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
                 springs.to(d.id, d.origin, 'snappy');
                 return;
             }
-            onScreenMove?.({ type: 'end', id: d.id, cancelled: false, label: tr('移动 {0}', name), compact: settings.compact });
+            const moved = screens.find(s => s.id === d.id);
+            onScreenMove?.({ type: 'end', id: d.id, cancelled: false, label: tr('移动 {0}', moved ? moveTitle(moved) : name), compact: settings.compact });
             return;
         }
         if (cancelled || sameRect(d.live, d.origin)) {
@@ -580,7 +589,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
                 // Same preview/commit path as a drag: the backend snaps the native screen.
                 const at = springs.target(own.id) ?? own;
                 onScreenMove?.({ type: 'drag', id: own.id, desired: { x: at.x + (axis === 'x' ? want : 0), y: at.y + (axis === 'y' ? want : 0) } });
-                onScreenMove?.({ type: 'end', id: own.id, cancelled: false, label: tr('移动 {0}', own.name), compact: settings.compact });
+                onScreenMove?.({ type: 'end', id: own.id, cancelled: false, label: tr('移动 {0}', moveTitle(own)), compact: settings.compact });
                 lingerProjection();
                 return;
             }
@@ -681,8 +690,10 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
             // units (plane × RENDER_SCALE), neither points nor pixels.
             const resW = fmt(s.labelWidth ?? r.w);
             const resH = fmt(s.labelHeight ?? r.h);
-            const label = tr('{0}，{1} × {2}，位置 {3}, {4}', s.name, resW, resH, fmt(s.x), fmt(s.y));
-            return (<div key={s.id} className="scr" style={style} role="button" tabIndex={0} aria-pressed={selected} aria-label={s.paused ? tr('{0}，已暂停', label) : s.offline ? tr('{0}，离线', label) : label} aria-describedby={hintId} data-selected={selected && (!multi || alone) ? '' : undefined} data-active={isActive ? active!.mode : undefined} data-corner={isActive ? active!.corner : undefined} data-overlap={isActive && active!.overlap ? '' : undefined} data-ctx={contextFor?.(s)} onContextMenu={() => { if (contextFor?.(s))
+            const title = displayTitle(s);
+            const label = tr('{0}，{1} × {2}，位置 {3}, {4}', title, resW, resH, fmt(s.x), fmt(s.y));
+            return (<div key={s.id} className="scr" style={style} data-screen-kind={s.extension ? 'extension' : s.virtual ? 'virtual' : 'physical'}
+                data-extension-state={s.extension?.state} title={s.virtual ? title : undefined} role="button" tabIndex={0} aria-pressed={selected} aria-label={s.paused ? tr('{0}，已暂停', label) : s.offline ? tr('{0}，离线', label) : label} aria-describedby={hintId} data-selected={selected && (!multi || alone) ? '' : undefined} data-active={isActive ? active!.mode : undefined} data-corner={isActive ? active!.corner : undefined} data-overlap={isActive && active!.overlap ? '' : undefined} data-ctx={contextFor?.(s)} onContextMenu={() => { if (contextFor?.(s))
                 onSelect(s.id); }} onFocus={() => { if (!pointerFocus.current) onSelect(s.id); }} onDoubleClick={() => onSelect(s.id, 'device')} onKeyDown={(e) => onScreenKeyDown(e, s)} onPointerDown={(e) => begin(e, s, 'move')} onPointerMove={move} onPointerUp={(e) => end(e)} onPointerCancel={(e) => end(e, true)} onLostPointerCapture={(e) => end(e)}>
             {/* Write radii on the painted node: the WebKit fallback rereads its
                 geometry on style mutations, including animated contact corners. */}
@@ -695,10 +706,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
               {(s.offline || s.paused) && <Icon className="scr__offline">
                 {s.paused ? <path d="M7 5v10M13 5v10"/> : <><g dangerouslySetInnerHTML={{ __html: ICONS.monitor }}/><path d="M3 3 17 17"/></>}
               </Icon>}
-              <span className="scr__label">
-                <span className="scr__name">{s.name}</span>
-                <span className="scr__res">{resW} × {resH}</span>
-              </span>
+              <ScreenLabel screen={s} resolution={`${resW} × ${resH}`}/>
               </span>
             </div>
             {!multi && CORNERS.map((c) => (<div key={c} className="scr__hz" data-c={c} aria-hidden style={{
@@ -796,7 +804,13 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
           the computer's bounds, which edits as one big screen. */}
       {grouped && [...new Set(screens.filter(s => selectedGroup!.has(s.id)).map(s => s.device ?? s.id))].flatMap(device => {
             const own = screens.filter(s => (s.device ?? s.id) === device);
-            return screenEditable?.(own[0]) && own.length > 1 ? own.map(s => ({ key: s.id, rects: [s] })) : [{ key: device, rects: own }];
+            if (own.length === 1) return [{ key: device, rects: own }];
+            const independent = own.filter(s => screenEditable?.(s));
+            const attached = own.filter(s => !independent.includes(s));
+            return [
+                ...independent.map(s => ({ key: s.id, rects: [s] })),
+                ...(attached.length ? [{ key: device, rects: attached }] : []),
+            ];
         }).map(({ key, rects }) => {
             const painted = projectScreenRect(bounds(rects.map(m => springs.get(m.id) ?? m)), { zoom, ox, oy }, pixelRatio, paintOrigin);
             return <div key={`outline:${key}`} className="scr-outline" data-outline={key} aria-hidden

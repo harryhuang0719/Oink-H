@@ -214,6 +214,9 @@ impl Router {
         let active = self.game.owner.active;
         if self.game.active != active {
             self.game.active = active;
+            if active {
+                self.release_window_viewer_input();
+            }
             self.game.authority_generation += 1;
             self.game.generation = self.game.authority_generation;
             self.game.tx = (0, 0., 0.);

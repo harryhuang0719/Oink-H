@@ -135,6 +135,12 @@ pub const CAPABILITIES: &[&str] = &[
     "oink.input.lock-remote-windows/1",
     "oink.auto-unlock.sync/1",
     "oink.sync-lock/1",
+    "oink.window-share/1",
+    "oink.display-extension/1",
+    "oink.display-geometry/1",
+    "oink.display-refresh/1",
+    "meldow.display-key/1",
+    "meldow.display-request/1",
 ];
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Stream {
@@ -160,6 +166,7 @@ macro_rules! stream {
     };
 }
 pub const STREAMS: &[Stream] = &[
+    stream!(16, "W0", 0, &["oink.window-share/1"], true, false, false),
     stream!(0, "N0", 0, &["oink.core/1"], true, false, false),
     stream!(1, "N1", 1, &["oink.low/1"], true, false, false),
     stream!(2, "C0", 1, &["oink.group/1"], true, false, false),

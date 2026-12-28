@@ -61,7 +61,13 @@
     "oink.cloud-file-links/1",
     "oink.input.lock-remote-windows/1",
     "oink.auto-unlock.sync/1",
-    "oink.sync-lock/1"
+    "oink.sync-lock/1",
+    "oink.window-share/1",
+    "oink.display-extension/1",
+    "oink.display-geometry/1",
+    "oink.display-refresh/1",
+    "meldow.display-key/1",
+    "meldow.display-request/1"
   ],
   "diagnostic_events": [
     "protocol-violation/1",
@@ -4391,6 +4397,32 @@
     ]
   ],
   "messages": [
+    {
+      "capabilities": [
+        "oink.window-share/1"
+      ],
+      "id": 5120,
+      "name": "WindowShareRecord",
+      "pause": "Suspend",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 16,
+          "transport": "Reliable"
+        }
+      ],
+      "schema": {
+        "fields": [
+          {
+            "absence": "required",
+            "key": 1,
+            "name": "payload",
+            "shape": "Bytes<15360>"
+          }
+        ],
+        "name": "WindowShareRecord"
+      }
+    },
     {
       "capabilities": [
         "oink.core/1"
@@ -26864,6 +26896,17 @@
         {
           "absence": "required",
           "key": 1,
+          "name": "payload",
+          "shape": "Bytes<15360>"
+        }
+      ],
+      "name": "WindowShareRecord"
+    },
+    {
+      "fields": [
+        {
+          "absence": "required",
+          "key": 1,
           "name": "code",
           "shape": "u16"
         },
@@ -27848,6 +27891,17 @@
     }
   ],
   "streams": [
+    {
+      "capabilities": [
+        "oink.window-share/1"
+      ],
+      "datagram": false,
+      "kind": 16,
+      "low": false,
+      "name": "W0",
+      "priority": 0,
+      "reliable": true
+    },
     {
       "capabilities": [
         "oink.core/1"

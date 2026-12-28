@@ -576,6 +576,9 @@ impl Injector {
             InjectEvent::Button { button, pressed } => self
                 .button(&mut st, *button, *pressed, CGEventTapLocation::HIDEventTap, None)
                 .and_then(ButtonSubmission::acknowledged),
+            InjectEvent::ReturnedPress { button } => self
+                .returned_press(&mut st, *button)
+                .and_then(ButtonSubmission::acknowledged),
             InjectEvent::Scroll {
                 dx,
                 dy,
@@ -711,7 +714,7 @@ impl Injector {
             MouseButton::Left,
             false,
             CGEventTapLocation::SessionEventTap,
-            None,
+            PressAt::Cursor,
             ButtonModifiers::SourceRelease,
         )
         .and_then(ButtonSubmission::acknowledged)
@@ -958,7 +961,25 @@ impl Injector {
         at: Option<Point>,
     ) -> Result<ButtonSubmission, InputError> {
         let modifiers = ButtonModifiers::for_button(st.held_source.is_some(), button, pressed);
+        let at = at.map_or(PressAt::Cursor, PressAt::DragSource);
         self.button_with_modifiers(st, button, pressed, tap, at, modifiers)
+    }
+
+    /// A press of this Mac's own physical button that was routed to a
+    /// window-share viewer and came back. While that button is still held at
+    /// HID, a native DOWN is dropped before the session (no ACK, no AppKit
+    /// mouseDown), so it takes the CG DOWN path of a returning drag source;
+    /// the drag motion and the UP that follow pair with it. Never retried.
+    fn returned_press(&self, st: &mut State, button: MouseButton) -> Result<ButtonSubmission, InputError> {
+        let modifiers = ButtonModifiers::for_button(st.held_source.is_some(), button, true);
+        self.button_with_modifiers(
+            st,
+            button,
+            true,
+            CGEventTapLocation::HIDEventTap,
+            PressAt::Returned,
+            modifiers,
+        )
     }
 
     fn button_with_modifiers(
@@ -967,9 +988,14 @@ impl Injector {
         button: MouseButton,
         pressed: bool,
         tap: CGEventTapLocation,
-        at: Option<Point>,
+        target: PressAt,
         modifiers: ButtonModifiers,
     ) -> Result<ButtonSubmission, InputError> {
+        let (at, returned) = match target {
+            PressAt::Cursor => (None, false),
+            PressAt::DragSource(at) => (Some(at), false),
+            PressAt::Returned => (None, true),
+        };
         let num = button_number(button);
         let context = self.motion.position_context();
         if pressed && at.is_none() && !st.position_ready(context) {
@@ -1013,8 +1039,9 @@ impl Injector {
         // our drag-source panel; ordinary application activation stays native.
         // Use HID state here, including synthetic input sources, not just our
         // physical-provenance ledger (which still protects physical UPs).
-        let held_drag_source =
-            at.is_some() && CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, CGMouseButton::Left);
+        // A window-share press returning to this Mac meets the same HID state.
+        let held_drag_source = (at.is_some() || returned)
+            && CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, CGMouseButton(num));
         let native_number = st.native_number(num, pressed, held_drag_source);
         let native = NativeButton {
             number: num,
@@ -1407,6 +1434,17 @@ fn marked_mouse_event(
     // own-event bypass and absolute-placement accounting require this marker.
     CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, MAGIC);
     Ok(event)
+}
+
+/// Where a button event applies and how it reached this Mac.
+#[derive(Clone, Copy, Debug)]
+enum PressAt {
+    /// The current or pending cursor position.
+    Cursor,
+    /// Our drag-source panel, at the position its hit test used.
+    DragSource(Point),
+    /// This Mac's own press, returned by a window-share viewer, at the cursor.
+    Returned,
 }
 
 /// 按下的按钮 → 移动事件的类型（左键优先，其次右键，其次编号最小的其他键）。

@@ -91,7 +91,7 @@ impl DisplayBackend for Displays {
                 rotation_deg: 0,
                 is_primary: s.primary,
                 is_builtin: false,
-                is_virtual: self.virtual_display.load(Ordering::SeqCst),
+                is_virtual: self.virtual_display.load(Ordering::SeqCst) || s.key == extension_access::EXTENDED,
             })
             .collect())
     }
@@ -1737,6 +1737,7 @@ fn multi_group_profile_overflow_completes_handoff_without_pending_joins() {
         }
         for first in [0, 2] {
             common::pair(&nodes[first + 1], &nodes[first]).await;
+            let ids = [nodes[first].id(), nodes[first + 1].id()];
             common::converge(
                 &[&nodes[first], &nodes[first + 1]],
                 "original group profile handoff completes",
@@ -1747,7 +1748,7 @@ fn multi_group_profile_overflow_completes_handoff_without_pending_joins() {
                         && a == b
                         && [&nodes[first], &nodes[first + 1]]
                             .iter()
-                            .all(|n| common::profile_layout_ready(n))
+                            .all(|n| common::profile_layout_ready(n, &ids))
                 },
             )
             .await;
@@ -1785,6 +1786,7 @@ fn multi_group_profile_overflow_completes_handoff_without_pending_joins() {
             .clone();
         let target_active = query(&nodes[2]).await.active_profile_id.unwrap();
         common::pair(&nodes[0], &nodes[2]).await;
+        let ids = nodes.iter().map(Node::id).collect::<Vec<_>>();
         common::converge(
             &nodes.iter().collect::<Vec<_>>(),
             "overflow completes instead of remaining pending",
@@ -1800,7 +1802,7 @@ fn multi_group_profile_overflow_completes_handoff_without_pending_joins() {
                         && c.completed_joins.len() == 2
                 }) && catalogs.iter().all(|c| c == &catalogs[0])
                     && nodes[0].pending_profile_joins(nodes[2].id()).unwrap().is_empty()
-                    && nodes.iter().all(common::profile_layout_ready)
+                    && nodes.iter().all(|n| common::profile_layout_ready(n, &ids))
             },
         )
         .await;
@@ -2085,6 +2087,7 @@ async fn pairing_visibility_matrix(source_count: usize, target_count: usize) {
                 common::pair(first, &nodes[i]).await;
                 common::profile_handoff(&nodes[range.start..=i].iter().collect::<Vec<_>>(), &default).await;
             }
+            let ids = nodes[range.clone()].iter().map(Node::id).collect::<Vec<_>>();
             common::converge(
                 &nodes[range.clone()].iter().collect::<Vec<_>>(),
                 &format!(
@@ -2094,7 +2097,7 @@ async fn pairing_visibility_matrix(source_count: usize, target_count: usize) {
                 || {
                     nodes[range.clone()]
                         .iter()
-                        .all(|n| n.layout().0.screens.len() == range.len() * 2 && common::profile_layout_ready(n))
+                        .all(|n| n.layout().0.screens.len() == range.len() * 2 && common::profile_layout_ready(n, &ids))
                 },
             )
             .await;
@@ -2600,7 +2603,7 @@ fn awaiting_target_catalog_never_mutates_retained_source_profiles() {
         let current = query(&a).await;
         assert_eq!(current.readiness, Readiness::Syncing);
         assert!(
-            !common::profile_layout_ready(&a),
+            !common::profile_layout_ready(&a, &[a.id(), b.id()]),
             "retained source snapshot is not writable target readiness"
         );
         let n = a.clone();
@@ -2784,7 +2787,9 @@ fn hotplug_fixture_waits_for_handoff_even_when_provisional_catalogs_match() {
             ca.as_ref().is_some_and(|c| {
                 c.group.0 == b.group_id().unwrap() && c.profiles.len() == 1 && c.completed_joins.is_empty()
             }) && ca == cb
-                && [&a, &b].iter().all(|n| common::profile_layout_ready(n))
+                && [&a, &b]
+                    .iter()
+                    .all(|n| common::profile_layout_ready(n, &[a.id(), b.id()]))
         })
         .await;
         let nodes = [&a, &b];
@@ -3348,6 +3353,8 @@ fn remote_hotplug_profile_return(delay_manual_layout: bool) {
     });
 }
 
+#[path = "extension/integration.rs"]
+mod extension_access;
 #[path = "join_order_tests.rs"]
 mod join_order_tests;
 

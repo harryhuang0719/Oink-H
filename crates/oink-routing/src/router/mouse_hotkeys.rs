@@ -41,7 +41,7 @@ impl Router {
         if !self.capture_available {
             return None;
         }
-        let held = Mods::held(self.keys.keys().copied());
+        let held = self.window_local_hotkey_mods();
         if self
             .mouse_shortcut_recording
             .as_ref()
