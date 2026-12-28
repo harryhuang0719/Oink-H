@@ -775,8 +775,10 @@ fn review_corner_new_edge_to_same_peer_requires_its_own_pressure() {
     for os in [Os::MacOS, Os::Windows] {
         for remote in [false, true] {
             for hosted in [false, true] {
-                let mut r = review_drag_corner_setup(os, remote, hosted, true, true, 10.);
-                let mut control = review_drag_corner_setup(os, remote, hosted, true, true, 2.);
+                // Both approaches spend one pixel reaching the bottom, then
+                // exceed the probe threshold but not the full drag threshold.
+                let mut r = review_drag_corner_setup(os, remote, hosted, true, true, 12.);
+                let mut control = review_drag_corner_setup(os, remote, hosted, true, true, 9.);
                 review_drag_motion(&mut control, remote, -20., 0., 2);
                 assert!(
                     review_drag_is_pending(&control, hosted),

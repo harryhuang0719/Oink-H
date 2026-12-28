@@ -740,7 +740,9 @@ impl Network {
                         // New hints join the same candidate owner. A second
                         // owner could report completion while this one's
                         // handshakes are still running.
-                        dial.addresses.extend(unique);
+                        for address in unique.into_iter().rev() {
+                            dial.addresses.push_front(address);
+                        }
                     } else {
                         self.dials.push(Dialing {
                             identity_mismatch: false,
@@ -2168,48 +2170,42 @@ impl Network {
                 active -= dial.attempts.len();
                 continue;
             }
-            if dial.attempts.is_empty() {
-                if dial.addresses.is_empty() {
-                    if dial.identity_mismatch {
-                        self.core.dial_identity_mismatch(dial.peer, now);
-                    } else {
-                        self.core.dial_done(dial.peer, now);
-                    }
-                    progress = true;
-                    continue;
+            if dial.attempts.is_empty() && dial.addresses.is_empty() {
+                if dial.identity_mismatch {
+                    self.core.dial_identity_mismatch(dial.peer, now);
+                } else {
+                    self.core.dial_done(dial.peer, now);
                 }
-                // Simple bounded rounds: fill currently free global slots in
-                // candidate order, wait for this round, then try the remainder.
-                // No budget is consumed while waiting for a slot.
-                while active < MAX_DIALS {
-                    let Some(address) = dial.addresses.pop_front() else {
-                        break;
-                    };
-                    let id = ConnectionId {
-                        initiator_boot: self.core.boot,
-                        random: rand::random(),
-                    };
-                    let mut trace = diagnostics::CandidateDial::start(
-                        dial.peer,
-                        address,
-                        diagnostics::hex(&id.random),
-                        dial.origin,
-                    );
-                    match self.endpoint.connect(address, crate::tls::SERVER_NAME) {
-                        Ok(connecting) => {
-                            dial.attempts.push(Handshake {
-                                trace: Some(trace),
-                                future: Box::pin(connecting),
-                                peer: Some(dial.peer),
-                                id: Some(id),
-                                deadline: now + DIAL_BUDGET,
-                            });
-                            active += 1;
-                        }
-                        Err(error) => trace.end("failed", "connect_error", &error.to_string()),
+                progress = true;
+                continue;
+            }
+            // Let new hints use free global slots immediately. A stale
+            // candidate need not time out before a fresh address can race it.
+            // Each handshake still gets its own budget once admitted.
+            while active < MAX_DIALS {
+                let Some(address) = dial.addresses.pop_front() else {
+                    break;
+                };
+                let id = ConnectionId {
+                    initiator_boot: self.core.boot,
+                    random: rand::random(),
+                };
+                let mut trace =
+                    diagnostics::CandidateDial::start(dial.peer, address, diagnostics::hex(&id.random), dial.origin);
+                match self.endpoint.connect(address, crate::tls::SERVER_NAME) {
+                    Ok(connecting) => {
+                        dial.attempts.push(Handshake {
+                            trace: Some(trace),
+                            future: Box::pin(connecting),
+                            peer: Some(dial.peer),
+                            id: Some(id),
+                            deadline: now + DIAL_BUDGET,
+                        });
+                        active += 1;
                     }
-                    progress = true;
+                    Err(error) => trace.end("failed", "connect_error", &error.to_string()),
                 }
+                progress = true;
             }
             self.dials.insert(index, dial);
             index += 1;

@@ -620,6 +620,30 @@ fn address_probe_failures_keep_local_network_causes() {
 }
 
 #[tokio::test]
+async fn wake_address_races_an_already_running_stale_handshake() {
+    let (a, mut ac, _) = node().await;
+    let (b, mut bc, _) = node().await;
+    let stale = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let old = stale.local_addr().unwrap();
+    a.dial(b.id(), vec![old], DialMode::PreferDirect, DialOrigin::Initial)
+        .unwrap();
+    // Wait for an actual Initial on the black hole, not merely a queued dial.
+    timeout(DIAL_BUDGET / 2, stale.recv_from(&mut [0; 1500]))
+        .await
+        .unwrap()
+        .unwrap();
+    a.update_addresses(b.id(), vec![old, b.local_addr()]);
+    let result = timeout(DIAL_BUDGET / 2, async {
+        tokio::join!(connected(&mut ac), connected(&mut bc))
+    })
+    .await;
+    tokio::join!(a.stop(), b.stop());
+    let (al, bl) = result.expect("fresh LAN address waited for the stale QUIC timeout");
+    assert_ne!(al.direction, bl.direction);
+    assert_eq!(al.remote_address, Some(b.local_addr()));
+}
+
+#[tokio::test]
 async fn a_new_address_connects_during_a_pending_relay_search() {
     let (a, mut ac, _) = node().await;
     let (b, mut bc, _) = node().await;

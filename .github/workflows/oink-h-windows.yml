@@ -1,0 +1,144 @@
+name: Oink-H Windows x64
+on:
+  workflow_dispatch:
+    inputs:
+      sequence:
+        description: New build number within the current in-house version (1–999)
+        type: number
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: oink-h-windows
+  cancel-in-progress: false
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '4'
+  PYTHONUTF8: '1'
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+jobs:
+  compatibility:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
+        with:
+          toolchain: '1.99.0'
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: windows-file-clipboard
+      - name: Check edge crossings, held buttons and real drag handoffs
+        shell: bash
+        run: |
+          cargo test --locked -p oink-routing --lib -- router::crossing_resistance_tests \
+            router::dnd::connection_tests router::trigger_tests router::fresh_join_tests::fresh_join_first_drag \
+            router::corner_tests router::target_cursor_sync_tests
+      - name: Check Explorer file selection, lazy reads and byte delivery
+        shell: bash
+        run: |
+          cargo test --locked -p oink-clipboard --lib -- --test-threads=1 \
+            windows::files::tests:: windows::cloud::tests::hdrop_only_object \
+            lazy_real_directory_publication_does_not_enumerate_children \
+            placeholders_are_lazy_hydration_uses_whole_verified_stream_and_consumed_cleanup \
+            empty_placeholders_verify_eof_before_publication
+      - name: Check wake recovery and refreshed addresses
+        shell: bash
+        run: |
+          cargo test --locked -p oink-agent -p oink-network --lib -- wake_ member_candidates_merge
+          cargo test --locked -p oink-network --test link_transport simultaneous_dials_and_all_direct_modes_have_complementary_roles
+      - name: Copy a file and a folder via Shell from a private Cloud Files root
+        shell: pwsh
+        env:
+          OINK_SHELL_MODE: copy
+        run: |
+          $session = (Get-Process -Id $PID).SessionId
+          $desktop = Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session
+          if (-not $desktop -or -not (Test-Path "$env:SystemRoot/System32/drivers/cldflt.sys")) {
+            Write-Warning 'Interactive Explorer or Cloud Files unavailable; the desktop-only probe was not run.'
+            exit 0
+          }
+          cargo test --locked -p oink-clipboard --lib -- --exact windows::cloud::tests::shell_ops::native_copy_move_matrix --ignored --nocapture
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
+        with:
+          toolchain: '1.99.0'
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: oink-h-windows-release
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14.6'
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24.14.1'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-about*
+            ~/.cargo/bin/cargo-deny*
+          key: policy-tools-${{ runner.os }}-${{ runner.arch }}-rust1.99.0-about0.9.2-deny0.20.2
+      - name: Pin package tools
+        shell: bash
+        run: |
+          npm install --global npm@11.11.0
+          if ! cargo about --version 2>/dev/null | grep -q '0.9.2$'; then cargo install cargo-about --version 0.9.2 --locked --features cli; fi
+      - name: Build, decompile and audit the unsigned MSI
+        env:
+          SEQUENCE: ${{ inputs.sequence }}
+        shell: pwsh
+        run: |
+          python build-support/package.py --platform windows --sequence "$env:SEQUENCE" --source-commit "$env:GITHUB_SHA" --run-native-tests --output-root "$env:RUNNER_TEMP/packages"
+      - name: Verify the exact installer and stage only distribution files
+        id: stage
+        shell: pwsh
+        run: |
+          $msis = @(Get-ChildItem "$env:RUNNER_TEMP/packages/*/windows-x64/*.msi" -File)
+          if ($msis.Count -ne 1) { throw 'Expected exactly one MSI' }
+          $msi = $msis[0]
+          $dir = $msi.DirectoryName
+          $release = Get-Content -Raw "$dir/release.json" | ConvertFrom-Json
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi.FullName).Hash.ToLowerInvariant()
+          if ($release.source_commit -ne $env:GITHUB_SHA -or $release.artifacts.Count -ne 1 -or
+              $release.artifacts[0].name -ne $msi.Name -or $release.artifacts[0].sha256 -ne $sha -or
+              (Get-Content -Raw "$dir/SHA256SUMS").Trim() -ne "$sha  $($msi.Name)") { throw 'Release record mismatch' }
+          $dist = New-Item -ItemType Directory "$env:RUNNER_TEMP/dist-windows"
+          Copy-Item -LiteralPath $msi.FullName,"$dir/release.json","$dir/SHA256SUMS" -Destination $dist
+          "version=$($release.version)" >> $env:GITHUB_OUTPUT
+          "Unsigned Oink-H MSI: $($msi.Name) · SHA256: $sha" >> $env:GITHUB_STEP_SUMMARY
+      - name: Include corresponding sources for the app and WiX installer components
+        shell: bash
+        run: |
+          dest="$(cygpath -u "$RUNNER_TEMP")/sources"
+          mkdir "$dest"
+          git archive --format=zip --prefix=Oink-H/ --output="$dest/Oink-H.zip" "$GITHUB_SHA"
+          wix=aa65968c419420d32e3e1b647aea0082f5ca5b78
+          curl -fsSL "https://codeload.github.com/wixtoolset/wix/zip/$wix" -o "$dest/wix-$wix.zip"
+          python -m zipfile -t "$dest/wix-$wix.zip"
+          cd "$dest"
+          sha256sum ./*.zip > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sources
+          path: ${{ runner.temp }}/sources/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Oink-H-${{ steps.stage.outputs.version }}-windows-x64
+          path: ${{ runner.temp }}/dist-windows/*
+          if-no-files-found: error

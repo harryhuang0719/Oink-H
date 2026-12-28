@@ -45,6 +45,15 @@ mod state_owner;
 /// member-admission budget. Heartbeats, repeated lookups and beacons do not rearm it.
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 
+const NETWORK_INTERVAL: Duration = Duration::from_secs(2);
+// Wi-Fi can rejoin after the power callback, even with the same IP.
+// Only missing members need the extra observations and announcements.
+const WAKE_CHECKS: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+    Duration::from_millis(2500),
+];
+
 pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -169,6 +178,12 @@ impl Dial {
         }
     }
     fn failed(&mut self, reason: DialFailure, now: Instant) {
+        // A wake or a new interface can race the previous round's result.
+        // Consume its pending retry once, never for identity/admission failures.
+        if self.active && self.after.is_some() && reason == DialFailure::Unreachable {
+            self.reset(now);
+            return;
+        }
         self.active = false;
         self.started = true;
         self.failures = self.failures.saturating_add(1);
@@ -183,6 +198,15 @@ impl Dial {
             &RECONNECT_BACKOFF[..]
         };
         self.after = Some(now + backoff[(self.failures - 1).min(backoff.len() - 1)]);
+    }
+    fn refresh(&mut self, now: Instant) {
+        if self.active {
+            // N0 still owns this attempt. Don't reserve a duplicate or lose
+            // the recovery signal if the previous attempt is already failing.
+            self.after = Some(now);
+        } else {
+            self.reset(now);
+        }
     }
     fn reset(&mut self, now: Instant) {
         self.failures = 0;
@@ -267,6 +291,7 @@ pub(super) struct Owner {
     facts: BTreeMap<DeviceId, Arc<dto::DeviceFacts>>,
     last_facts: Instant,
     network_checked: Instant,
+    resumed: Option<Instant>,
     #[cfg(test)]
     pub(super) hold_facts: bool,
     #[cfg(test)]
@@ -604,7 +629,8 @@ impl Owner {
             local,
             facts: BTreeMap::new(),
             last_facts: Instant::now(),
-            network_checked: Instant::now() - Duration::from_secs(2),
+            network_checked: Instant::now() - NETWORK_INTERVAL,
+            resumed: None,
             #[cfg(test)]
             hold_facts: false,
             #[cfg(test)]
@@ -749,10 +775,10 @@ impl Owner {
                 deadline = deadline.min(at);
             }
         }
-        deadline = deadline.min(self.network_checked + Duration::from_secs(2));
         // Only work that tick can perform may wake the actor. A disconnected
         // peer can retain its retry deadline through sleep or inbound reconnect.
         if !self.sleeping {
+            deadline = deadline.min(self.network_deadline());
             for (peer, dial) in &self.dials {
                 if !dial.active
                     && self.state.roster().contains(*peer)
@@ -797,15 +823,17 @@ impl Owner {
     fn network(&mut self, event: ConfigEvent) {
         match event {
             ConfigEvent::Connected(event) => {
-                if self.sleeping {
-                    self.links.disconnect(event.link, Disconnect::Sleeping);
-                    return;
-                }
                 let event = *event;
                 let id = event.link;
                 let peer = event.peer_boot;
+                let dial = self.dials.entry(peer.device_id).or_default();
+                dial.active = false;
+                dial.after = None;
+                if self.sleeping {
+                    self.links.disconnect(id, Disconnect::Sleeping);
+                    return;
+                }
                 let outbound = event.direction == Direction::Outbound;
-                self.dials.entry(peer.device_id).or_default().active = false;
                 // A probe reports TLS identity before N0 selects its C0. A
                 // repeated query can resolve on the existing C0 and release it
                 // before this replacement arrives. Do not retain an outgoing
@@ -900,7 +928,12 @@ impl Owner {
                     self.send_bytes(id, hello);
                 }
             }
-            ConfigEvent::Lost { link, peer, path, .. } => {
+            ConfigEvent::Lost {
+                link,
+                peer,
+                path,
+                reason,
+            } => {
                 self.drop_link(link);
                 if self.dial_repair_after_release(link) {
                     return;
@@ -917,6 +950,15 @@ impl Owner {
                 let dial = self.dials.entry(peer).or_default();
                 dial.last_relayed = matches!(path, LinkPath::Relayed { .. });
                 let now = Instant::now();
+                if reason == oink_network::link::LinkLost::Local(Disconnect::Sleeping) {
+                    // Wake may already have reserved the next round by the
+                    // time the sleep disconnect reaches the config queue.
+                    dial.ready_link = None;
+                    if !dial.active {
+                        dial.reset(now);
+                    }
+                    return;
+                }
                 dial.lost(link, now);
                 // Keep an ordinary diagnostic at exponential count intervals;
                 // verbose link records have their own bounded recorder. This
@@ -1859,28 +1901,58 @@ impl Owner {
         self.publish().map_err(|_| v1::ErrorCode::StateConflict)?;
         Ok(())
     }
+    fn network_deadline(&self) -> Instant {
+        let periodic = self.network_checked + NETWORK_INTERVAL;
+        if let Some(wake) = self.resumed
+            && let Some(at) = WAKE_CHECKS
+                .iter()
+                .map(|offset| wake + *offset)
+                .find(|at| *at > self.network_checked)
+            && self.state.roster().members().any(|member| {
+                member.device != self.identity.id()
+                    && !self.sessions.values().any(|s| s.peer_boot.device_id == member.device)
+            })
+        {
+            return periodic.min(at);
+        }
+        periodic
+    }
+    fn refresh_network(&mut self, now: Instant, wake: bool) {
+        let follow_up = now < self.network_checked + NETWORK_INTERVAL;
+        self.network_checked = now;
+        let changed = self.observe_endpoint_facts().unwrap_or_else(|error| {
+            tracing::warn!(?error, "could not refresh local endpoint facts");
+            false
+        });
+        if wake || changed {
+            for (peer, dial) in &mut self.dials {
+                if !self.sessions.values().any(|s| s.peer_boot.device_id == *peer) {
+                    dial.refresh(now);
+                }
+            }
+        }
+        if (wake || changed || follow_up)
+            && let Some(discovery) = &self.discovery
+        {
+            discovery.refresh();
+        }
+        if changed && let Err(error) = self.publish_facts() {
+            tracing::debug!(?error, "endpoint facts publication deferred");
+        }
+    }
     fn tick(&mut self) {
         if let Err(error) = self.reconcile_pointer_shortcuts() {
             tracing::debug!(?error, "pointer shortcut allocation deferred");
         }
         let now = Instant::now();
-        if now >= self.network_checked + Duration::from_secs(2) {
-            self.network_checked = now;
-            match self.observe_endpoint_facts() {
-                Ok(true) => {
-                    for dial in self.dials.values_mut().filter(|dial| !dial.active) {
-                        dial.reset(now);
-                    }
-                    if let Some(discovery) = &self.discovery {
-                        discovery.refresh();
-                    }
-                    if let Err(error) = self.publish_facts() {
-                        tracing::debug!(?error, "endpoint facts publication deferred");
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => tracing::warn!(?error, "could not refresh local endpoint facts"),
-            }
+        if self
+            .resumed
+            .is_some_and(|wake| now >= wake + oink_network::link::DIAL_BUDGET)
+        {
+            self.resumed = None;
+        }
+        if !self.sleeping && now >= self.network_deadline() {
+            self.refresh_network(now, false);
         }
         if let Some(candidate) = self.pending_revocation.take() {
             if self.commit(candidate.clone()).is_err() {
@@ -1988,12 +2060,14 @@ impl Owner {
                 if self.sessions.values().any(|l| l.peer_boot.device_id == peer) {
                     continue;
                 }
-                let addresses = self.member_candidates(peer);
-                let dial = self.dials.entry(peer).or_default();
-                if !dial.due(self.identity.id(), peer, now) {
+                if !self.dials.entry(peer).or_default().due(self.identity.id(), peer, now) {
                     continue;
                 }
-                let mode = if dial.last_relayed {
+                let addresses = self.member_candidates(peer);
+                let dial = self.dials.get_mut(&peer).expect("due dial");
+                // Don't serialize two full budgets on the first post-wake
+                // attempt when the last direct route may no longer exist.
+                let mode = if dial.last_relayed || self.resumed.is_some() {
                     DialMode::All
                 } else {
                     DialMode::PreferDirect
@@ -2045,7 +2119,14 @@ impl Owner {
             }
         }
         if let Some(seen) = self.nearby.get(&peer) {
-            addresses.extend(&seen.sighting.addrs);
+            // Keep the most recent successful/manual hint first, but don't
+            // strand a new LAN address behind whole rounds of old DHCP leases.
+            let hints = &seen.sighting.addrs;
+            if addresses.len() + hints.len() > oink_network::link::MAX_DIALS && !addresses.is_empty() {
+                addresses.splice(1..1, hints.iter().copied());
+            } else {
+                addresses.extend(hints);
+            }
         }
         let mut seen = BTreeSet::new();
         addresses.retain(|address| seen.insert(*address));
@@ -2059,10 +2140,10 @@ impl Owner {
         if self.nearby.len() >= 4096 && !self.nearby.contains_key(&peer) {
             return;
         }
-        let changed = self
+        let new_address = self
             .nearby
             .get(&peer)
-            .is_none_or(|seen| seen.sighting.advert != sighting.advert || seen.sighting.addrs != sighting.addrs);
+            .is_none_or(|seen| sighting.addrs.iter().any(|addr| !seen.sighting.addrs.contains(addr)));
         self.nearby.insert(
             peer,
             Seen {
@@ -2072,27 +2153,34 @@ impl Owner {
         );
         if self.state.roster().contains(peer) {
             self.links.update_addresses(peer, self.member_candidates(peer));
-            // Repeated beacons must not defeat admission-failure backoff.
+            // The old round's failure may already be queued when N0 gets
+            // the hint. Metadata changes and reorderings aren't new routes.
             let dial = self.dials.entry(peer).or_default();
-            if changed && !dial.active && dial.failures > 0 {
-                dial.reset(Instant::now());
+            if new_address && (dial.active || dial.failures > 0) {
+                dial.refresh(Instant::now());
             }
         }
         self.publish_nearby();
     }
     pub(super) fn sleep(&mut self) {
         self.sleeping = true;
+        self.resumed = None;
         self.disconnect_all(Disconnect::Sleeping);
     }
     pub(super) fn wake(&mut self) {
+        let now = Instant::now();
+        if self
+            .resumed
+            .is_some_and(|wake| now < wake + oink_network::link::DIAL_BUDGET)
+        {
+            return;
+        }
+        // A whole sleep/wake cycle may have elapsed between sensor samples.
+        // Leave surviving C0s to their ordinary heartbeat instead of tearing
+        // down a healthy peer or bypassing admission for a stale one.
         self.sleeping = false;
-        self.network_checked = Instant::now() - Duration::from_secs(2);
-        for dial in self.dials.values_mut() {
-            dial.reset(Instant::now());
-        }
-        if let Some(discovery) = &self.discovery {
-            discovery.refresh();
-        }
+        self.resumed = Some(now);
+        self.refresh_network(now, true);
         self.tick();
     }
 }

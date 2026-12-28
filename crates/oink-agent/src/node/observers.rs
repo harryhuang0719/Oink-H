@@ -188,6 +188,32 @@ impl Node {
                             .rt
                             .spawn_blocking(move || crate::auto_unlock::local_unlock_edge(&edge));
                     }
+                    // A display restore can block, or ask us to retry on the next
+                    // sample. Never put suspend/resume behind that work.
+                    let mut environment = *node.inner.input_environment.load();
+                    if let Some(monitor) = &system_power {
+                        let state = monitor.state();
+                        if power_transition(&mut previous_power, state, &mut environment) {
+                            pending_power = Some(state);
+                            node.inner.input_environment.publish(environment);
+                            input.wake()();
+                            if state.sleeping {
+                                let _ = mirror_hold.apply(oink_input::power::State::default());
+                                group.sleep();
+                            } else {
+                                group.wake();
+                                crate::usage_days::system_resumed();
+                            }
+                        }
+                        if let Some(state) = pending_power
+                            && (!state.sleeping
+                                || (backend.capture_active() == Some(false)
+                                    && node.links().is_ok_and(|l| l.links().links.is_empty())))
+                        {
+                            monitor.acknowledge(state.epoch);
+                            pending_power = None;
+                        }
+                    }
                     let now = Instant::now();
                     let refresh_displays = dirty.swap(false, Ordering::AcqRel)
                         || display_retry_at.is_some_and(|at| now >= at)
@@ -276,36 +302,6 @@ impl Node {
                                 // enumeration until recovery, even with unchanged geometry.
                                 display_retry_at = Some(Instant::now() + Duration::from_millis(250));
                             }
-                        }
-                    }
-                    let mut environment = *node.inner.input_environment.load();
-                    if let Some(monitor) = &system_power {
-                        let state = monitor.state();
-                        if state != previous_power {
-                            // The monitor starts awake at epoch 1 and advances on
-                            // system power transitions only. Preserve a wake even
-                            // if the whole cycle fits between observer samples.
-                            if !state.sleeping && state.epoch > 1 {
-                                environment.system_wake = state.epoch;
-                            }
-                            previous_power = state;
-                            pending_power = Some(state);
-                            environment.system_sleeping = state.sleeping;
-                            if state.sleeping {
-                                let _ = mirror_hold.apply(oink_input::power::State::default());
-                                group.sleep();
-                            } else {
-                                group.wake();
-                                crate::usage_days::system_resumed();
-                            }
-                        }
-                        if let Some(state) = pending_power
-                            && (!state.sleeping
-                                || (backend.capture_active() == Some(false)
-                                    && node.links().is_ok_and(|l| l.links().links.is_empty())))
-                        {
-                            monitor.acknowledge(state.epoch);
-                            pending_power = None;
                         }
                     }
                     node.power_tick(
@@ -612,6 +608,53 @@ impl Node {
         if self.has_stats_subscribers() {
             self.emit(ApiEvent::Stats(crate::agent_api::peer_statuses(self)));
         }
+    }
+}
+
+// Both native monitors start awake at epoch 1. A later awake epoch
+// can be the only observable edge of a complete suspend/resume cycle.
+fn power_transition(
+    previous: &mut oink_audio::power::State,
+    state: oink_audio::power::State,
+    environment: &mut Environment,
+) -> bool {
+    let old = std::mem::replace(previous, state);
+    if old == state || (old.epoch == 0 && state.epoch == 1 && !state.sleeping) {
+        return false;
+    }
+    environment.system_sleeping = state.sleeping;
+    if !state.sleeping {
+        environment.system_wake = state.epoch;
+    }
+    true
+}
+
+#[test]
+fn wake_reports_coalesced_cycles_but_not_startup_or_repeated_samples() {
+    use oink_audio::power::State;
+    for initial_sample in [false, true] {
+        let mut previous = State::default();
+        let mut environment = Environment::default();
+        let awake = |epoch| State { epoch, sleeping: false };
+        if initial_sample {
+            assert!(!power_transition(&mut previous, awake(1), &mut environment));
+            assert_eq!(environment.system_wake, 0);
+        }
+        assert!(power_transition(&mut previous, awake(3), &mut environment));
+        assert_eq!(environment.system_wake, 3);
+        assert!(!power_transition(&mut previous, awake(3), &mut environment));
+        assert!(power_transition(
+            &mut previous,
+            State {
+                epoch: 4,
+                sleeping: true
+            },
+            &mut environment
+        ));
+        assert!(environment.system_sleeping);
+        assert!(power_transition(&mut previous, awake(7), &mut environment));
+        assert!(!environment.system_sleeping);
+        assert_eq!(environment.system_wake, 7);
     }
 }
 

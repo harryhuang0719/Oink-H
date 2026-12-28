@@ -1,6 +1,22 @@
 //! One exit identity from topology, shared by drag pressure and edge resistance.
 use super::*;
 
+/// A few pixels of drift while tracking a scrollbar are not an edge push.
+/// Use the full native motion, before subtracting already travelled tangents.
+/// A decisive normal step passes on the first event, even on a long diagonal.
+pub(super) fn glancing(normal: f64, tangent: f64) -> bool {
+    normal.abs() <= 4. * EDGE_UNITS && normal.abs() * 4. <= tangent.abs()
+}
+
+/// Only motion beyond the wall counts towards a drag. The reported cursor may
+/// already have travelled most (or all) of a coalesced sample on this screen.
+pub(super) fn drag_pressure((dx, dy): (f64, f64), before: Point, at: Point) -> (f64, f64) {
+    (
+        if glancing(dx, dy) { 0. } else { dx - (at.x - before.x) },
+        if glancing(dy, dx) { 0. } else { dy - (at.y - before.y) },
+    )
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ExitEdge {
     pub source: ScreenId,

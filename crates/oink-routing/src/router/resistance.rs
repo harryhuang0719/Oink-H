@@ -21,6 +21,10 @@ pub(super) struct Resistance {
 /// hit. 500 ms is the default double-click time of both macOS and Windows.
 const SECOND_HIT_US: Micros = 500_000;
 
+/// A landing flush with the seam can immediately echo back on one pixel
+/// of jitter. Never hold subsequent steps or a deliberate reversal.
+const LANDING_US: Micros = 75_000;
+
 /// How far the pointer must back away, in screen diagonals (20 pt on a 16-inch laptop),
 /// before touching the edge again is another hit. Pressing on, jitter and the drift of a hand
 /// sliding along the edge stay within it.
@@ -55,6 +59,7 @@ impl Router {
     pub(super) fn forget_edge_pressure(&mut self) {
         self.resistance = None;
         self.edge_hit = None;
+        self.edge_arrival = None;
     }
 
     /// The group's level for a plain pointer leaving this device. Drags keep their own rules
@@ -232,13 +237,6 @@ impl Router {
         delta: (f64, f64),
         now: Micros,
     ) -> bool {
-        let level = self.crossing_level();
-        if level == CrossingResistance::Off
-            && (self.cfg.os != Os::MacOS || !self.exit_normal(at, delta).is_some_and(|n| self.reserved_edge(at, n)))
-        {
-            self.resistance = None;
-            return true;
-        }
         self.push_edge_resistance(origin, at, Some(before), None, delta, now)
     }
 
@@ -311,7 +309,39 @@ impl Router {
             return true;
         };
         let level = self.crossing_level();
-        let Some((rule, profile)) = self.damping_rule(at, normal, dst.map(|p| &p.screen), level) else {
+        let rule = if dst.is_none()
+            && level == CrossingResistance::Off
+            && (self.cfg.os != Os::MacOS || !self.reserved_edge(at, normal))
+        {
+            None // A manual segment alone does not create a protected gap.
+        } else {
+            self.damping_rule(at, normal, dst.map(|p| &p.screen), level)
+        };
+        let outward = delta.0 * normal.0 + delta.1 * normal.1;
+        let tangent = delta.0 * normal.1 + delta.1 * normal.0;
+        if !matches!(rule, Some((Some(_), _))) && !self.pointer_buttons_held() {
+            if edge::glancing(outward, tangent) {
+                self.forget_edge_pressure();
+                return false;
+            }
+            if let Some((previous, arrived)) = self.edge_arrival.take()
+                && rule.is_none()
+                && dst.is_some_and(|p| p.screen.device == previous)
+                && now.saturating_sub(arrived) <= LANDING_US
+                && outward <= EDGE_UNITS
+            {
+                return false;
+            }
+            // A stationary pointer must not bank an old push indefinitely.
+            if self
+                .edge_hit
+                .as_ref()
+                .is_some_and(|hit| now.saturating_sub(hit.last) > SECOND_HIT_US)
+            {
+                self.forget_edge_pressure();
+            }
+        }
+        let Some((rule, profile)) = rule else {
             self.resistance = None;
             return true;
         };
@@ -351,7 +381,7 @@ impl Router {
                 meter: DampingMeter::new(now),
             });
         }
-        let mut out = (delta.0 * normal.0 + delta.1 * normal.1).max(0.0);
+        let mut out = outward.max(0.0);
         // The portion before reaching the edge is ordinary local movement, not push depth.
         if let Some(p) = before.filter(|p| p.screen == at.screen) {
             out = (out - (edge_distance(bounds, p.local, normal) - EDGE_UNITS).max(0.0)).max(0.0);

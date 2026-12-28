@@ -8,7 +8,7 @@ pub(in crate::router) struct EdgeGesture {
     pub edge: ExitEdge,
     pub landing: ScreenPos,
     pub at: Point,
-    probe_at: Point,
+    probe_at: Option<Point>,
     pressure: DampingDepth,
     pub crossing: Option<std::time::Instant>,
 }
@@ -21,6 +21,7 @@ impl EdgeGesture {
             at,
         );
         gesture.push(pressure, 1.);
+        gesture.probe_at = Some(at);
         gesture
     }
 
@@ -29,7 +30,7 @@ impl EdgeGesture {
             edge,
             landing,
             at,
-            probe_at: at,
+            probe_at: None,
             pressure: DampingDepth::default(),
             crossing: None,
         }
@@ -65,12 +66,20 @@ impl EdgeGesture {
             self.landing.local.y = landing.local.y;
         }
     }
-    pub fn follow_probe(&mut self) -> bool {
-        let moved = (self.probe_at.x - self.at.x).abs() > PROBE_FOLLOW_UNITS
-            || (self.probe_at.y - self.at.y).abs() > PROBE_FOLLOW_UNITS;
-        if moved {
-            self.probe_at = self.at;
+    pub fn probing(&self) -> bool {
+        self.probe_at.is_some()
+    }
+    /// Leave ordinary selections alone on first touch. Arm the native catcher
+    /// a quarter of the way through a push so discovery still runs ahead of
+    /// handoff. A single decisive motion can do both without another event.
+    pub fn follow_probe(&mut self, threshold: f64) -> bool {
+        let needed = match self.probe_at {
+            None => self.crossed(threshold * 0.25),
+            Some(p) => (p.x - self.at.x).abs() > PROBE_FOLLOW_UNITS || (p.y - self.at.y).abs() > PROBE_FOLLOW_UNITS,
+        };
+        if needed {
+            self.probe_at = Some(self.at);
         }
-        moved
+        needed
     }
 }

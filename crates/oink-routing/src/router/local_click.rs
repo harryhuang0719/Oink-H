@@ -33,6 +33,7 @@ pub(super) struct DragEdge {
     pub(super) at: ScreenPos,
     pub(super) dst: ScreenPos,
     pub(super) delta: (f64, f64),
+    pub(super) pressure: (f64, f64),
 }
 impl Router {
     pub(super) fn local_click_reset_peer(&mut self, peer: DeviceId) {
@@ -429,12 +430,17 @@ impl Router {
         self.local_click_apply(epoch, holder, p.scope);
         // A single fast push may be the only edge sample. Start probing
         // only after the vote, at the same cursor and still-valid portal.
-        if let Some(DragEdge { at, dst, delta }) = p.drag_edge
+        if let Some(DragEdge {
+            at,
+            dst,
+            delta,
+            pressure,
+        }) = p.drag_edge
             && (self.epoch, self.holder) == key
             && self.pointer.as_ref() == Some(&at)
             && self.layout.exit_through_edge(&at, delta).as_ref() == Some(&dst)
         {
-            self.dnd_push(self.me(), &at, dst, delta, at.local);
+            self.dnd_push(self.me(), &at, dst, delta, at.local, pressure);
         }
     }
     /// Reuse the existing reliable state repair envelope, without a new timer.

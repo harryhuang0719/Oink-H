@@ -1133,6 +1133,36 @@ fn fresh_addresses_join_a_pending_relay_search_once() {
 }
 
 #[test]
+fn wake_address_after_direct_timeout_races_the_remaining_relay_search_only() {
+    let mut r = Rig::new(2);
+    let peer = r.peer(1);
+    let node = &mut r.nodes[0];
+    let stale = "127.0.0.1:47001".parse().unwrap();
+    let fresh = "127.0.0.1:47002".parse().unwrap();
+    node.dial(peer, vec![stale], DialMode::PreferDirect, DialOrigin::Initial, r.now)
+        .unwrap();
+    let timeout = r.now + DIAL_BUDGET;
+    node.dial_done(peer, timeout);
+    let relay_deadline = node.dials[&peer].request.unwrap().deadline;
+    node.effects.clear();
+    node.update_addresses(peer, vec![stale, fresh], timeout + Duration::from_millis(1));
+    node.update_addresses(peer, vec![fresh], timeout + Duration::from_millis(2));
+    assert!(matches!(
+        node.effects.pop_front(),
+        Some(Effect::Dial { addresses, .. }) if addresses == [fresh]
+    ));
+    assert!(node.effects.is_empty());
+    node.tick(relay_deadline);
+    assert!(node.dials.contains_key(&peer), "new address still has TLS budget");
+    node.dial_done(peer, relay_deadline + Duration::from_millis(1));
+    assert!(matches!(
+        node.effects.pop_front(),
+        Some(Effect::DialFailed(id, DialFailure::Unreachable)) if id == peer
+    ));
+    assert!(!node.dials.contains_key(&peer), "no second relay timeout");
+}
+
+#[test]
 fn relay_search_expiry_during_path_install_still_reports_dial_failure() {
     let mut r = Rig::new(3);
     r.connect(0, 1);

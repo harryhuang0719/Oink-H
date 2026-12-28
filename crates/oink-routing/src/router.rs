@@ -575,6 +575,8 @@ pub struct Router {
     resistance: Option<Resistance>,
     /// The last refused push at a resisted edge, for double hits.
     edge_hit: Option<EdgeHit>,
+    /// Previous holder and arrival time for a single small reverse step.
+    edge_arrival: Option<(DeviceId, Micros)>,
     /// 本机所知的组内焦点：第 `epoch` 次移交后的焦点机。通常与 `holder` 相同；焦点机断线、
     /// 暂停、没有确认移交时本机只在本机收回焦点（「岛」），这时 `holder` 是本机而 `claim` 仍是它。
     /// 通告（`FocusState`）里发的是 `claim`，所以岛不会把焦点「抢」过来。
@@ -738,6 +740,7 @@ impl Router {
             ref_display: None,
             resistance: None,
             edge_hit: None,
+            edge_arrival: None,
             edge_regions: Vec::new(),
             claim: me,
             unconfirmed_since: None,
@@ -2128,23 +2131,20 @@ impl Router {
         // replay completed tangential travel after entering the target.
         // An OS/display placement can invalidate the cache; only subtract a
         // measured advance when it agrees with this delta after native clipping.
-        let delta = prev
-            .as_ref()
-            .filter(|p| p.screen == cur.screen)
-            .filter(|p| {
-                let predicted = bounds.clamp(Point::new(p.local.x + dx, p.local.y + dy));
-                (predicted.x - c.x).abs() <= EDGE_UNITS && (predicted.y - c.y).abs() <= EDGE_UNITS
-            })
-            .map_or((dx, dy), |p| {
-                let pressure_x =
-                    (dx > 0. && c.x >= bounds.right() - EDGE_UNITS) || (dx < 0. && c.x < bounds.x + EDGE_UNITS);
-                let pressure_y =
-                    (dy > 0. && c.y >= bounds.bottom() - EDGE_UNITS) || (dy < 0. && c.y < bounds.y + EDGE_UNITS);
-                (
-                    if pressure_x { dx } else { dx - (c.x - p.local.x) },
-                    if pressure_y { dy } else { dy - (c.y - p.local.y) },
-                )
-            });
+        let measured = prev.as_ref().filter(|p| p.screen == cur.screen).filter(|p| {
+            let predicted = bounds.clamp(Point::new(p.local.x + dx, p.local.y + dy));
+            (predicted.x - c.x).abs() <= EDGE_UNITS && (predicted.y - c.y).abs() <= EDGE_UNITS
+        });
+        let delta = measured.map_or((dx, dy), |p| {
+            let pressure_x =
+                (dx > 0. && c.x >= bounds.right() - EDGE_UNITS) || (dx < 0. && c.x < bounds.x + EDGE_UNITS);
+            let pressure_y =
+                (dy > 0. && c.y >= bounds.bottom() - EDGE_UNITS) || (dy < 0. && c.y < bounds.y + EDGE_UNITS);
+            (
+                if pressure_x { dx } else { dx - (c.x - p.local.x) },
+                if pressure_y { dy } else { dy - (c.y - p.local.y) },
+            )
+        });
         let Some(dst) = self.layout.exit_through_edge(&cur, delta) else {
             // At a corner, a tangent to the probed edge is also outward at the
             // perpendicular edge. That wall must not retire the native offer:
@@ -2172,8 +2172,8 @@ impl Router {
             self.resistance = None;
             if self.handoff_blocked() {
                 // 拖动中推边：有系统拖拽就接住它交过去。
-                let at = cur.local;
-                self.dnd_push(me, &cur, dst, delta, at);
+                let pressure = edge::drag_pressure((dx, dy), measured.map_or(c, |p| p.local), c);
+                self.dnd_push(me, &cur, dst, delta, c, pressure);
             } else {
                 self.dnd_off_edge();
             }
@@ -2209,7 +2209,7 @@ impl Router {
         }
         tracing::debug!(?button, pressed, held_target = ?self.buttons.get(&button), current_target = ?self.current_target(), "button trace: local routing");
         if pressed && self.cfg.settings.button_handoff == ButtonHandoff::Block {
-            self.resistance = None;
+            self.forget_edge_pressure();
         }
         if pressed {
             // 按钮没有自动重复：已按下的按钮再次按下，说明上一次的抬起丢了（截获中断期间）。
@@ -2722,6 +2722,7 @@ impl Router {
                 }
                 self.diagnostic_state("entry_applied");
                 self.last_pointer_source = source;
+                self.edge_arrival = (!pointer_shortcut).then_some((from, now));
                 #[cfg(any(target_os = "macos", test))]
                 {
                     self.control_peer = source.filter(|p| *p != me);
@@ -3497,9 +3498,8 @@ impl Router {
                 self.pointer = Some(p.clone());
                 if self.handoff_blocked() {
                     // 拖动中推边。
-                    if let Some(scale) = self.layout.reference_per_native_unit(&from.screen) {
-                        self.dnd_push(origin, &from, r.to, (dx * gain / scale, dy * gain / scale), p.local);
-                    }
+                    let pressure = edge::drag_pressure(delta, from.local, p.local);
+                    self.dnd_push(origin, &from, r.to, delta, p.local, pressure);
                 } else {
                     self.dnd_off_edge();
                 }
@@ -3857,6 +3857,9 @@ impl Router {
         if pressed {
             if !h.buttons.insert(button) {
                 return;
+            }
+            if self.cfg.settings.button_handoff == ButtonHandoff::Block {
+                self.forget_edge_pressure();
             }
             self.button_diagnostics.press(origin, button, self.dnd.now, None);
             let rc = self.button_refs.entry(button).or_insert(0);

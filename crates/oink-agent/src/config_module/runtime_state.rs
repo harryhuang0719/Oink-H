@@ -899,7 +899,7 @@ impl Owner {
                 .collect(),
         };
         let endpoints = addresses
-            .into_iter()
+            .iter()
             .map(|ip| {
                 dto::EndpointFact::from_raw(
                     [
@@ -914,12 +914,21 @@ impl Owner {
             })
             .collect::<v1::Result<Vec<_>>>()
             .map_err(internal)?;
-        self.local
+        let changed = self
+            .local
             .edit(|raw| {
                 raw.insert(10, RawValue::Array(endpoints));
                 Ok(())
             })
-            .map_err(internal)
+            .map_err(internal)?;
+        // NetworkInfo otherwise retains the pre-sleep host addresses until
+        // an unrelated roster/display publication, even after Facts changed.
+        if changed && self.links.local_addr().ip().is_unspecified() {
+            self.shared
+                .addresses
+                .publish(addresses.into_iter().map(std::net::IpAddr::V4).collect());
+        }
+        Ok(changed)
     }
     pub(crate) fn remove_member(&mut self, device: DeviceId, expected: Option<[u8; 32]>) -> ApiResult<()> {
         if device == self.identity.id() {

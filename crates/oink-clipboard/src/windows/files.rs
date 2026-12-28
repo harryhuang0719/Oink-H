@@ -774,14 +774,21 @@ mod path_tests {
     #[test]
     fn shell_can_bind_the_received_selection_as_direct_children() {
         std::thread::spawn(|| {
+            use std::os::windows::ffi::OsStrExt;
             use windows::Win32::{
                 System::{
-                    Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL},
+                    Com::{
+                        CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL,
+                    },
                     Ole::{OleInitialize, OleUninitialize},
                     SystemServices::{SFGAO_CANCOPY, SFGAO_CANMOVE, SFGAO_FILESYSTEM},
                 },
-                UI::Shell::{IShellFolder, SHBindToObject},
+                UI::Shell::{
+                    FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_SILENT, FileOperation, IFileOperation,
+                    IShellFolder, IShellItem, SHBindToObject, SHCreateItemFromParsingName,
+                },
             };
+            use windows::core::PCWSTR;
             // SAFETY: this private test thread has no previous COM apartment.
             unsafe {
                 OleInitialize(None).unwrap();
@@ -797,10 +804,17 @@ mod path_tests {
             }
             let _apartment = Apartment;
             let root = tempfile::tempdir().unwrap();
-            let paths = [root.path().join("one.txt"), root.path().join("two.txt")];
-            for path in &paths {
-                std::fs::write(path, b"fixture").unwrap();
-            }
+            let workbook = "估值模型 #1 (25%).xlsx";
+            let folder_name = "投委会？资料";
+            let statement = "财务/现金流量表.pdf";
+            let paths = [root.path().join(workbook), root.path().join(folder_name)];
+            let model = b"PK\x03\x04\x00\xff\r\n";
+            let pdf = b"%PDF-\x00\x80\xfe";
+            std::fs::write(&paths[0], model).unwrap();
+            std::fs::create_dir_all(paths[1].join("财务")).unwrap();
+            std::fs::write(paths[1].join(statement), pdf).unwrap();
+            let target = tempfile::tempdir().unwrap();
+            let destination: Vec<_> = target.path().as_os_str().encode_wide().chain(Some(0)).collect();
             let bytes = shell_id_list(&paths).unwrap();
             let pidl = |index: usize| {
                 let at = 4 + 4 * index;
@@ -830,7 +844,24 @@ mod path_tests {
                     ..Default::default()
                 };
                 data.QueryGetData(&format).ok().unwrap();
+
+                // Use the Shell copy engine on the published selection, not
+                // std::fs::copy or the logged-in user's clipboard.
+                let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER).unwrap();
+                operation
+                    .SetOperationFlags(FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR)
+                    .unwrap();
+                let dest: IShellItem = SHCreateItemFromParsingName(PCWSTR(destination.as_ptr()), None).unwrap();
+                operation.CopyItems(&data, &dest).unwrap();
+                operation.PerformOperations().unwrap();
+                assert!(!operation.GetAnyOperationsAborted().unwrap().as_bool());
             }
+            assert_eq!(std::fs::read(target.path().join(workbook)).unwrap(), model);
+            assert_eq!(
+                std::fs::read(target.path().join(folder_name).join(statement)).unwrap(),
+                pdf
+            );
+            assert!(paths[0].is_file() && paths[1].join(statement).is_file());
         })
         .join()
         .unwrap();

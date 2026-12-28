@@ -224,6 +224,81 @@ fn both_directions_use_the_level_of_the_shared_layout() {
 }
 
 #[test]
+fn grazing_a_scrollbar_neither_crosses_nor_arms_a_second_hit() {
+    for (os, gap, remote) in cases() {
+        for level in [Off, Medium, High] {
+            let mut r = rig(os, level, gap, remote);
+            r.place(EDGE, 100.);
+            for _ in 0..80 {
+                assert!(!r.step(2., 9.), "{os:?} gap={gap} remote={remote} {level:?}");
+            }
+            assert!(r.at.y > 800., "the tangent must still reach the app");
+            assert!(!r.step(-30., 0.));
+            assert_eq!(r.step(35., 0.), level == Off, "a graze is not a first hit");
+        }
+        let mut fast = rig(os, Off, gap, remote);
+        assert!(fast.step(20., 100.), "a fast diagonal needs no extra frame");
+    }
+}
+
+#[test]
+fn landing_filters_only_one_immediate_pixel_back_to_the_previous_holder() {
+    for remote in [false, true] {
+        for (delay, dx, leaves) in [(0, 1., false), (0, 5., true), (100_000, 1., true)] {
+            let mut r = rig(Os::Windows, Off, 0., remote);
+            r.r.input_message(
+                RIGHT,
+                Message::Control(ControlMsg::FocusEnter {
+                    epoch: r.r.epoch + 1,
+                    display: "main".into(),
+                    pos: r.at,
+                    scope: Some(r.r.new_focus_scope()),
+                    pointer_source: Some(if remote { MOUSE } else { ME }),
+                }),
+                r.now,
+            );
+            r.now += delay;
+            assert_eq!(r.step(dx, 0.), leaves, "delay={delay} dx={dx} remote={remote}");
+            if !leaves {
+                assert!(r.step(dx, 0.), "a continued push must not stick");
+            }
+        }
+    }
+}
+
+#[test]
+fn resting_at_the_edge_or_clicking_starts_the_next_push_from_zero() {
+    for remote in [false, true] {
+        let mut rested = rig(Os::Windows, Medium, 0., remote);
+        for _ in 0..55 {
+            assert!(!rested.step(2., 0.));
+        }
+        rested.now += 600_000;
+        assert!(!rested.step(5., 0.));
+
+        let mut clicked = rig(Os::Windows, High, 0., remote);
+        clicked.r.reclaim_focus(clicked.r.pointer.clone());
+        assert!(!clicked.step(4., 0.));
+        assert!(!clicked.step(-30., 0.));
+        for pressed in [true, false] {
+            if remote {
+                clicked.r.test_message(
+                    MOUSE,
+                    Message::Input(InputMsg::Button {
+                        button: MouseButton::Left,
+                        pressed,
+                    }),
+                    clicked.now,
+                );
+            } else {
+                clicked.r.local_button(MouseButton::Left, pressed);
+            }
+        }
+        assert!(!clicked.step(40., 0.), "a click splits the double hit");
+    }
+}
+
+#[test]
 fn a_flick_leaves_at_medium_but_not_at_high() {
     for (os, gap, remote) in cases() {
         for (level, leaves) in [(Medium, true), (High, false)] {

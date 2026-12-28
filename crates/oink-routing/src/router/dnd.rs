@@ -1301,7 +1301,7 @@ impl Router {
 
     /// 本机指针（焦点机）的一次移动贴着通往 `dst` 的边、往外推，而那条边因为按钮按着是墙
     /// （`handoff_blocked`）。`input`：这次移动的来源（按着左键的设备）；`from`：移动前的位置；
-    /// `delta`：这一步的位移（plane）；`at`：光标（本机坐标）。
+    /// `delta_units` 用于选择出口；`pressure` 只含未在本屏走完的位移（本机单位）。
     pub(super) fn dnd_push(
         &mut self,
         input: DeviceId,
@@ -1309,6 +1309,7 @@ impl Router {
         dst: ScreenPos,
         delta_units: (f64, f64),
         at: Point,
+        pressure: (f64, f64),
     ) {
         if self.local_click_reserved() {
             if self.fresh_join && input == self.me() && self.left_only(input) && self.dnd_enabled() {
@@ -1316,6 +1317,7 @@ impl Router {
                     at: from.clone(),
                     dst,
                     delta: delta_units,
+                    pressure,
                 }));
             }
             return;
@@ -1344,7 +1346,7 @@ impl Router {
         let Some(edge) = self.exit_edge(from, delta_units) else {
             return;
         };
-        let out = (delta_units.0 * edge.normal.0 + delta_units.1 * edge.normal.1).max(0.0) / diagonal;
+        let out = (pressure.0 * edge.normal.0 + pressure.1 * edge.normal.1).max(0.0) / diagonal;
         let threshold = self.cfg.settings.dnd_push_fraction;
         if self.diagnostics.as_ref().is_some_and(|d| d.enabled()) {
             self.dnd.crossing_evidence = Some((
@@ -1355,14 +1357,19 @@ impl Router {
         }
         match &mut self.dnd.state {
             State::Idle => {
+                if out == 0. {
+                    return;
+                }
                 let mut gesture = EdgeGesture::new(edge, dst, at);
                 gesture.push(out, threshold);
+                if gesture.follow_probe(threshold) {
+                    self.out.push(Output::Dnd(DndCmd::Probe { at }));
+                }
                 self.dnd.state = State::Probing {
                     input,
                     gesture,
                     content: None,
                 };
-                self.out.push(Output::Dnd(DndCmd::Probe { at }));
             }
             State::Probing {
                 input: i,
@@ -1374,7 +1381,7 @@ impl Router {
                 }
                 gesture.select(edge, dst, at);
                 gesture.push(out, threshold);
-                if gesture.follow_probe() {
+                if gesture.follow_probe(threshold) {
                     self.out.push(Output::Dnd(DndCmd::Probe { at }));
                 }
                 if content.is_some() && gesture.crossed(threshold) {
@@ -1445,7 +1452,7 @@ impl Router {
             _ => unreachable!(),
         };
         gesture.follow(current.local, next);
-        if probing && gesture.follow_probe() {
+        if probing && gesture.follow_probe(self.cfg.settings.dnd_push_fraction) {
             self.out.push(Output::Dnd(DndCmd::Probe { at: current.local }));
         }
         true
@@ -1944,22 +1951,28 @@ impl Router {
     }
 
     fn dnd_unprobe(&mut self) {
-        if matches!(self.dnd.state, State::Probing { .. }) {
+        if let State::Probing { gesture, .. } = &self.dnd.state {
+            let probing = gesture.probing();
             // A resumed native drag may start and abandon another probe before
             // being detected again. Retire its source through the same path as
             // recapture, including the returned press observation; an orphan
             // would compete with the next capture for the one original UP.
             self.dnd_abort_source();
             self.dnd.state = State::Idle;
-            self.out.push(Output::Dnd(DndCmd::Unprobe));
+            if probing {
+                self.out.push(Output::Dnd(DndCmd::Unprobe));
+            }
         }
     }
 
     fn dnd_detected(&mut self, id: ClipId, new_items: Vec<ClipData>) {
-        let State::Probing { input, .. } = self.dnd.state else {
+        let State::Probing { input, ref gesture, .. } = self.dnd.state else {
             tracing::debug!(?id, "drag detected but no longer probing: ignored");
             return;
         };
+        if !gesture.probing() {
+            return; // A late callback from a previous drag cannot arm this one.
+        }
         self.dnd_source_learned(id, input, new_items.clone());
         let State::Probing { content, gesture, .. } = &mut self.dnd.state else {
             return;
@@ -2860,7 +2873,7 @@ mod connection_tests {
                         r.local_motion(0., dy, Some(at), now);
                     }
                 };
-                motion(&mut r, 1., 2);
+                motion(&mut r, 5., 2);
                 assert!(r.resistance.is_none(), "ordinary damping must not own the drag");
                 if native {
                     assert!(
@@ -3236,6 +3249,110 @@ mod connection_tests {
         }
     }
 
+    #[test]
+    fn windows_cell_selection_keeps_its_release_but_a_deliberate_file_push_can_leave() {
+        use oink_foundation::clipboard::FileEntry;
+        use oink_foundation::input::{Disposition, InjectEvent};
+        for remote in [false, true] {
+            for file in [false, true] {
+                let (mut mac, mut win) = lock_drag_pair();
+                mac.move_pointer_to(win.me()).unwrap();
+                exchange_drag_messages(&mut mac, &mut win);
+                let origin = mac.me();
+                let start = Point::new(400., 200.);
+                win.set_cursor(start);
+                let button = |r: &mut Router, pressed| {
+                    if remote {
+                        r.test_message(
+                            origin,
+                            Message::Input(InputMsg::Button {
+                                button: MouseButton::Left,
+                                pressed,
+                            }),
+                            20,
+                        );
+                    } else {
+                        assert_eq!(r.local_button(MouseButton::Left, pressed), Disposition::Pass);
+                    }
+                };
+                let motion = |r: &mut Router, dx, dy, now| {
+                    if remote {
+                        let scale = r
+                            .layout
+                            .reference_per_native_unit(&r.pointer.as_ref().unwrap().screen)
+                            .unwrap();
+                        r.remote_motion(origin, dx * scale, dy * scale, now);
+                    } else {
+                        let at = Point::new(0., r.local_pointer().unwrap().y + dy);
+                        assert_eq!(r.local_motion(dx, dy, Some(at), now), Disposition::Pass);
+                    }
+                };
+                button(&mut win, true);
+                win.drain_outputs();
+                // A single coalesced drag to the edge only overshoots by two
+                // pixels. Following the column down must not summon a catcher.
+                motion(&mut win, -402., 0., 21);
+                for i in 0..40 {
+                    motion(&mut win, -1., 5., 22 + i);
+                }
+                assert!(win.local_pointer().unwrap().y > 399.);
+                assert!(!win.out.iter().any(|o| matches!(o, Output::Dnd(_))));
+                let id = ClipId {
+                    origin: win.me(),
+                    seq: DND_SEQ_BIT | 1,
+                };
+                win.on_dnd_event(DndEvent::Detected {
+                    id,
+                    items: vec![ClipData::Text("stale".into())],
+                });
+                assert!(
+                    !win.out
+                        .iter()
+                        .any(|o| matches!(o, Output::Dnd(DndCmd::HoldSource { .. })))
+                );
+                if file {
+                    motion(&mut win, -40., 0., 70);
+                    assert!(win.out.iter().any(|o| matches!(o, Output::Dnd(DndCmd::Probe { .. }))));
+                    assert!(
+                        !win.out
+                            .iter()
+                            .any(|o| matches!(o, Output::Dnd(DndCmd::HoldSource { .. })))
+                    );
+                    win.on_dnd_event(DndEvent::Detected {
+                        id,
+                        items: vec![ClipData::Files(vec![FileEntry {
+                            path: "sheet.xlsx".into(),
+                            is_dir: false,
+                            size: 25,
+                            modified_ms: None,
+                            local_path: None,
+                        }])],
+                    });
+                    assert!(win.out.iter().any(|o| matches!(o,
+                        Output::Dnd(DndCmd::HoldSource { physical, origin: Some(at), .. }) if *physical != remote && *at == start
+                    )));
+                } else {
+                    button(&mut win, false);
+                    assert_eq!(win.focus().holder, win.me());
+                    assert!(!win.pointer_buttons_held());
+                    assert!(!win.out.iter().any(|o| matches!(o, Output::Dnd(_))));
+                    assert_eq!(
+                        win.out
+                            .iter()
+                            .filter(|o| matches!(
+                                o,
+                                Output::Inject(InjectEvent::Button {
+                                    button: MouseButton::Left,
+                                    pressed: false
+                                })
+                            ))
+                            .count(),
+                        usize::from(remote)
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn locked_windows_native_drag_exits_only_while_escape_is_held() {
         for (escape, remote_keyboard) in [(false, false), (true, false), (true, true)] {

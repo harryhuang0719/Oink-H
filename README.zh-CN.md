@@ -14,6 +14,18 @@
 
 关掉最后一个窗口后，界面进程会在约 3 秒后退出。菜单栏、设备连接和共享继续运行。要停止后台服务，请选择「退出 Oink-H」。
 
+### 从 Mac 复制文件到 Windows
+
+在 Finder 选中一个或多个文件或文件夹，按 `⌘C`。在 Windows 文件资源管理器中打开目标文件夹，用 Windows 键盘按 `Ctrl+V`，或右键选择「粘贴」。无需选择「粘贴为文件」，那是把文字、图片等保存成文件的功能。文件内容按需读取，复制完成前请保持 Mac 在线、原文件可读，且不要复制其他内容。
+
+如果「粘贴」不可用，先确认 Mac 的剪贴板发送、Windows 的接收均已开启，设备没有暂停。用一个普通本地文件和 Windows 本地 NTFS 文件夹测试。Windows 接收文件依赖系统的云文件功能（Cloud Files），不需要把文件上传至网盘。
+
+### Windows x64 定制版
+
+登录 GitHub，打开 [Oink-H Windows 构建](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml)中成功的运行，下载 `Oink-H-…-windows-x64` 并解压。此包没有 Authenticode 签名；请核对来源和 `SHA256SUMS`，不符合时不要运行。对应源码与 WiX 源码在同次运行的 `sources` 包中。
+
+**不要先卸载原版，卸载会删除本机数据。** 结束传输，正常双击解压后的 `Oink-…-windows-x64.msi`，确认向导显示「Oink-H: modified build of Oink」，检查登录自启选项后安装。不要用「以管理员身份运行」启动向导；安装时系统会单独请求授权。升级沿用 Oink 的安装目录、开始菜单项和用户数据。若未自动启动，从开始菜单打开 Oink，在「关于」确认 Oink-H 和版本号。本分支不通过官方更新源升级。
+
 ## 上游项目说明
 
 以下安装、反馈和赞助链接均指向原项目。上游安装包不包含本分支的改动。

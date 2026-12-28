@@ -923,7 +923,7 @@ impl Core {
         // pending. Add only unseen candidates to that attempt; do not discard
         // the hint until failure/backoff or restart its deadline.
         if let Some(dial) = self.dials.get_mut(&peer)
-            && now < dial.deadline
+            && (now < dial.deadline || dial.request.is_some_and(|request| now < request.deadline))
         {
             let mut fresh = Vec::new();
             for address in &addresses {
@@ -933,6 +933,12 @@ impl Core {
                 }
             }
             if !fresh.is_empty() {
+                // A PreferDirect fallback can be live after the first TLS
+                // budget. Race that request, but never start a second relay
+                // search if these new handshakes outlive its deadline.
+                if dial.request.is_some() {
+                    dial.mode = DialMode::All;
+                }
                 dial.direct = true;
                 self.effects.push_back(Effect::Dial {
                     peer,

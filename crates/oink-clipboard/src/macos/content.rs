@@ -1605,6 +1605,108 @@ pub(in crate::macos) mod tests {
         pb.clearContents();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finder_file_urls_reach_windows_placeholders_without_eager_reads() {
+        use crate::FileContents;
+        use crate::content::{Registry, Remote, grants::SourceGrants, linked::RegistryLink, namespace::Files};
+        use crate::model::{ContentMsg, Demand};
+        use crate::sync::files::TargetOs;
+
+        let source = tempfile::tempdir().unwrap();
+        let receiver = tempfile::tempdir().unwrap();
+        let workbook = "估值模型 #1 (25%).xlsx";
+        let folder = "投委会?资料";
+        let nested = source.path().join(folder).join("财务");
+        std::fs::create_dir_all(&nested).unwrap();
+        let model = b"PK\x03\x04\x00\xff\r\n";
+        let statement = b"%PDF-\x00\x80\xfe";
+        std::fs::write(source.path().join(workbook), model).unwrap();
+        std::fs::write(nested.join("现金流量表.pdf"), statement).unwrap();
+        std::fs::write(nested.join(".DS_Store"), b"metadata").unwrap();
+
+        let pb = crate::macos::test_pasteboard::new();
+        let items: Vec<_> = [workbook, folder]
+            .into_iter()
+            .map(|name| {
+                let path = source.path().join(name);
+                let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap()));
+                let item = NSPasteboardItem::new();
+                assert!(item.setString_forType(&url.absoluteString().unwrap(), &NSString::from_str("public.file-url")));
+                ProtocolObject::from_retained(item)
+            })
+            .collect();
+        assert!(pb.writeObjects(&NSArray::from_retained_slice(&items)));
+        let captured = capture(Some(&pb.name().to_string()), source.path()).unwrap();
+        let provider = content::identified(captured.content.unwrap(), content::tests::fixture().inventory().id);
+        let inventory = provider.inventory();
+        let peer = DeviceId([2; 32]);
+        let grants = SourceGrants::load(&source.path().join("grants"), [(peer, [8; 32])]).unwrap();
+        let registry = Arc::new(Registry::with_source_grants(grants));
+        registry.set_peer_file_filter(
+            peer,
+            crate::policy::Settings::default().omit_ds_store_for("macos", "windows"),
+        );
+        let _lease = registry.register_clipboard(provider).unwrap();
+        let link = Arc::new(RegistryLink::new(registry));
+        let remote = Remote::new(
+            receiver.path(),
+            BatchId::random().unwrap(),
+            inventory,
+            ClipPlatform::Windows,
+            link.clone(),
+            Demand::Clipboard,
+        )
+        .unwrap();
+        remote.set_receiver(peer);
+        remote.automatic_pull();
+        let manifest = remote.inventory();
+        assert_eq!(manifest.items.len(), 2);
+        assert!(
+            manifest
+                .items
+                .iter()
+                .all(|item| item.file.is_some() && !item.virtual_files)
+        );
+        let files = Files::new(remote.namespace().unwrap(), TargetOs::Windows).unwrap();
+        assert_eq!(files.roots()[0].path, workbook);
+        assert_eq!(files.roots()[1].path, "投委会？资料");
+        assert!(files.roots()[1].is_dir);
+        assert!(link.requests.lock().unwrap().is_empty());
+        pb.clearContents();
+
+        // Use the metadata and versioned reads backing Cloud Files, not OLE virtual streams.
+        tokio::task::spawn_blocking(move || {
+            let entries = files.descriptor_entries().unwrap().unwrap();
+            assert_eq!(
+                entries.iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(),
+                [
+                    workbook,
+                    "投委会？资料",
+                    "投委会？资料/财务",
+                    "投委会？资料/财务/现金流量表.pdf"
+                ]
+            );
+            assert!(entries.iter().all(|entry| entry.local_path.is_none()));
+            let metadata = |index| files.placeholder_metadata(index).unwrap().unwrap();
+            let (first, first_version) = metadata(0);
+            let (child, child_version) = metadata(3);
+            assert_eq!(first.size, model.len() as u64);
+            assert_eq!(child.size, statement.len() as u64);
+            assert!(link.requests.lock().unwrap().iter().all(|request| matches!(
+                request,
+                ContentMsg::CloudLinkRequest { .. }
+                    | ContentMsg::CloudLinkList { .. }
+                    | ContentMsg::CloudLinkSelect { .. }
+            )));
+            let read =
+                |index, version| content::read_all(&mut files.open_placeholder(index, version).unwrap()).unwrap();
+            assert_eq!(read(3, child_version), statement);
+            assert_eq!(read(0, first_version), model);
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn real_file_capture_survives_a_named_pasteboard_change_without_source_copy() {
         let root = tempfile::tempdir().unwrap();

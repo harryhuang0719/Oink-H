@@ -1395,6 +1395,17 @@ async fn member_candidates_merge_retained_cached_facts_and_discovery_without_rep
             assert_eq!(owner.member_candidates(peer), vec![retained, announced, discovered]);
             owner.facts.remove(&peer);
             assert_eq!(owner.member_candidates(peer), vec![retained, announced, discovered]);
+            for port in 47000..47000 + oink_network::link::MAX_DIALS as u16 {
+                owner
+                    .address_book
+                    .remember(peer, (std::net::Ipv4Addr::LOCALHOST, port).into())
+                    .unwrap();
+            }
+            owner.address_book.remember(peer, retained).unwrap();
+            let hints = owner.member_candidates(peer);
+            assert_eq!(hints[0], retained);
+            assert!(hints[..oink_network::link::MAX_DIALS].contains(&discovered));
+            assert!(hints.contains(&announced), "cached hints must not be discarded");
             Ok(())
         })
         .unwrap();
@@ -1587,6 +1598,127 @@ async fn endpoint_facts_advertise_the_explicit_ipv4_listener_address() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_preserves_healthy_links_and_reconnects_across_queued_sleep_teardown() {
+    let nodes = start(same_group(2)).await;
+    assert!(until(|| ready(&nodes)).await);
+    let peer = nodes[1].identity.id();
+    let original = nodes[0].links.links().by_peer(peer).unwrap().link;
+    nodes[0]
+        .group
+        .call(move |owner| {
+            // A coalesced cycle can leave a working C0. Do not replace it or
+            // schedule any extra network polling while the group is healthy.
+            owner.wake();
+            owner.wake();
+            assert!(owner.sessions[&original].ready);
+            assert_eq!(owner.network_deadline(), owner.network_checked + NETWORK_INTERVAL);
+            assert!(!owner.dials[&peer].active);
+            assert_eq!(owner.dials[&peer].after, None);
+
+            // No Lost can be processed by the config actor between these calls.
+            // A new sleep must supersede duplicate-wake suppression immediately.
+            owner.sleep();
+            owner.wake();
+            owner.wake();
+            Ok(())
+        })
+        .unwrap();
+    let restored = until(|| {
+        ready(&nodes)
+            && nodes[0]
+                .links
+                .links()
+                .by_peer(peer)
+                .is_some_and(|link| link.link != original)
+    })
+    .await;
+    stop(&nodes).await;
+    assert!(restored, "a queued retirement must not strand the replacement link");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_rechecks_delayed_interfaces_only_while_recovering() {
+    let nodes = start(same_group(2).into_iter().take(1).collect()).await;
+    let peer = identities(2)[1].id();
+    nodes[0]
+        .group
+        .call(move |owner| {
+            owner.sleep();
+            owner.wake();
+            let first = owner.network_checked;
+            let next = owner.network_deadline();
+            assert!(next > first && next < first + Duration::from_secs(1));
+
+            // Repeated wake callbacks must not skip rejection backoff or restart
+            // the early checks. The listener returns on the next observation.
+            owner.network(ConfigEvent::DialFailed {
+                peer,
+                reason: DialFailure::Refused,
+            });
+            let retry = owner.dials[&peer].after;
+            owner.wake();
+            assert_eq!(owner.network_deadline(), next);
+            assert_eq!(owner.dials[&peer].after, retry);
+            owner
+                .local
+                .edit(|raw| {
+                    raw.insert(10, RawValue::Array(Vec::new()));
+                    Ok(())
+                })
+                .unwrap();
+            owner.refresh_network(next, false);
+            assert_eq!(
+                owner.shared.local_facts.load().endpoints().unwrap().0[0]
+                    .address()
+                    .unwrap()
+                    .0,
+                [127, 0, 0, 1]
+            );
+            assert!(owner.dials.get_mut(&peer).unwrap().due(owner.identity.id(), peer, next));
+
+            // Late timer turns skip missed checks rather than replaying a burst.
+            let late = first + Duration::from_secs(5);
+            owner.refresh_network(late, false);
+            assert_eq!(owner.network_deadline(), late + NETWORK_INTERVAL);
+            owner.sleep();
+            assert!(owner.resumed.is_none());
+            Ok(())
+        })
+        .unwrap();
+    stop(&nodes).await;
+}
+
+#[test]
+fn wake_during_an_active_dial_retries_a_stale_timeout_once_but_not_a_rejection() {
+    let now = Instant::now();
+    let local = DeviceId([2; 32]);
+    let peer = DeviceId([1; 32]);
+    for reason in [
+        DialFailure::Unreachable,
+        DialFailure::Refused,
+        DialFailure::IdentityChanged,
+    ] {
+        let mut dial = Dial {
+            active: true,
+            started: true,
+            failures: 5,
+            ..Default::default()
+        };
+        dial.refresh(now);
+        assert!(!dial.due(local, peer, now), "must not reserve a duplicate");
+        dial.failed(reason, now);
+        assert_eq!(dial.due(local, peer, now), reason == DialFailure::Unreachable);
+        if reason == DialFailure::Unreachable {
+            assert_eq!(dial.origin(), DialOrigin::Initial);
+            dial.active = true;
+            dial.after = None;
+            dial.failed(reason, now);
+            assert!(!dial.due(local, peer, now), "normal backoff resumes");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn migration_wake_refreshes_endpoint_facts_without_display_change() {
     use oink_protocol::v1::schema::WireValue;
     let nodes = start_with_bind(fresh(1), None, std::net::Ipv4Addr::UNSPECIFIED.into()).await;
@@ -1618,6 +1750,10 @@ async fn migration_wake_refreshes_endpoint_facts_without_display_change() {
                     Ok(())
                 })
                 .unwrap();
+            owner
+                .shared
+                .addresses
+                .publish(vec![std::net::Ipv4Addr::new(192, 0, 2, 254).into()]);
             owner.last_facts = Instant::now() - FACTS_INTERVAL;
             owner.wake();
             Ok(owner
@@ -1631,10 +1767,22 @@ async fn migration_wake_refreshes_endpoint_facts_without_display_change() {
                 .collect::<Vec<_>>())
         })
         .unwrap();
+    let reported = nodes[0].group.local_addresses();
     stop(&nodes).await;
     assert_eq!(
         endpoints, current,
         "wake must refresh interface endpoints independently of display changes"
+    );
+    let reported = reported
+        .iter()
+        .map(|ip| match ip {
+            std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
+            _ => unreachable!(),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reported, current,
+        "NetworkInfo must not keep advertising the old interface"
     );
 }
 
@@ -2145,6 +2293,9 @@ async fn repeated_discovery_does_not_bypass_member_rejection_backoff() {
             }
             let deadline = owner.dials[&peer].after;
             owner.sighting(sighting.clone());
+            let mut renamed = sighting.clone();
+            renamed.advert.name = "new display name".into();
+            owner.sighting(renamed);
             assert_eq!(owner.dials[&peer].after, deadline);
             let mut changed = sighting;
             changed.addrs = vec!["192.0.2.31:47470".parse().unwrap()];

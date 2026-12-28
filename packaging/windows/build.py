@@ -202,7 +202,9 @@ def main():
     # ProductVersion's MSI fields are 8/8/16 bits. Encode build, not display
     # semver: beta -> stable and display-version changes must never downgrade.
     msi_version = windows_product_version(a.build)
-    product_code = str(uuid.uuid5(uuid.UUID(w['upgrade_code']), str(a.build))).upper()
+    # Preserve the upgrade family and component paths, but never treat an
+    # official MSI with the same build number as a repair of this fork.
+    product_code = str(uuid.uuid5(uuid.UUID(w['upgrade_code']), f"Oink-H/{a.build}")).upper()
     license_rtf = a.output / 'license.rtf'
     write_license_rtf(license_rtf)
     notes_file = a.update_notes_file or a.output / 'embedded-update-notes.json'

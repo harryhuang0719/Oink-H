@@ -14,6 +14,18 @@ On Mac, click the menu bar icon to see the connected devices, direct or relayed 
 
 Closing the last window releases the UI process after three seconds. The menu bar, device connections and sharing stay active. Use **Quit Oink-H** to stop the host.
 
+### Copy files from Mac to Windows
+
+Select files or folders in Finder and press `⌘C`. Open a destination folder in Windows File Explorer and use **Paste** or `Ctrl+V` on a Windows keyboard. **Paste as File** is for saving other clipboard content such as text or images. Keep the Mac online, the originals readable and the clipboard unchanged until the copy finishes: Windows fetches the bytes on demand.
+
+If Paste is unavailable, check that the Mac sends and Windows receives clipboard content and neither device is paused. Try one local file and a local NTFS folder. Receiving uses the Windows Cloud Files platform, not a cloud storage account.
+
+### Windows x64 build
+
+Sign in to GitHub and download the `Oink-H-…-windows-x64` artifact from a successful [Oink-H Windows build](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml). Extract it and verify the source and `SHA256SUMS` before running this unsigned MSI. The `sources` artifact on the same run contains the matching fork and WiX sources.
+
+**Upgrade in place. Uninstalling first deletes local data.** Finish transfers, double-click `Oink-…-windows-x64.msi` normally and check that Setup says “Oink-H: modified build of Oink”. Check the login option before installing. Let Setup request elevation when needed. The installation path, Start menu entry and user data still use Oink. If it does not reopen, launch Oink from Start and confirm Oink-H and its version under About. This fork does not update through the official feed.
+
 ## Upstream documentation
 
 The installation, support and sponsorship links below refer to the original project, not builds of this fork.

@@ -43,7 +43,7 @@
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
     <WixVariable Id="WixUIDialogBmp" Value="$(var.DialogBmp)" />
     <WixVariable Id="WixUIBannerBmp" Value="$(var.BannerBmp)" />
-    <SummaryInformation Description="$(var.ProductName) $(var.DisplayVersion)" />
+    <SummaryInformation Description="Oink-H $(var.DisplayVersion) (modified build of Oink)" />
     <!-- Install under the maintenance lock, then remove the old product inside
          the same rollback transaction. Component GUIDs/paths must remain stable. -->
     <MajorUpgrade DowngradeErrorMessage="A newer build is already installed." Schedule="afterInstallExecute" />
@@ -65,7 +65,7 @@
     <Launch Condition="Installed OR (WEBVIEW2RUNTIME AND WEBVIEW2RUNTIME &lt;&gt; &quot;0.0.0.0&quot;)"
             Message="Install the Microsoft Edge WebView2 Evergreen Runtime for all users, then run Oink Setup again: https://developer.microsoft.com/microsoft-edge/webview2/" />
     <Property Id="ARPNOMODIFY" Value="1" />
-    <Property Id="ARPCOMMENTS" Value="Uninstalling removes Oink and its local user data." />
+    <Property Id="ARPCOMMENTS" Value="Oink-H is a modified build of Oink. To keep your pairing, upgrade in place. Uninstalling removes local user data." />
     <!-- Start maps a real shortcut target to its removable ARP product. Set the
          resolved primary folder after costing, not a literal formatted value. -->
     <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
