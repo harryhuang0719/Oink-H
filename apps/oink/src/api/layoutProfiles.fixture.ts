@@ -59,7 +59,7 @@ function connected(rs: Rect[]): boolean {
   return seen.size === rs.length;
 }
 /** A fake native planner: no OS calls. Backend remains the production constraint owner. */
-function snap(native: NativeState, screen: ScreenKey, desired: Point): NativeState {
+export function snap(native: NativeState, screen: ScreenKey, desired: Point, excluded: readonly Rect[] = []): NativeState {
   const out = copy(native), index = out.screens.findIndex(s => key(s.screen) === key(screen));
   if (index < 0) return failure('invalid_geometry', 'Unknown native screen', native.device);
   const moving = out.screens[index], stationary = out.screens.filter((_, i) => i !== index);
@@ -73,12 +73,16 @@ function snap(native: NativeState, screen: ScreenKey, desired: Point): NativeSta
     ys.add(s.origin.y - moving.size.h); ys.add(s.origin.y + s.size.h);
     ys.add(s.origin.y + 1 - moving.size.h); ys.add(s.origin.y + s.size.h - 1);
   }
+  for (const r of excluded) {
+    xs.add(Math.floor(r.x - moving.size.w)); xs.add(Math.ceil(r.x + r.w));
+    ys.add(Math.floor(r.y - moving.size.h)); ys.add(Math.ceil(r.y + r.h));
+  }
   const choices = [...xs].flatMap(x => [...ys].map(y => ({ x, y })))
     .sort((a, b) => (a.x - desired.x) ** 2 + (a.y - desired.y) ** 2
       - ((b.x - desired.x) ** 2 + (b.y - desired.y) ** 2) || a.x - b.x || a.y - b.y);
   for (const origin of choices) {
     moving.origin = origin;
-    if (connected(rects(out))) return out;
+    if (connected(rects(out)) && !excluded.some(r => overlap({ ...origin, ...moving.size }, r))) return out;
   }
   return failure('disconnected', 'No edge-connected native position', native.device);
 }
@@ -322,7 +326,8 @@ export function createLayoutProfilesFixture(options: LayoutProfilesFixtureOption
     if (request.expected_token !== token()) return failure('stale_state', 'Refresh before preview');
     const device = devices.find(d => d.device === request.device) ?? failure('not_member', 'Unknown device');
     if (device.availability !== 'ready') return failure(device.availability === 'offline' ? 'owner_offline' : 'unsupported', 'Owner cannot arrange', device.device);
-    if (!device.sync_system_arrangement) return failure('setting_disabled', 'System arrangement is disabled', device.device);
+    const panel = device.editable_extension && key(device.editable_extension) === key(request.moved_screen);
+    if (!device.sync_system_arrangement && !panel) return failure('setting_disabled', 'System arrangement is disabled', device.device);
     const source = snapshot.native.find(n => n.device === request.device)!;
     const placements = copy(snapshot.placements), placement = placements.find(p => p.device === request.device)!;
     const desired = { x: (request.desired_canvas_origin.x - placement.origin.x) / placement.scale,
@@ -330,12 +335,16 @@ export function createLayoutProfilesFixture(options: LayoutProfilesFixtureOption
     const moved = source.screens.find(s => key(s.screen) === key(request.moved_screen))!;
     let candidate: NativeState | null;
     try {
-      candidate = snap(source, request.moved_screen, desired);
+      const excluded = panel ? placements.filter(p => p.device !== device.device)
+        .flatMap(p => visibleRects(snapshot, p.device))
+        .map(r => ({ x: (r.x - placement.origin.x) / placement.scale, y: (r.y - placement.origin.y) / placement.scale,
+          w: r.w / placement.scale, h: r.h / placement.scale })) : [];
+      candidate = snap(source, request.moved_screen, desired, excluded);
     } catch (error) {
       // Production treats a disconnected native request as a rigid computer
       // move. Keep the fixture on the same path so preview and release agree
       // even when no connected native candidate exists at all.
-      if (!(error instanceof LayoutProfileFailure) || error.problem.code !== 'disconnected') throw error;
+      if (panel || !(error instanceof LayoutProfileFailure) || error.problem.code !== 'disconnected') throw error;
       candidate = null;
     }
     let native = source;
@@ -352,7 +361,7 @@ export function createLayoutProfilesFixture(options: LayoutProfilesFixtureOption
       moveRigid();
     } else {
       const candidateMoved = candidate.screens.find(s => key(s.screen) === key(request.moved_screen));
-      if (!candidateMoved || candidateMoved.origin.x !== rounded.x || candidateMoved.origin.y !== rounded.y) {
+      if (!candidateMoved || (!panel && (candidateMoved.origin.x !== rounded.x || candidateMoved.origin.y !== rounded.y))) {
         moveRigid();
       } else {
         native = candidate;
@@ -374,7 +383,8 @@ export function createLayoutProfilesFixture(options: LayoutProfilesFixtureOption
       return n.screens.map(s => ({ key: s.screen, device_name: `Fixture ${n.device.slice(0, 1)}`, os: 'macos' as const,
         display: { key: s.screen.display, name: s.screen.display, bounds: { ...s.origin, ...s.size },
           pixel_width: s.size.w, pixel_height: s.size.h, reference_extent: null, rotation_deg: 0,
-          is_primary: key(s.screen) === key(n.primary), is_builtin: false, is_virtual: false },
+          is_primary: key(s.screen) === key(n.primary), is_builtin: false,
+          is_virtual: devices.some(d => d.editable_extension && key(d.editable_extension) === key(s.screen)) },
         origin: { x: p.origin.x + s.origin.x * p.scale, y: p.origin.y + s.origin.y * p.scale },
         size: { w: s.size.w * p.scale, h: s.size.h * p.scale }, size_source: 'manual' as const,
         gain: 1, hidden: snapshot.disabled.find(b => key(b.screen) === key(s.screen))?.disabled ?? false,

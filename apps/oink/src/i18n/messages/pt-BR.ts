@@ -12,6 +12,8 @@ import type { Catalog } from '../catalog';
  */
 export const ptBR: Catalog = {
   // window-share/
+  '松开后贴到空闲边缘': "Solte para encaixar em uma borda livre",
+  '单独拖动扩展屏，松开时贴到空闲边缘。方向键移动，按住 Shift 微调。': "Arraste apenas a tela estendida. Solte para encaixá-la em uma borda livre. Use as setas para mover e segure Shift para ajustar com precisão.",
   'Mac 暂时没有响应，请稍后再共享': "O Mac não responde. Tente compartilhar de novo em instantes.",
   '{0} 的扩展屏': "Tela estendida de {0}",
   '「{0}」提供桌面，「{1}」显示桌面': "{0} fornece a mesa, {1} a exibe",

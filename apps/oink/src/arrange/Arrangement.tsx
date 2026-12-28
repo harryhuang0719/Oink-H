@@ -224,7 +224,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
             // A dragged native screen follows the pointer until the first snapped
             // preview arrives; a preview holds until the committed geometry replaces it.
             const preview = screenPreview?.[s.id];
-            if (d?.moved && d.mode === 'screen' && d.id === s.id && !preview)
+            if (d?.moved && d.mode === 'screen' && d.id === s.id && (s.extension || !preview))
                 continue;
             const r = preview ?? pickRect(s);
             if (first)
@@ -342,7 +342,14 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
             onSelect(s.id, 'toggle');
             return;
         }
-        if (mode === 'move' && !selectedGroup?.has(s.id) && canMoveIndependently(s)) {
+        // Pressing a live panel leaves a previous device-card selection. A
+        // missing or retiring session must never fall through to a rigid drag.
+        const panel = !!s.extension && !grouped;
+        if (mode === 'move' && panel && !canMoveIndependently(s)) {
+            pointerFocus.current = false;
+            return;
+        }
+        if (mode === 'move' && (panel || !selectedGroup?.has(s.id)) && canMoveIndependently(s)) {
             // A plain press on a system-arranged computer's screen selects that screen
             // alone and moves it on its own; snapping is the backend's.
             const wasSelected = !!screenSelection && selectedId === s.id;
@@ -451,7 +458,9 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
                 d.live = live;
                 onScreenMove?.({ type: 'drag', id: d.id, desired: { x: live.x, y: live.y } });
             }
-            if (!screenPreview?.[d.id])
+            // Keep the panel under the pointer while the backend projects its
+            // legal drop edge. Do not steer the pointer with an older reply.
+            if (!screenPreview?.[d.id] || screens.some(s => s.id === d.id && s.extension))
                 springs.jump(d.id, live);
             setActive((a) => (a && a.id === d.id && a.mode === 'screen' ? a : { id: d.id, mode: 'screen', overlap: false }));
             return growing;
@@ -546,7 +555,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
             if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape'].includes(e.key))
                 return;
             const t = e.target as HTMLElement | null;
-            const inScope = !t || t === document.body || (keyScope?.current?.contains(t) ?? false);
+            const inScope = !t || t === document.body || (keyScope?.current ?? root.current)?.contains(t);
             if (!inScope || (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))))
                 return;
             if (t && t.tagName === 'BUTTON')
@@ -565,6 +574,8 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
                 return;
             }
             e.preventDefault();
+            const own = screens.find(m => m.id === selectedId);
+            if (!selectedGroup && own?.extension && (!editingScreen(own) || e.metaKey || e.ctrlKey)) return;
             const rest = others(s.id);
             if (e.metaKey || e.ctrlKey) {
                 const dir = e.key === 'ArrowUp' || e.key === 'ArrowRight' ? 1 : -1;
@@ -584,7 +595,6 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
             const axis = e.key === 'ArrowLeft' || e.key === 'ArrowRight' ? 'x' : 'y';
             const dir = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1;
             const want = dir * settings.step * (e.shiftKey ? 1 : 10);
-            const own = screens.find(m => m.id === selectedId);
             if (own && editingScreen(own)) {
                 // Same preview/commit path as a drag: the backend snaps the native screen.
                 const at = springs.target(own.id) ?? own;
@@ -656,6 +666,9 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
     // solid ring on the screen, dashed bounding rectangle for its computer.
     const selectedScreen = screens.find(m => m.id === selectedId);
     const screenSelection = selectedScreen && editingScreen(selectedScreen) ? selectedScreen : undefined;
+    const movingPanel = active?.mode === 'screen' && selectedScreen?.extension && active.id === selectedId;
+    const landing = movingPanel && screenPreview?.[active.id];
+    const dropRect = landing && projectScreenRect(landing, { zoom, ox, oy }, pixelRatio, paintOrigin);
     const grid = pixelGrid({ zoom, ox, oy }, pixelRatio, paintOrigin);
     const edges = alignEdges(screens.map(s => springs.get(s.id) ?? s));
     const tiles = screens.map((s, i) => {
@@ -723,6 +736,8 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
             </svg>}
           </div>);
         })}
+      {dropRect && <div className="scr-outline scr-outline--destination" aria-hidden
+        style={{ ...paintPosition(dropRect), width: dropRect.w, height: dropRect.h }}/>}
       {/* One line per computer, above its own tiles and below those dragged over them. */}
       {screens.filter((s, i) => screens.findIndex(m => sameComputer(s, m)) === i).map(s => {
             const own = screens.flatMap((m, i) => sameComputer(s, m) ? [{ screen: m, tile: { edges: tiles[i].edges, radii: tiles[i].rc } }] : []);
@@ -732,6 +747,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
       {(grouped ? screens.filter(s => selectedGroup!.has(s.id)).slice(0, 1) : screens.filter((s, i) =>
             (s.groupSize ?? members(s.id).length) > 1
             && screens.findIndex(m => sameComputer(s, m)) === i
+            && !(screenSelection?.extension && sameComputer(s, screenSelection))
             && members(s.id).some(m => m.id === selectedId || selectedGroup?.has(m.id)),
         )).map(s => {
             const r = bounds(members(s.id).map(m => springs.get(m.id) ?? m));
@@ -822,10 +838,12 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
             <span className="arr__arrows">{['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].map(k => <Kbd key={k} k={k} size="sm"/>)}</span>
             <span className="arr__key-label">{tr('移动')}</span>
           </span>
-          <span className="arr__key-sep" aria-hidden>·</span>
-          <span className="arr__key-hint" title={tr('缩放')}>
-            {platform === 'mac' ? <Kbd k="Meta" size="sm"/> : <Kbd size="sm">Ctrl</Kbd>}<span className="arr__key-label">{tr('缩放')}</span>
-          </span>
+          {!screenSelection?.extension && <>
+            <span className="arr__key-sep" aria-hidden>·</span>
+            <span className="arr__key-hint" title={tr('缩放')}>
+              {platform === 'mac' ? <Kbd k="Meta" size="sm"/> : <Kbd size="sm">Ctrl</Kbd>}<span className="arr__key-label">{tr('缩放')}</span>
+            </span>
+          </>}
           <span className="arr__key-sep" aria-hidden>·</span>
           <span className="arr__key-hint" title={tr('微调')}>
             <Kbd k="Shift" size="sm"/><span className="arr__key-label">{tr('微调')}</span>
@@ -834,7 +852,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
       </div>}
       {/* The shortcut row yields to a gesture; Shift (no snapping) is what still applies. */}
       {active && size.h >= 48 && <div className="arr__gesture-hint" aria-hidden>
-        {trNodes('按住 {0} 微调', <Kbd k="Shift" size="sm"/>)}
+        {movingPanel ? tr('松开后贴到空闲边缘') : trNodes('按住 {0} 微调', <Kbd k="Shift" size="sm"/>)}
       </div>}
       {screens.length === 0 && <p className="arr__empty">{tr('没有可共享的屏幕')}</p>}
       <VisuallyHidden aria-live="polite">{announce}</VisuallyHidden>

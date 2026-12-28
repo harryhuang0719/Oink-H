@@ -426,6 +426,31 @@ bool oink_window_restore(uint32_t windowID, int32_t expectedPID, double x, doubl
 
 // ───────────── Virtual display (private CoreGraphics API) ─────────────
 
+// Only the dedicated display holder and standalone probe use this event
+// loop. The main backend already has its own application and menu bar.
+bool oink_display_application_init(void) {
+    @autoreleasepool {
+        if (![NSThread isMainThread]) return false;
+        NSApplication *app = [NSApplication sharedApplication];
+        return app && (app.activationPolicy != NSApplicationActivationPolicyRegular
+            || [app setActivationPolicy:NSApplicationActivationPolicyAccessory]);
+    }
+}
+
+void oink_display_application_run(void) {
+    @autoreleasepool { [NSApp run]; }
+}
+
+void oink_display_application_stop(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp stop:nil];
+        // stop: is observed only after dispatching an NSEvent.
+        NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
+            modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+        [NSApp postEvent:wake atStart:YES];
+    });
+}
+
 @class CGVirtualDisplay;
 @interface CGVirtualDisplayDescriptor : NSObject
 @property (retain, nonatomic) dispatch_queue_t queue;
@@ -511,6 +536,21 @@ uint32_t oink_vdisplay_source_hz(uint32_t fps) {
     return fps > OinkFallbackPanelHz && fps <= 120 ? 121 : fps;
 }
 
+// Refresh this process's Quartz mode cache for a newly-created or resized
+// panel. Reassert only its current origin, never move it from its owner.
+static void publish_modes(CGDirectDisplayID display) {
+    CGRect own = CGDisplayBounds(display);
+    if (!valid_rect(own)) return;
+    CGDisplayConfigRef config = NULL;
+    if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) return;
+    if (CGConfigureDisplayOrigin(config, display, (int32_t)lround(own.origin.x),
+                                 (int32_t)lround(own.origin.y)) != kCGErrorSuccess) {
+        CGCancelDisplayConfiguration(config);
+        return;
+    }
+    CGCompleteDisplayConfiguration(config, kCGConfigureForSession);
+}
+
 @implementation OinkVirtualScreen
 // Idle display sleep turns the extended display off with the Mac's own screens,
 // which ends its capture ("no display or window to capture") and the session,
@@ -545,19 +585,6 @@ uint32_t oink_vdisplay_source_hz(uint32_t fps) {
     }
     settings.modes = modes;
     return settings;
-}
-// Main thread only. Re-commits the display at its current origin, which makes
-// CoreGraphics publish the display's new mode list to this process.
-// Never move a virtual display from the process that owns it: WindowServer then
-// waits on this process's main thread, which is blocked inside the transaction,
-// and a display released in that state stays registered until logout.
-- (void)publishModes {
-    CGRect own = CGDisplayBounds(self.displayID);
-    if (own.size.width <= 0) return;
-    CGDisplayConfigRef config = NULL;
-    if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) return;
-    CGConfigureDisplayOrigin(config, self.displayID, (int32_t)lround(own.origin.x), (int32_t)lround(own.origin.y));
-    CGCompleteDisplayConfiguration(config, kCGConfigureForSession);
 }
 // Main thread only. Select by both logical and backing dimensions.
 - (BOOL)selectWidth:(uint32_t)width height:(uint32_t)height density:(uint32_t)density hz:(uint32_t)hz {
@@ -599,7 +626,7 @@ uint32_t oink_vdisplay_source_hz(uint32_t fps) {
         [NSThread sleepForTimeInterval:0.1];
         __block BOOL selected = NO;
         if (!on_main(2.0, ^{
-            [self publishModes];
+            publish_modes(self.displayID);
             selected = [self matchesWidth:width height:height density:density hz:hz];
             if (!selected && [self selectWidth:width height:height density:density hz:hz])
                 selected = [self matchesWidth:width height:height density:density hz:hz];
@@ -742,6 +769,8 @@ bool oink_vdisplay_keeps_awake(void *handle) {
     return screen && screen.awake != kIOPMNullAssertionID;
 }
 
+static BOOL display_dedicated(CGDirectDisplayID display);
+
 OinkRect oink_vdisplay_bounds(uint32_t displayID) {
     __block OinkRect result = { 0, 0, 0, 0 };
     on_main(2.0, ^{
@@ -750,6 +779,21 @@ OinkRect oink_vdisplay_bounds(uint32_t displayID) {
         result = (OinkRect){ b.origin.x, b.origin.y, b.size.width, b.size.height };
     });
     return result;
+}
+
+// The owner has verified the mode. The host's Quartz cache can still hold
+// the previous bounds AND mode, even after a successful resize. Re-publish
+// once on this transition only, never while merely reading the arrangement.
+bool oink_vdisplay_host_mode(uint32_t displayID, uint32_t width, uint32_t height, bool refresh) {
+    __block BOOL ready = NO;
+    return on_main(2.0, ^{
+        CGRect b = CGDisplayBounds(displayID);
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
+        ready = b.size.width == width && b.size.height == height && mode
+            && CGDisplayModeGetWidth(mode) == width && CGDisplayModeGetHeight(mode) == height;
+        if (mode) CGDisplayModeRelease(mode);
+        if (!ready && refresh && display_dedicated(displayID)) publish_modes(displayID);
+    }) && ready;
 }
 
 #define NOT_DEDICATED @"extended_display_not_dedicated: the extended display is mirrored or overlaps another screen; turn off mirroring for it in System Settings > Displays"

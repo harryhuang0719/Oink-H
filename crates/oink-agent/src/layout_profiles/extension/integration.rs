@@ -190,6 +190,61 @@ fn extension_viewer_can_move_only_its_live_virtual_screen_and_undo_in_session() 
 }
 
 #[test]
+fn extension_snaps_alone_and_saves_its_origin_with_general_system_sync_enabled() {
+    crate::test_watchdog::run(module_path!(), "independent extension with sync", Some(7), async {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let displays = Displays::new();
+        lock(&displays.state).displays[1].key = EXTENDED.into();
+        let owner = start(dirs[0].path(), displays.clone()).await;
+        let viewer = start(dirs[1].path(), Displays::new()).await;
+        let default = query(&viewer).await.active_profile_id.unwrap();
+        common::pair(&owner, &viewer).await;
+        common::profile_handoff(&[&owner, &viewer], &default).await;
+        let key = screen(&owner);
+        enable(&owner, key.device, "sync-on").await;
+        install_fixture(&owner, Some(session(viewer.id(), WindowDirection::Source)));
+        let state = query(&owner).await;
+        let mac = state.devices.iter().find(|d| d.device == key.device).unwrap();
+        assert!(mac.can_edit_screens && mac.sync_system_arrangement);
+        assert_eq!(mac.editable_extension.as_ref(), Some(&key));
+        let before = state.snapshot.as_ref().unwrap();
+        let placement = before.placements.iter().find(|p| p.device == key.device).unwrap();
+        let Request::PreviewSystemArrangement(mut drag) = move_request(&state, key.clone()) else {
+            unreachable!()
+        };
+        // Release in empty space, not exactly at an integer native edge.
+        drag.desired_canvas_origin.x += (drag.desired_canvas_origin.x - placement.origin.x) * 0.25;
+        drag.desired_canvas_origin.y += (drag.desired_canvas_origin.y - placement.origin.y) * 0.25;
+        let preview: PreviewReply = call(&owner, Request::PreviewSystemArrangement(drag)).await;
+        assert_eq!(preview.placements, before.placements);
+        let moved = preview.native.screens.iter().find(|s| s.screen == key).unwrap();
+        assert_ne!(moved.origin, Point::new(100., 0.));
+        assert_eq!(moved.origin.x.abs() + moved.origin.y.abs(), 100.);
+        assert_eq!(
+            preview.native.screens.iter().find(|s| s.screen != key).unwrap().origin,
+            Point::default()
+        );
+        let edit: OperationReply = call(&owner, commit(&state, &preview, "drop-near-edge")).await;
+        let operation = edit.state.operation.unwrap();
+        assert_eq!(operation.status, OperationStatus::Applied, "{operation:?}");
+        assert_eq!(operation.after.unwrap().placements, before.placements);
+        assert_eq!(displays.calls.load(Ordering::SeqCst), 1);
+        install_fixture(&owner, None);
+        assert_eq!(owner.saved_extension_origin(EXTENDED), Some(moved.origin));
+        assert_eq!(owner.saved_extension_origin("main"), None);
+        assert!(
+            query(&owner)
+                .await
+                .devices
+                .iter()
+                .all(|d| d.editable_extension.is_none())
+        );
+        owner.shutdown().await;
+        viewer.shutdown().await;
+    });
+}
+
+#[test]
 fn extension_disconnect_revokes_queued_move_without_touching_physical_screens() {
     crate::test_watchdog::run(module_path!(), "extension disconnect", Some(6), async {
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];

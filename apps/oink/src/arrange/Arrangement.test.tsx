@@ -149,13 +149,45 @@ describe('physical and extended displays on one canvas', () => {
         type: 'end', id: extended.id, cancelled: false, label: 'Move Extended display · Studio', compact: false,
       });
     }
-    fireEvent.keyDown(document.body, {key: 'ArrowDown', shiftKey: true});
-    expect(input.onScreenMove.mock.calls.at(-2)?.[0]).toMatchObject({type: 'drag', id: extended.id});
+    fireEvent.keyDown(tile, {key: 'ArrowDown', shiftKey: true});
+    expect(input.onScreenMove.mock.calls.at(-2)?.[0]).toMatchObject({type: 'drag', id: extended.id, desired: { x: 1000, y: 10 }});
     expect(input.onScreenMove.mock.calls.at(-1)?.[0]).toMatchObject({type: 'end', id: extended.id, cancelled: false});
     expect(input.onScreenMove.mock.calls.every(([move]) => move.id === extended.id)).toBe(true);
     expect(input.onScreensChange).not.toHaveBeenCalled();
     fireEvent.doubleClick(tile);
     expect(input.onSelect).toHaveBeenLastCalledWith(extended.id, 'device');
+  });
+
+  it('drops only the panel after a device-card selection and never resizes the Mac with its shortcuts', () => {
+    const input = props();
+    const { container, rerender } = render(<Arrangement {...input} selectedId={source.id}
+      selectedGroup={new Set([source.id, extended.id])}/>);
+    const panel = container.querySelector('[data-screen-kind="extension"]')!;
+    start(panel);
+    expect(input.onSelect).toHaveBeenCalledWith(extended.id);
+    rerender(<Arrangement {...input} screenPreview={{ [extended.id]: { x: 0, y: -600, w: 1000, h: 600 } }}/>);
+    const landing = container.querySelector<HTMLElement>('.scr-outline--destination')!;
+    expect(landing.getAttribute('aria-hidden')).toBe('true');
+    expect(landing.style.top).not.toBe((panel as HTMLElement).style.top);
+    expect(container.querySelector('.scr__group-border')).toBeNull();
+    fireEvent.pointerUp(panel);
+    expect(input.onScreenMove.mock.lastCall?.[0]).toMatchObject({ type: 'end', id: extended.id, cancelled: false });
+    expect(container.querySelector('.scr-outline--destination')).toBeNull();
+    expect(container.querySelector('.arr__keys')?.textContent).not.toContain('Resize');
+    fireEvent.keyDown(document.body, { key: 'ArrowRight', metaKey: true });
+    expect(input.onScreensChange).not.toHaveBeenCalled();
+  });
+
+  it('does not move the whole computer while waiting for an extension grant', () => {
+    const input = props();
+    const { container } = render(<Arrangement {...input} screenEditable={() => false}/>);
+    const panel = container.querySelector('[data-screen-kind="extension"]')!;
+    start(panel);
+    fireEvent.pointerUp(panel);
+    fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+    expect(input.onScreensChange).not.toHaveBeenCalled();
+    expect(input.onScreenMove).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-active]')).toBeNull();
   });
 
   it('keeps the ordinary computer rigid when its physical screen is dragged', () => {

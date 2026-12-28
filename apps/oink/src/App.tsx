@@ -400,7 +400,7 @@ export function App() {
             && d.editable_extension?.device === screen.device && !!screen.displayKey
             && d.editable_extension?.display === screen.displayKey);
     };
-    const independent = (s: Screen) => extensionOnly(s) || !!profiles?.devices.some(d => d.device === s.device
+    const independent = (s: Screen) => s.extension ? extensionOnly(s) : !!profiles?.devices.some(d => d.device === s.device
         && d.can_edit_screens && effectiveSystemSync(d.sync_system_arrangement, d.availability === 'ready' && !s.offline));
     /** Compaction changes only placements. A native drag reuses its final normal
      * preview token, so the drag and whole-computer translation commit together. */
@@ -757,7 +757,9 @@ export function App() {
           </div>
         </>}>
         {remotePaused ? <div className="disp"><div className="disp__canvas"><StartupPanel raw="rdp"/></div></div> : <div className="disp" data-hidden={navMode === 'settings' ? '' : undefined} aria-hidden={navMode === 'settings' || undefined} inert={navMode === 'settings'}>
-          <VisuallyHidden id={hint}>{tr('方向键移动位置；Command 或 Ctrl 加方向键缩放；Shift 微调按键、拖动或缩放时按住可关闭吸附；Esc 取消选中')}</VisuallyHidden>
+          <VisuallyHidden id={hint}>{!selectedGroup && visible.some(s => s.id === selected && s.extension)
+            ? tr('单独拖动扩展屏，松开时贴到空闲边缘。方向键移动，按住 Shift 微调。')
+            : tr('方向键移动位置；Command 或 Ctrl 加方向键缩放；Shift 微调按键、拖动或缩放时按住可关闭吸附；Esc 取消选中')}</VisuallyHidden>
           <div className="disp__canvas" ref={canvas} aria-busy={savingLayout}>
             <div className="canvas-tools" role="toolbar" aria-label={tr('排列操作')}>
               <ProfileTools state={profiles} busy={savingLayout} onLoad={p => { void loadProfile(p); }} onCreate={() => setCreateOpen(true)} onManage={manageProfiles}/>

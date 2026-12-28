@@ -48,7 +48,7 @@ export interface DeviceArrangementState {
   native_token: Token | null;
   availability: 'ready' | 'offline' | 'unsupported' | 'unavailable';
   can_edit_screens: boolean;
-  /** Allows only this session's virtual output when general editing is off. */
+  /** The active panel always moves alone. When sync is off, it is the only editable output. */
   editable_extension?: ScreenKey | null;
 }
 /** Offline desktops always edit as rigid units, regardless of the retained setting. */

@@ -92,6 +92,75 @@ impl NativeConfiguration {
         self.displays.iter().filter(|d| d.mirror_of.is_none())
     }
 
+    /// WindowServer may insert a new panel *between* two physical screens.
+    /// Plan against their pre-attachment origins, but commit against the live
+    /// inventory. Otherwise the virtual screen becomes their only bridge.
+    pub fn extension_origins(
+        &self,
+        before: &Self,
+        key: &str,
+        desired: Point,
+        excluded: &[Rect],
+    ) -> Result<Vec<NativeOrigin>, ArrangementError> {
+        if self
+            .displays
+            .iter()
+            .chain(&before.displays)
+            .any(|d| d.mirror_of.is_some())
+        {
+            return Err(ArrangementError::Invalid);
+        }
+        let moving = self
+            .displays
+            .iter()
+            .position(|d| d.key == key && !d.primary)
+            .ok_or(ArrangementError::Changed)?;
+        let added = !before.displays.iter().any(|d| d.key == key);
+        if self.displays.len() != before.displays.len() + usize::from(added) {
+            return Err(ArrangementError::Changed);
+        }
+        let mut rectangles = Vec::with_capacity(self.displays.len());
+        let mut shifted = false;
+        let mut inserted = false;
+        for (i, live) in self.displays.iter().enumerate() {
+            if i == moving {
+                rectangles.push(live.bounds);
+                continue;
+            }
+            let old = before
+                .displays
+                .iter()
+                .find(|d| d.key == live.key)
+                .ok_or(ArrangementError::Changed)?;
+            if old.primary != live.primary
+                || old.mode != live.mode
+                || old.bounds.w != live.bounds.w
+                || old.bounds.h != live.bounds.h
+            {
+                return Err(ArrangementError::Changed);
+            }
+            shifted |= live.bounds != old.bounds;
+            inserted |= overlaps(self.displays[moving].bounds, old.bounds);
+            rectangles.push(old.bounds);
+        }
+        // Do not roll back an unrelated concurrent arrangement. Repair a shift
+        // only if the panel actually took space occupied by the earlier desktop.
+        if shifted && !inserted {
+            return Err(ArrangementError::Changed);
+        }
+        let point = snap_avoiding(&rectangles, moving, desired, excluded)?;
+        Ok(self
+            .displays
+            .iter()
+            .zip(rectangles)
+            .enumerate()
+            .map(|(i, (d, r))| NativeOrigin {
+                key: d.key.clone(),
+                origin: if i == moving { point } else { Point::new(r.x, r.y) },
+            })
+            .collect())
+    }
+
     /// Validate a complete origin-only edit without changing modes, primary or
     /// mirror membership. The real writer re-reads this baseline before apply.
     pub fn with_origins(&self, origins: &[NativeOrigin]) -> Result<Self, ArrangementError> {
@@ -318,6 +387,74 @@ mod tests {
         assert_eq!(next.displays[1], config.displays[1]);
         assert_eq!(next.displays[2].mode, "mode-c");
         assert!(config.with_origins(&[]).is_err());
+    }
+
+    #[test]
+    fn an_inserted_panel_is_not_allowed_to_be_the_only_bridge_to_a_portrait_monitor() {
+        let screen = |key: &str, bounds| NativeDisplay {
+            key: key.into(),
+            bounds,
+            primary: key == "main",
+            mirror_of: None,
+            mode: key.into(),
+        };
+        let physical = NativeConfiguration {
+            displays: vec![
+                screen("main", Rect::new(0., 0., 1728., 1117.)),
+                screen("top", Rect::new(-192., -1080., 1920., 1080.)),
+                screen("vertical", Rect::new(1728., -803., 1080., 1920.)),
+            ],
+        };
+        let mut observed = physical.clone();
+        observed.displays[2].bounds.x = 3648.;
+        let panel = Rect::new(1728., 212., 1920., 1200.);
+        observed.displays.push(screen("extra", panel));
+        observed.canonicalize();
+        let peer = Rect::new(-1668., 0., 1668., 1042.);
+        let place = |live: &NativeConfiguration, p| {
+            let origins = live.extension_origins(&physical, "extra", p, &[peer]).unwrap();
+            let next = live.with_origins(&origins).unwrap();
+            assert!(physical.displays.iter().all(|d| next.displays.contains(d)));
+            let actual = next.sources().find(|d| d.key == "extra").unwrap().bounds;
+            assert!(!overlaps(actual, peer));
+            actual
+        };
+        let opened = place(&observed, Point::new(panel.x, panel.y));
+        assert!(physical.sources().any(|d| shares_edge(opened, d.bounds)));
+        assert!(!physical.sources().any(|d| overlaps(opened, d.bounds)));
+        for p in [
+            Point::new(-2112., -1200.),
+            Point::new(0., 1117.),
+            Point::new(-192., -2280.),
+            Point::new(2808., -803.),
+        ] {
+            let rect = place(&observed, p);
+            assert_eq!((rect.x, rect.y), (p.x, p.y));
+        }
+        let mut changed = observed.clone();
+        changed
+            .displays
+            .iter_mut()
+            .find(|d| d.key == "top")
+            .unwrap()
+            .mode
+            .push('2');
+        assert_eq!(
+            changed.extension_origins(&physical, "extra", Point::default(), &[]),
+            Err(ArrangementError::Changed)
+        );
+        changed = observed.clone();
+        changed.displays.iter_mut().find(|d| d.key == "extra").unwrap().bounds.x = 4728.;
+        assert_eq!(
+            changed.extension_origins(&physical, "extra", Point::default(), &[]),
+            Err(ArrangementError::Changed)
+        );
+        changed = observed.clone();
+        changed.displays.retain(|d| d.key != "vertical");
+        assert_eq!(
+            changed.extension_origins(&physical, "extra", Point::default(), &[]),
+            Err(ArrangementError::Changed)
+        );
     }
 
     #[test]

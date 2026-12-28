@@ -164,6 +164,7 @@ mod platform {
             error: *mut *mut c_char,
         ) -> u32;
         fn oink_vdisplay_bounds(display: u32) -> NativeRect;
+        fn oink_vdisplay_host_mode(display: u32, width: u32, height: u32, refresh: bool) -> bool;
         fn oink_vdisplay_refresh_rate(handle: *mut c_void) -> u32;
         fn oink_vdisplay_keeps_awake(handle: *mut c_void) -> bool;
         fn oink_vdisplay_destroy(handle: *mut c_void);
@@ -549,15 +550,18 @@ mod platform {
 
         fn wait_for_mode(&self, (width, height): (u32, u32)) -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(1);
+            let mut publish = true;
             loop {
-                if self
-                    .bounds()
-                    .is_some_and(|rect| rect.width == f64::from(width) && rect.height == f64::from(height))
-                {
-                    return Ok(());
+                let bounds = self.bounds();
+                if bounds.is_some() {
+                    // SAFETY: A live owner and its verified resize dimensions.
+                    if unsafe { oink_vdisplay_host_mode(self.id, width, height, publish) } {
+                        return Ok(());
+                    }
+                    publish = false;
                 }
                 if Instant::now() >= deadline {
-                    bail!("extended_display_busy: the host did not observe the new display mode");
+                    bail!("extended_display_busy: the host did not observe {width}x{height}, last bounds: {bounds:?}");
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }

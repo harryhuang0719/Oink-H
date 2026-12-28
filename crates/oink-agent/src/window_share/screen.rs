@@ -77,6 +77,11 @@ impl ExtendedScreen {
         // Keep the default Quartz origin out of the shared layout until
         // the dedicated display has a collision-free position.
         let _observation = lock(&node.inner.profiles.native.observation_gate);
+        let desktop = node
+            .inner
+            .display_backend
+            .as_ref()
+            .and_then(|backend| backend.native_configuration().ok());
         let display = VirtualDisplay::create(display_serial(peer), points).map_err(|e| e.to_string())?;
         let mut screen = Self {
             placement: Placement::default(),
@@ -95,7 +100,7 @@ impl ExtendedScreen {
                 DEFAULT_VIDEO_FPS,
             ),
         };
-        let bounds = screen.place(node, None)?;
+        let bounds = screen.place(node, desktop.as_ref(), None)?;
         Ok((screen, bounds))
     }
 
@@ -105,10 +110,15 @@ impl ExtendedScreen {
             .ok_or_else(|| "The extended display has no position".to_string())
     }
 
-    fn place(&mut self, node: &Node, before: Option<WindowRect>) -> Result<WindowRect, String> {
+    fn place(
+        &mut self,
+        node: &Node,
+        desktop: Option<&oink_display::arrangement::NativeConfiguration>,
+        before: Option<WindowRect>,
+    ) -> Result<WindowRect, String> {
         self.verify_binding()?;
         let current = self.bounds()?;
-        self.placement.arrange(node, &self.key, before, current);
+        self.placement.arrange(node, &self.key, desktop, before, current);
         self.verify_binding()?;
         // Never feed predicted coordinates to the video or input paths.
         self.bounds()
@@ -142,12 +152,17 @@ impl ExtendedScreen {
     ) -> Result<(WindowRect, u32), String> {
         self.verify_binding()?;
         let before = self.bounds()?;
+        let desktop = node
+            .inner
+            .display_backend
+            .as_ref()
+            .and_then(|backend| backend.native_configuration().ok());
         let actual = self
             .display
             .resize_with_refresh(mode.points, mode.density, hz)
             .map_err(|e| e.to_string())?;
-        let rect = if self.requested.0.points != mode.points && active() {
-            self.place(node, Some(before))?
+        let rect = if active() {
+            self.place(node, desktop.as_ref(), Some(before))?
         } else {
             self.verify_binding()?;
             self.bounds()?

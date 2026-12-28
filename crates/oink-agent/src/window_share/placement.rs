@@ -3,7 +3,7 @@
 //! observer gets a chance to translate a whole computer.
 use crate::node::Node;
 use oink_display::{
-    arrangement::{NativeConfiguration, NativeOrigin, snap_avoiding},
+    arrangement::{NativeConfiguration, NativeOrigin},
     layout::Layout,
 };
 use oink_foundation::{DeviceId, Point, Rect, window_share::WindowRect};
@@ -26,13 +26,24 @@ impl Placement {
         {
             return preferred;
         }
-        origin(current)
+        origin(before.unwrap_or(current))
     }
 
     /// Called under the platform observation gate, on the blocking worker.
     /// No valid plan (including a mirrored or stale display) means no OS edit.
-    pub(super) fn arrange(&mut self, node: &Node, key: &str, before: Option<WindowRect>, current: WindowRect) {
-        let desired = self.desired(before, current);
+    pub(super) fn arrange(
+        &mut self,
+        node: &Node,
+        key: &str,
+        desktop: Option<&NativeConfiguration>,
+        before: Option<WindowRect>,
+        current: WindowRect,
+    ) {
+        let desired = if before.is_none() {
+            node.saved_extension_origin(key).unwrap_or_else(|| origin(current))
+        } else {
+            self.desired(before, current)
+        };
         self.adjusted = None;
         let Some(backend) = node.inner.display_backend.as_ref() else {
             return;
@@ -47,13 +58,17 @@ impl Placement {
             return;
         }
         let (layout, _, _) = node.layout();
-        let Some(origins) = plan(&layout, node.id(), &native, key, desired) else {
+        let Some(origins) = plan(&layout, node.id(), desktop.unwrap_or(&native), &native, key, desired) else {
             return;
         };
         let Some(next) = origins.iter().find(|o| o.key == key).map(|o| o.origin) else {
             return;
         };
-        if next != origin(current) {
+        if native
+            .sources()
+            .zip(&origins)
+            .any(|(display, position)| position.origin != Point::new(display.bounds.x, display.bounds.y))
+        {
             // The backend revalidates the snapshot and writes in another
             // process. Moving it from its owning Quartz process can deadlock.
             if let Err(error) = backend.apply_native_origins(&native, &origins) {
@@ -71,14 +86,11 @@ impl Placement {
 fn plan(
     layout: &Layout,
     local: DeviceId,
+    before: &NativeConfiguration,
     native: &NativeConfiguration,
     key: &str,
     desired: Point,
 ) -> Option<Vec<NativeOrigin>> {
-    if native.displays.iter().any(|d| d.mirror_of.is_some()) {
-        return None;
-    }
-    let moving = native.displays.iter().position(|d| d.key == key && !d.primary)?;
     let (offset, scale) = layout.device_transform(local)?;
     if !scale.is_finite() || scale <= 0. {
         return None;
@@ -97,22 +109,7 @@ fn plan(
             )
         })
         .collect();
-    let bounds: Vec<_> = native.sources().map(|d| d.bounds).collect();
-    let next = snap_avoiding(&bounds, moving, desired, &occupied).ok()?;
-    let origins = native
-        .sources()
-        .enumerate()
-        .map(|(i, d)| NativeOrigin {
-            key: d.key.clone(),
-            origin: if i == moving {
-                next
-            } else {
-                Point::new(d.bounds.x, d.bounds.y)
-            },
-        })
-        .collect::<Vec<_>>();
-    native.with_origins(&origins).ok()?;
-    Some(origins)
+    native.extension_origins(before, key, desired, &occupied).ok()
 }
 
 #[cfg(test)]
@@ -186,7 +183,7 @@ mod tests {
 
     fn proposed(layout: &Layout, rect: Rect, desired: Point) -> Rect {
         let native = native(rect);
-        let Some(origins) = plan(layout, MAC, &native, "extension", desired) else {
+        let Some(origins) = plan(layout, MAC, &native, &native, "extension", desired) else {
             return rect;
         };
         let next = native.with_origins(&origins).unwrap();
@@ -286,9 +283,9 @@ mod tests {
         let layout = desktop();
         let mut config = native(WINDOWED);
         for key in ["absent", "main"] {
-            assert!(plan(&layout, MAC, &config, key, Point::default()).is_none());
+            assert!(plan(&layout, MAC, &config, &config, key, Point::default()).is_none());
         }
         config.displays[1].mirror_of = Some("main".into());
-        assert!(plan(&layout, MAC, &config, "extension", Point::default()).is_none());
+        assert!(plan(&layout, MAC, &config, &config, "extension", Point::default()).is_none());
     }
 }

@@ -429,7 +429,8 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 
 
 .arr { position: absolute; inset: 0; overflow: hidden; user-select: none; -webkit-user-select: none; touch-action: none; }
-.arr[data-interacting="move"], .arr[data-interacting="move"] * { cursor: grabbing !important; }
+.arr:is([data-interacting="move"], [data-interacting="screen"]),
+.arr:is([data-interacting="move"], [data-interacting="screen"]) * { cursor: grabbing !important; }
 .arr__keys {
   position: absolute; top: 10px; left: 12px; height: 28px;
   container: arrangement-keys / inline-size;
@@ -691,6 +692,8 @@ body:has(.oink-app[data-view="main"]) { background: transparent; }
 /* A member of a multi-computer group: dashed accent just inside its own edge, so it
    never meets the group's solid ring or a neighbouring member's outline. */
 .scr-outline { position: absolute; top: 0; left: 0; z-index: 4; pointer-events: none; border-radius: calc(12px * var(--ok-rk)); corner-shape: var(--ok-corner); --ok-shape: var(--ok-corner); outline: 1.5px dashed var(--ok-accent); outline-offset: -4px; }
+.scr-outline--destination { z-index: 2; background: var(--ok-accent-soft); }
+.scr[data-screen-kind="extension"][data-active="screen"] { opacity: .8; }
 
 .lpm {
   box-sizing: border-box; display: flex; flex-direction: column; gap: 2px;

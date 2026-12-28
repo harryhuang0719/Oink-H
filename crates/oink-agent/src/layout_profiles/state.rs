@@ -274,15 +274,20 @@ impl Node {
         model::validate_snapshot(&snapshot)?;
         if let Some(binding) = self.active_extension(self.id().into())
             && let Some(device) = devices.iter_mut().find(|d| d.device == binding.screen.device)
-            && !device.sync_system_arrangement
             && device.availability == Availability::Ready
             && let Some(desktop) = snapshot.native.iter_mut().find(|n| n.device == device.device)
             && desktop.primary != binding.screen
             && desktop.screens.iter().any(|s| s.screen == binding.screen)
-            && let Some(token) = binding.token(self.id().into(), &desktop.token)
         {
-            desktop.token = token;
-            device.editable_extension = Some(binding.screen);
+            // Always identify the live extension so a missed drop snaps just
+            // that panel, never the whole computer. Scope the token only when
+            // this session is the sole reason a native edit is permitted.
+            if device.sync_system_arrangement {
+                device.editable_extension = Some(binding.screen);
+            } else if let Some(token) = binding.token(self.id().into(), &desktop.token) {
+                desktop.token = token;
+                device.editable_extension = Some(binding.screen);
+            }
         }
         Ok(Observation {
             layout_version: applied.version.clone(),

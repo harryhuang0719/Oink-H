@@ -7,6 +7,8 @@ import type { Message } from '../catalog';
  */
 export const en = {
   // window-share/
+  '松开后贴到空闲边缘': "Release to snap to a free edge",
+  '单独拖动扩展屏，松开时贴到空闲边缘。方向键移动，按住 Shift 微调。': "Drag the extended display on its own. Release to snap to a free edge. Use the arrow keys to move it and hold Shift for smaller steps.",
   'Mac 暂时没有响应，请稍后再共享': "The Mac is not responding right now. Try sharing again in a moment.",
   '{0} 的扩展屏': "{0}'s extended display",
   '「{0}」提供桌面，「{1}」显示桌面': "{0} provides the desktop, {1} displays it",

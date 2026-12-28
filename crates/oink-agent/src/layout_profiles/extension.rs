@@ -66,6 +66,25 @@ impl Binding {
 }
 
 impl Node {
+    /// Manual drags and undo/redo already autosave the source's native origin.
+    /// This is only a preferred location, never a saved permission or a layout
+    /// to replay over the current physical screens after a reconnect.
+    pub(crate) fn saved_extension_origin(&self, key: &str) -> Option<oink_foundation::Point> {
+        let group = self.group_id()?;
+        let local = self.id();
+        let data = crate::node::lock(&self.inner.profiles.data);
+        let catalog = data
+            .catalog
+            .as_ref()
+            .filter(|c| c.group.0 == group && data.pending_layout.is_none())?;
+        let desktop = catalog.active().content.native.iter().find(|n| n.device.0 == local)?;
+        desktop
+            .screens
+            .iter()
+            .find(|s| s.screen.display == key && s.screen != desktop.primary)
+            .map(|s| s.origin)
+    }
+
     /// Project onto the display that is actually being captured on this Mac.
     /// Other virtual displays must never acquire a preview or an edit grant.
     pub(crate) fn projected_extension(&self) -> Option<String> {

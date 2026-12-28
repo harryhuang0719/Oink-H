@@ -654,8 +654,8 @@ impl Node {
     fn preview_arrangement(&self, v: PreviewRequest, state: &LayoutProfilesState) -> Result<PreviewReply> {
         check(&v.expected_token, &state.token)?;
         let device = state.devices.iter().find(|d| d.device == v.device).ok_or_else(stale)?;
-        let scoped = device.editable_extension.as_ref() == Some(&v.moved_screen);
-        if !device.can_edit_screens && !scoped {
+        let extension = device.editable_extension.as_ref() == Some(&v.moved_screen);
+        if !device.can_edit_screens && !extension {
             return Err(ProfileError::new(
                 if device.availability == Availability::Offline {
                     ErrorCode::OwnerOffline
@@ -690,9 +690,8 @@ impl Node {
             .iter()
             .position(|s| s.screen == v.moved_screen)
             .ok_or_else(stale)?;
-        if scoped {
-            // Never translate the entire computer to satisfy a constrained
-            // extension drag. Only snap this one screen against fixed peers.
+        if extension {
+            // A live extension moves alone, even with general system sync on.
             let origin = model::snap_extension(&current, original_native, moved_index, &p, desired)?;
             current.native[native_index].screens[moved_index].origin = origin;
         } else {

@@ -2,6 +2,8 @@
 //! Usage: cargo run -p oink-video --features test-support --example rtc_probe -- file.h264
 //! `rtc_probe --display-only` exercises creation and removal without capture,
 //! a network listener, screen permissions or any application window moves.
+//! Add `--move` to verify independent placement and physical origins through
+//! Quartz while the display changes modes. This changes the real desktop.
 //! Or create an extended display (optionally moving one window onto it) and stream it:
 //! rtc_probe --display [--window-id 123] [--size 1600x900]
 //! `POST resize?w=W&h=H&scale=S&hz=120` then behaves like a viewer reporting its size.
@@ -17,13 +19,9 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn main() -> anyhow::Result<()> {
-    if let Some(code) = oink_video::capture::run_display_owner() {
-        return if code == std::process::ExitCode::SUCCESS {
-            Ok(())
-        } else {
-            anyhow::bail!("display owner stopped")
-        };
+fn main() -> std::process::ExitCode {
+    if let Some(code) = oink_video::capture::run_display_owner().or_else(oink_display::run_macos_arrangement_helper) {
+        return code;
     }
     let run = || {
         tokio::runtime::Builder::new_multi_thread()
@@ -32,11 +30,16 @@ fn main() -> anyhow::Result<()> {
             .build()?
             .block_on(probe::run())
     };
-    match std::env::args().nth(1).as_deref() {
+    let result = match std::env::args().nth(1).as_deref() {
         Some("--display-only") => appkit_host::run(probe::display_only),
         Some("--display") => appkit_host::run(run),
         _ => run(),
+    };
+    if let Err(error) = result {
+        eprintln!("Error: {error:#}");
+        return std::process::ExitCode::FAILURE;
     }
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(target_os = "macos")]
@@ -62,6 +65,19 @@ mod probe {
     const MAX_FIXTURE_BYTES: u64 = 32 * 1024 * 1024;
 
     pub fn display_only() -> Result<()> {
+        let positioning = if std::env::args().nth(2).as_deref() == Some("--move") {
+            let backend = oink_display::platform_backend()?;
+            let before = backend.native_configuration()?;
+            // Use the same reconfiguration subscription as the real host so
+            // Quartz refreshes this process after the writer helper commits.
+            let (changed, updates) = std::sync::mpsc::channel();
+            backend.watch(Arc::new(move || {
+                let _ = changed.send(());
+            }))?;
+            Some((backend, before, updates))
+        } else {
+            None
+        };
         let display = capture::VirtualDisplay::create(0x0b0e, DEFAULT_SCREEN_POINTS)?;
         let id = display.id();
         let rect = display.bounds().context("extended display has no bounds")?;
@@ -72,8 +88,98 @@ mod probe {
         );
         ensure!(capture::is_extended_display(id), "not a dedicated extended display");
         println!("dedicated virtual display {id}, {width}×{height} points; no capture");
+        let place = |above: bool| -> Result<()> {
+            let Some((backend, before, updates)) = positioning.as_ref() else {
+                return Ok(());
+            };
+            let key = oink_display::macos_display_key(id).context("missing virtual display key")?;
+            let live = backend
+                .native_configuration()
+                .context("reading the newly attached desktop before placement")?;
+            let panel = live.sources().find(|d| d.key == key).context("missing panel")?;
+            let anchor = before
+                .sources()
+                .min_by(|a, b| {
+                    if above {
+                        a.bounds.y.total_cmp(&b.bounds.y)
+                    } else {
+                        b.bounds.right().total_cmp(&a.bounds.right())
+                    }
+                })
+                .context("no physical display")?
+                .bounds;
+            let desired = if above {
+                oink_foundation::Point::new(anchor.x, anchor.y - panel.bounds.h)
+            } else {
+                oink_foundation::Point::new(anchor.right(), anchor.y)
+            };
+            let geometry = |config: &oink_display::arrangement::NativeConfiguration| {
+                config
+                    .sources()
+                    .map(|d| (d.key == key, d.bounds, d.mode.clone()))
+                    .collect::<Vec<_>>()
+            };
+            let origins = live.extension_origins(before, &key, desired, &[]).with_context(|| {
+                format!(
+                    "placement rejected: before={:?}, attached={:?}",
+                    geometry(before),
+                    geometry(&live)
+                )
+            })?;
+            let started = Instant::now();
+            let after = backend.apply_native_origins(&live, &origins).with_context(|| {
+                format!(
+                    "Quartz move failed after {:?}: attached={:?}, target={:?}, observed={:?}",
+                    started.elapsed(),
+                    geometry(&live),
+                    origins.iter().map(|o| o.origin).collect::<Vec<_>>(),
+                    backend.native_configuration().as_ref().map(geometry)
+                )
+            })?;
+            ensure!(
+                before.displays.iter().all(|d| after.displays.contains(d)),
+                "physical monitor moved"
+            );
+            let bounds = display.bounds().context("missing virtual bounds")?;
+            ensure!(
+                bounds.x == desired.x && bounds.y == desired.y,
+                "unexpected destination: {bounds:?}"
+            );
+            updates
+                .recv_timeout(Duration::from_secs(3))
+                .context("display observer missed a move")?;
+            ensure!(
+                backend.native_configuration()? == after,
+                "layout changed after callback"
+            );
+            println!(
+                "only the virtual display at ({}, {}); physical origins verified after {:?}",
+                bounds.x,
+                bounds.y,
+                started.elapsed()
+            );
+            Ok(())
+        };
+        place(true)?;
         for points in [(1600, 1000), DEFAULT_SCREEN_POINTS] {
-            let hz = display.resize_with_refresh(points, 1, DEFAULT_VIDEO_FPS)?;
+            let hz = display
+                .resize_with_refresh(points, 1, DEFAULT_VIDEO_FPS)
+                .with_context(|| {
+                    let mode = positioning.as_ref().and_then(|(backend, _, _)| {
+                        let key = oink_display::macos_display_key(id)?;
+                        backend
+                            .native_configuration()
+                            .ok()?
+                            .displays
+                            .into_iter()
+                            .find(|d| d.key == key)
+                            .map(|d| (d.mode, d.bounds))
+                    });
+                    format!(
+                        "resizing to {points:?}, host mode={mode:?}, dedicated={}",
+                        capture::is_extended_display(id)
+                    )
+                })?;
             let bounds = display.bounds().context("lost the extended display during resize")?;
             ensure!(
                 bounds.width == f64::from(points.0) && bounds.height == f64::from(points.1),
@@ -81,6 +187,7 @@ mod probe {
             );
             ensure!(capture::is_extended_display(id), "lost display isolation during resize");
             println!("reconfigured {id}: {}×{}, {hz} Hz", points.0, points.1);
+            place(points == DEFAULT_SCREEN_POINTS)?;
         }
         drop(display);
         #[link(name = "CoreGraphics", kind = "framework")]
@@ -104,6 +211,12 @@ mod probe {
             !capture::is_extended_display(id),
             "removed display is still eligible for capture"
         );
+        if let Some((backend, before, _)) = positioning {
+            ensure!(
+                before == backend.native_configuration()?,
+                "the physical configuration changed after removal"
+            );
+        }
         println!("virtual display {id} removed");
         Ok(())
     }

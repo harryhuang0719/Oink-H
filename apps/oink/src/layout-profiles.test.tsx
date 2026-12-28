@@ -331,6 +331,42 @@ describe('a system-arranged computer on the canvas', () => {
     expect(h.fixture.state().snapshot!.native.find(n => n.device === A)!.screens.find(s => s.screen.display === 'side')!.origin).toEqual({ x: 1200, y: 0 });
   });
 
+  it('drops an extension in free space without translating or compacting its host, then replays the native origin', async () => {
+    const owners = devices(true);
+    owners[0].editable_extension = { device: A, display: 'side' };
+    const h = backend.harness = profileHarness({ snapshot: layoutProfilesFixtureSnapshot(), devices: owners });
+    agent.adopt('layout', h.fixture.layout());
+    const original = h.fixture.transport.call;
+    h.fixture.transport.call = (async request => request.method === 'window_share_sessions'
+      ? [{ id: 'live', peer: B, direction: 'source', display: true, state: 'ready', source_display_key: 'side',
+          geometry: { rect: { width: 800, height: 600 } } }]
+      : original(request)) as typeof original;
+    const before = clone(h.fixture.state().snapshot!);
+    const { container } = render(<App/>);
+    const tile = await waitFor(() => {
+      const panel = container.querySelector<HTMLElement>('[data-screen-kind="extension"]');
+      if (!panel) throw new Error('Waiting for the virtual screen');
+      return panel;
+    });
+    const zoom = cameraStore.get()!.zoom;
+    fireEvent.pointerDown(tile, { button: 0, clientX: 600, clientY: 300 });
+    fireEvent.pointerMove(tile, { clientX: 600 - 1.2 * 4096 * zoom, clientY: 300 + .93 * 4096 * zoom });
+    await act(async () => { fireEvent.pointerUp(tile); });
+    await h.settle();
+    const changed = h.fixture.state().snapshot!;
+    const display = (snapshot: ArrangementSnapshot) => snapshot.native.find(n => n.device === A)!.screens;
+    expect(changed.placements).toEqual(before.placements);
+    expect(display(changed)[0]).toEqual(display(before)[0]);
+    expect(display(changed)[1].origin).toEqual({ x: 0, y: 800 });
+    expect(h.of('commit_arrangement')).toHaveLength(1);
+    await act(async () => { fireEvent.click(button('Undo')); });
+    await h.settle();
+    expect(display(h.fixture.state().snapshot!)).toEqual(display(before));
+    await act(async () => { fireEvent.click(button('Redo')); });
+    await h.settle();
+    expect(display(h.fixture.state().snapshot!)).toEqual(display(changed));
+  });
+
   it('ends the preview when the dragged device leaves and targets the next screen', async () => {
     const owners = devices(true);
     const peer = owners.find(d => d.device === B)!;
