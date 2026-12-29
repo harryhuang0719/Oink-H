@@ -3,7 +3,7 @@ use crate::cursor::{CHANNEL_LABEL, CursorBitmap, CursorMessage, CursorSample};
 use crate::receiver::CURSOR_SDP_HINT;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use oink_foundation::window_share::{
-    CapturedPoint, DisplayPace, EncoderSample, MAX_SDP_BYTES, MAX_VIDEO_FPS, WindowGeometry,
+    CaptureSample, CapturedPoint, DisplayPace, EncoderSample, MAX_SDP_BYTES, MAX_VIDEO_FPS, WindowGeometry,
 };
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::interceptor::{Attribute, Interceptor, PacerBuilder, Packet, Registry, Slot, StreamInfo, TaggedPacket};
@@ -1699,6 +1699,7 @@ impl FrameQueue {
     fn change_revision(&self, state: &mut Frames, revision: u64) {
         self.invalidate(state);
         state.markers.invalidate();
+        self.sent_revision.store(0, Ordering::Release);
         state.rates.revision = revision;
         state.rates.clear_measurements();
     }
@@ -1765,6 +1766,45 @@ fn rate(previous: u64, current: u64, elapsed: Duration) -> f64 {
         return 0.0;
     }
     current.saturating_sub(previous) as f64 / seconds
+}
+
+/// Arrival, submission and completion can straddle a snapshot. Count each
+/// stage independently: even a fresh submission can precede this window's
+/// first arrival. Only the timing observations are subsets of fresh arrivals.
+fn capture_sample(
+    a: &capture::CaptureCounters,
+    b: &capture::CaptureCounters,
+    elapsed: Duration,
+) -> Option<CaptureSample> {
+    if elapsed.is_zero() || a.panel_hz != b.panel_hz {
+        return None;
+    }
+    let fresh = b.screen_frames.checked_sub(a.screen_frames)?;
+    let repeats = b.repeated.checked_sub(a.repeated)?;
+    let submitted = b.submitted.checked_sub(a.submitted)?.checked_sub(repeats)?;
+    let intervals = b.intervals.checked_sub(a.intervals)?;
+    let interval_us = b.interval_us.checked_sub(a.interval_us)?;
+    let callbacks = b.callback_samples.checked_sub(a.callback_samples)?;
+    let callback_us = b.callback_us.checked_sub(a.callback_us)?;
+    if intervals > fresh
+        || callbacks > fresh
+        || (intervals == 0 && interval_us != 0)
+        || (callbacks == 0 && callback_us != 0)
+    {
+        return None;
+    }
+    let fps_x10 = |frames| (rate(0, frames, elapsed) * 10.).round() as u32;
+    let sample = CaptureSample {
+        panel_hz: (b.panel_hz != 0).then_some(u32::try_from(b.panel_hz).ok()?),
+        fresh_fps_x10: fps_x10(fresh),
+        submitted_fps_x10: fps_x10(submitted),
+        repeat_fps_x10: fps_x10(repeats),
+        interval_us: interval_us.checked_div(intervals).map(u32::try_from).transpose().ok()?,
+        intervals: intervals.try_into().ok()?,
+        gaps_over_25ms: b.gaps_over_25ms.checked_sub(a.gaps_over_25ms)?.try_into().ok()?,
+        callback_us: callback_us.checked_div(callbacks).map(u32::try_from).transpose().ok()?,
+    };
+    sample.valid().then_some(sample)
 }
 
 fn validate_frame_rate(fps: u32) -> Result<()> {
@@ -2209,28 +2249,49 @@ impl RateMonitor {
         }
     }
 
-    fn measure(&mut self, now: Instant, b: VideoCounters) -> Option<(VideoCounters, Duration)> {
+    fn measure(&mut self, now: Instant, b: VideoCounters) -> Option<(VideoCounters, Duration, CaptureSample)> {
         let (at, a) = self.recent.replace((now, b))?;
         let elapsed = now.duration_since(at);
-        if elapsed.is_zero() || elapsed > MEASUREMENT_EXPIRY {
+        let Some(capture) = capture_sample(&a.capture, &b.capture, elapsed).filter(|_| {
+            elapsed <= MEASUREMENT_EXPIRY
+                && b.sent >= a.sent
+                && b.sent_bytes >= a.sent_bytes
+                && b.capture.encoded >= a.capture.encoded
+                && b.capture.encode_time_us >= a.capture.encode_time_us
+                && b.capture.encoder_busy >= a.capture.encoder_busy
+                && b.capture.encoder_dropped >= a.capture.encoder_dropped
+        }) else {
             self.clear_measurements();
             self.recent = Some((now, b));
             return None;
+        };
+        if b.capture.target_fps != a.capture.target_fps || b.capture.target_fps != u64::from(self.cadence.target) {
+            // Do not publish or score a mixed window. Preserve the hold-off
+            // chosen by the controller while the native retune takes effect.
+            self.sample = None;
+            self.quiet = 0;
+            self.idle = false;
+            self.cadence.stressed = None;
+            self.cadence.stable = 0;
+            self.cadence.overloaded_reports = 0;
+            self.budget.take_pressure(now);
+            return None;
         }
-        if b.sent > a.sent && b.capture.target_fps != 0 {
+        self.observe_idle(a, b);
+        self.sample = None;
+        if b.sent > a.sent {
             let sample = EncoderSample {
                 revision: self.revision,
                 sent_fps_x10: (rate(a.sent, b.sent, elapsed) * 10.).round() as u32,
-                target_fps: b.capture.target_fps as u32,
+                target_fps: self.cadence.target,
                 encode_us: (b.capture.encoded > a.capture.encoded).then(|| mean_encode_us(a, b) as u32),
                 bitrate_kbps: (rate(a.sent_bytes, b.sent_bytes, elapsed) * 8. / 1000.).round() as u32,
                 reason: self.reason(),
+                capture: Some(capture),
             };
-            self.sample = Some((now, sample));
-        } else {
-            self.sample = None;
+            self.sample = sample.valid().then_some((now, sample));
         }
-        Some((a, elapsed))
+        Some((a, elapsed, capture))
     }
 
     fn set_budget(&mut self, percent: u32, schedule: impl FnOnce(u32) -> Result<()>) {
@@ -2262,15 +2323,6 @@ impl RateMonitor {
         elapsed: Duration,
     ) -> Option<(u32, DisplayPace)> {
         let pressure = self.budget.take_pressure(now);
-        if b.capture.target_fps != a.capture.target_fps || b.capture.target_fps != u64::from(self.cadence.target) {
-            // Never score mixed windows or retune again while the last native
-            // mode change is still pending.
-            self.cadence.stressed = None;
-            self.cadence.stable = 0;
-            self.cadence.overloaded_reports = 0;
-            return None;
-        }
-        self.observe_idle(a, b);
         self.cadence.observe(a, b, now, elapsed, pressure)
     }
 
@@ -2294,6 +2346,7 @@ impl RateMonitor {
             tracing::warn!(%error, next, "could not schedule display rate change");
             return;
         }
+        self.sample = None;
         self.cadence.target = next;
         pacer.store(pacing_bps(next), Ordering::Release);
         if next == self.cadence.requested || why != DisplayPace::Steady {
@@ -2311,7 +2364,7 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
             _ = state.closed() => return,
             _ = tokio::time::sleep(FEEDBACK_WINDOW) => {}
         }
-        let (current, last, interval, requested_fps, target_fps, reason) = {
+        let (current, last, interval, sample, requested_fps, target_fps, reason) = {
             let mut queue = lock(&frames.state);
             let revision = frames.sent_revision.load(Ordering::Acquire);
             if queue.closed
@@ -2338,10 +2391,12 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
                     .poll_network(sample, None, None, |percent| session.set_bitrate_percent(percent));
             }
             let rates = &mut queue.rates;
-            let Some((last, interval)) = rates.measure(current.0, current.1) else {
+            let Some((last, interval, sample)) = rates.measure(current.0, current.1) else {
                 previous = current;
                 continue;
             };
+            let target_fps = rates.cadence.target;
+            let reason = rates.reason();
             if let Some(session) = lock(&capture).as_ref() {
                 if let Some((next, why)) = rates.adjust(last, current.1, current.0, interval) {
                     rates.set_cadence(next, why, &frames.pacing_update, |fps| session.set_frame_rate(fps));
@@ -2353,9 +2408,10 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
                 current,
                 last,
                 interval,
+                sample,
                 rates.cadence.requested,
-                rates.cadence.target,
-                rates.reason(),
+                target_fps,
+                reason,
             )
         };
         let b = current.1;
@@ -2368,16 +2424,24 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
             || repairs > 0
         {
             tracing::info!(
+                window_ms = interval.as_millis() as u64,
                 requested_fps,
                 target_fps,
-                capture_target_fps = b.capture.target_fps,
                 ?reason,
-                mean_encode_us = mean_encode_us(last, b),
+                panel_hz = sample.panel_hz,
+                screen_fps = f64::from(sample.fresh_fps_x10) / 10.,
+                submitted_fps = f64::from(sample.submitted_fps_x10) / 10.,
+                repeat_fps = f64::from(sample.repeat_fps_x10) / 10.,
+                interval_us = sample.interval_us,
+                intervals = sample.intervals,
+                gaps_over_25ms = sample.gaps_over_25ms,
+                callback_us = sample.callback_us,
+                mean_encode_us = (b.capture.encoded > last.capture.encoded).then(|| mean_encode_us(last, b)),
                 encoder_busy = b.capture.encoder_busy.saturating_sub(last.capture.encoder_busy),
                 encoder_dropped = b.capture.encoder_dropped.saturating_sub(last.capture.encoder_dropped),
                 queue_overflows = b.overflows.saturating_sub(last.overflows),
-                screen_fps = %format!("{:.1}",rate(last.capture.screen_frames,b.capture.screen_frames,interval)),
-                sent_fps = %format!("{:.1}",rate(last.sent,b.sent,interval)),
+                encoded_fps = %format_args!("{:.1}", rate(last.capture.encoded, b.capture.encoded, interval)),
+                sent_fps = %format_args!("{:.1}", rate(last.sent, b.sent, interval)),
                 idle_repeats = b.capture.repeated.saturating_sub(last.capture.repeated),
                 skipped = b.skipped.saturating_sub(last.skipped),
                 target_bps = b.capture.target_bps,
@@ -2390,33 +2454,33 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
             continue;
         }
         let a = previous.1;
+        previous = current;
+        // Weight timing by the number of actual observations, not by the
+        // number of one-second windows that happened to contain motion.
+        let Some(sample) = capture_sample(&a.capture, &b.capture, elapsed) else {
+            continue;
+        };
         tracing::info!(
             window_ms = elapsed.as_millis() as u64,
             width,
             height,
             requested_fps,
             target_fps,
-            capture_target_fps = b.capture.target_fps,
-            mean_encode_us = mean_encode_us(a, b),
-            screen_fps = %format!("{:.1}", rate(a.capture.screen_frames, b.capture.screen_frames, elapsed)),
-            source_encoded_fps = %format!(
-                "{:.1}",
-                rate(
-                    a.capture.submitted - a.capture.repeated,
-                    b.capture.submitted - b.capture.repeated,
-                    elapsed
-                )
-            ),
-            encoded_fps = %format!("{:.1}", rate(a.capture.encoded, b.capture.encoded, elapsed)),
-            sent_fps = %format!("{:.1}", rate(a.sent, b.sent, elapsed)),
+            panel_hz = sample.panel_hz,
+            screen_fps = f64::from(sample.fresh_fps_x10) / 10.,
+            submitted_fps = f64::from(sample.submitted_fps_x10) / 10.,
+            repeat_fps = f64::from(sample.repeat_fps_x10) / 10.,
+            interval_us = sample.interval_us,
+            intervals = sample.intervals,
+            gaps_over_25ms = sample.gaps_over_25ms,
+            callback_us = sample.callback_us,
+            mean_encode_us = (b.capture.encoded > a.capture.encoded).then(|| mean_encode_us(a, b)),
+            encoded_fps = %format_args!("{:.1}", rate(a.capture.encoded, b.capture.encoded, elapsed)),
+            sent_fps = %format_args!("{:.1}", rate(a.sent, b.sent, elapsed)),
             target_bps = b.capture.target_bps,
             packets = b.packets.saturating_sub(a.packets),
             repairs = b.repairs.saturating_sub(a.repairs),
-            sent_mbit_per_s = %format!("{:.2}", rate(a.sent_bytes, b.sent_bytes, elapsed) * 8.0 / 1e6),
-            screen_frames = b.capture.screen_frames.saturating_sub(a.capture.screen_frames),
-            idle_repeats = b.capture.repeated.saturating_sub(a.capture.repeated),
-            encoded = b.capture.encoded.saturating_sub(a.capture.encoded),
-            sent = b.sent.saturating_sub(a.sent),
+            sent_mbit_per_s = %format_args!("{:.2}", rate(a.sent_bytes, b.sent_bytes, elapsed) * 8.0 / 1e6),
             skipped = b.skipped.saturating_sub(a.skipped),
             skipped_waiting = b.skipped_waiting.saturating_sub(a.skipped_waiting),
             queue_overflows = b.overflows.saturating_sub(a.overflows),
@@ -2429,7 +2493,6 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
             negotiated_level = %level_text(b.negotiated_level.into()),
             "window video rate"
         );
-        previous = current;
     }
 }
 
@@ -2683,6 +2746,7 @@ mod tests {
         VideoCounters {
             capture: capture::CaptureCounters {
                 screen_frames: pictures,
+                submitted: encoded,
                 encoded,
                 encoder_busy: busy,
                 // Two pipelined frames can sustain 120 fps even at 9 ms.
@@ -2804,7 +2868,10 @@ mod tests {
 
     impl Replay {
         fn new(fps: u32) -> Self {
-            let mut rates = RateMonitor::default();
+            let mut rates = RateMonitor {
+                revision: 1,
+                ..Default::default()
+            };
             rates.cadence.reset(fps);
             let poll = NetworkSample {
                 at: Instant::now(),
@@ -2819,6 +2886,7 @@ mod tests {
             rates.poll_network(poll, None, None, |_| panic!("no demand yet"));
             let mut counters = VideoCounters::default();
             counters.capture.target_fps = fps.into();
+            counters.capture.panel_hz = 60;
             rates.measure(poll.at, counters);
             Self {
                 rates,
@@ -2844,10 +2912,11 @@ mod tests {
                 let mut b = self.rates.recent.map(|(_, v)| v).unwrap_or_default();
                 b.capture.target_fps = self.poll.fps;
                 b.capture.screen_frames = self.poll.pictures;
+                b.capture.submitted += self.poll.fps;
                 b.capture.encoded += self.poll.fps;
                 b.capture.encode_time_us += self.poll.fps * 9000;
                 b.sent += self.poll.fps;
-                let Some((a, elapsed)) = self.rates.measure(self.poll.at, b) else {
+                let Some((a, elapsed, _)) = self.rates.measure(self.poll.at, b) else {
                     return (self.quality, self.fps);
                 };
                 if let Some((next, reason)) = self.rates.adjust(a, b, self.poll.at, elapsed) {
@@ -3031,8 +3100,173 @@ mod tests {
     }
 
     #[test]
+    fn a_faster_source_is_measured_in_full_and_is_not_failed_capacity() {
+        let mut replay = Replay::new(30);
+        for _ in 0..3 {
+            assert_eq!(replay.second(8, 7), (100, 30));
+            let sample = replay.rates.sample(replay.poll.at).unwrap();
+            assert_eq!(sample.reason, DisplayPace::Steady);
+            assert_eq!(sample.sent_fps_x10, 300);
+            assert_eq!(
+                sample.capture,
+                Some(CaptureSample {
+                    panel_hz: Some(60),
+                    fresh_fps_x10: 600,
+                    submitted_fps_x10: 300,
+                    ..Default::default()
+                })
+            );
+        }
+        // A retune must not relabel the last second, or publish a blend
+        // of the old and new rates while the native clock catches up.
+        let mut replay = Replay::new(60);
+        assert_eq!(replay.second(8, 7), (100, 60));
+        replay
+            .rates
+            .set_cadence(45, DisplayPace::Encoder, &replay.pacer, |fps| {
+                replay.fps = fps;
+                Ok(())
+            });
+        assert!(replay.rates.sample(replay.poll.at).is_none());
+        assert_eq!(replay.second(8, 7), (100, 45));
+        assert!(replay.rates.sample(replay.poll.at).is_none());
+        assert_eq!(replay.second(8, 7), (100, 45));
+        let sample = replay.rates.sample(replay.poll.at).unwrap();
+        assert_eq!((sample.target_fps, sample.sent_fps_x10), (45, 450));
+        let capture = sample.capture.unwrap();
+        assert_eq!((capture.fresh_fps_x10, capture.submitted_fps_x10), (600, 450));
+        assert_eq!(replay.second(8, 7), (100, 60));
+    }
+
+    #[test]
+    fn bursts_idle_repeats_and_untimed_wake_have_independent_clocks() {
+        let mut rates = RateMonitor {
+            revision: 1,
+            ..Default::default()
+        };
+        rates.cadence.reset(60);
+        let mut now = Instant::now();
+        let mut b = motion(100, 90, 0);
+        b.capture.target_fps = 60;
+        b.capture.repeated = 10;
+        b.capture.intervals = 80;
+        b.capture.interval_us = 1_600_000;
+        b.capture.gaps_over_25ms = 4;
+        b.capture.callback_samples = 88;
+        b.capture.callback_us = 88_000;
+        rates.measure(now, b);
+        now += Duration::from_millis(500);
+        b.capture.screen_frames += 31;
+        b.capture.submitted += 30;
+        b.capture.repeated += 1;
+        b.capture.intervals += 3;
+        b.capture.interval_us += 16_667 + 33_333 + 16_667;
+        b.capture.gaps_over_25ms += 1;
+        b.capture.callback_samples += 2;
+        b.capture.callback_us += 500 + 701;
+        b.sent += 30;
+        rates.measure(now, b);
+        assert_eq!(
+            rates.sample(now).unwrap().capture,
+            Some(CaptureSample {
+                panel_hz: None,
+                fresh_fps_x10: 620,
+                submitted_fps_x10: 580,
+                repeat_fps_x10: 20,
+                interval_us: Some(22_222),
+                intervals: 3,
+                gaps_over_25ms: 1,
+                callback_us: Some(600),
+            })
+        );
+        for _ in 0..2 {
+            now += FEEDBACK_WINDOW;
+            b.capture.submitted += 4;
+            b.capture.repeated += 4;
+            b.sent += 4;
+            rates.measure(now, b);
+            assert_eq!(
+                rates.sample(now).unwrap().capture,
+                Some(CaptureSample {
+                    repeat_fps_x10: 40,
+                    ..Default::default()
+                })
+            );
+        }
+        assert_eq!(rates.sample(now).unwrap().reason, DisplayPace::Idle);
+        now += FEEDBACK_WINDOW;
+        b.capture.screen_frames += 8;
+        b.capture.submitted += 8;
+        b.sent += 8;
+        rates.measure(now, b);
+        let sample = rates.sample(now).unwrap();
+        assert_eq!(sample.reason, DisplayPace::Steady);
+        assert_eq!(
+            sample.capture,
+            Some(CaptureSample {
+                fresh_fps_x10: 80,
+                submitted_fps_x10: 80,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn split_events_keep_their_own_window_and_invalid_deltas_rebase() {
+        let mut rates = RateMonitor {
+            revision: 1,
+            ..Default::default()
+        };
+        let mut now = Instant::now();
+        let mut b = motion(1, 0, 0);
+        b.capture.target_fps = 30;
+        b.capture.interval_us = u64::MAX - 10;
+        rates.measure(now, b);
+        // A pending picture crossed the boundary, not a second arrival.
+        now += FEEDBACK_WINDOW;
+        b.capture.submitted += 1;
+        b.sent += 1;
+        rates.measure(now, b);
+        assert_eq!(
+            rates.sample(now).unwrap().capture,
+            Some(CaptureSample {
+                submitted_fps_x10: 10,
+                ..Default::default()
+            })
+        );
+        now += FEEDBACK_WINDOW;
+        b.capture.screen_frames += 1;
+        b.capture.submitted += 1;
+        b.capture.intervals += 1;
+        b.capture.interval_us = 16_655;
+        b.sent += 1;
+        assert!(rates.measure(now, b).is_none());
+        assert!(rates.sample(now).is_none());
+        now += FEEDBACK_WINDOW;
+        b.capture.screen_frames += 1;
+        b.capture.submitted += 1;
+        b.capture.intervals += 1;
+        b.capture.interval_us += 16_666;
+        b.sent += 1;
+        rates.measure(now, b);
+        assert_eq!(rates.sample(now).unwrap().capture.unwrap().interval_us, Some(16_666));
+        assert!(rates.measure(now, b).is_none());
+        assert!(rates.sample(now).is_none());
+        let a = b.capture;
+        b.capture.repeated += 1;
+        assert!(capture_sample(&a, &b.capture, FEEDBACK_WINDOW).is_none());
+        b.capture = a;
+        b.capture.callback_samples += 1;
+        assert!(capture_sample(&a, &b.capture, FEEDBACK_WINDOW).is_none());
+        b.capture = a;
+        b.capture.panel_hz = 60;
+        assert!(capture_sample(&a, &b.capture, FEEDBACK_WINDOW).is_none());
+    }
+
+    #[test]
     fn samples_use_elapsed_deltas_and_never_cross_visibility_or_origin_changes() {
-        let queue = connected_queue();
+        let queue = FrameQueue::new(60).unwrap();
+        queue.start_stream(&CaptureOwner::default());
         let first = frame(true);
         queue.push(first.clone()).unwrap();
         let start = Instant::now();
@@ -3060,6 +3294,11 @@ mod tests {
                     encode_us: Some(9000),
                     bitrate_kbps: 8000,
                     reason: DisplayPace::Steady,
+                    capture: Some(CaptureSample {
+                        fresh_fps_x10: 600,
+                        submitted_fps_x10: 600,
+                        ..Default::default()
+                    }),
                 })
             );
             assert!(rates.sample(now + MEASUREMENT_EXPIRY + FEEDBACK_WINDOW).is_none());

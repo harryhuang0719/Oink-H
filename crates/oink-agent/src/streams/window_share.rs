@@ -8,7 +8,7 @@ use crate::{
     config_module::ConfigModule,
     window_share::wire::{self, Action},
 };
-use oink_foundation::DeviceId;
+use oink_foundation::{DeviceId, window_share::EncoderSample};
 use oink_network::link::{
     InboundLow, InboundStream, LinkId, LinkLayer, LinkLost, PostError, QueueSpec, RecvStream, SendStream, StreamClosed,
     StreamDir, StreamId,
@@ -125,6 +125,9 @@ impl WindowStreams {
             && self.flexible_video(peer)
             && self.agreed(peer, Some(oink_foundation::window_share::ADAPTIVE_DISPLAY_CAPABILITY))
     }
+    fn capture_cadence(&self, peer: DeviceId) -> bool {
+        self.agreed(peer, Some(oink_foundation::window_share::CAPTURE_CADENCE_CAPABILITY))
+    }
     pub fn continuity(&self, peer: DeviceId) -> bool {
         self.adaptive(peer) && self.agreed(peer, Some(oink_foundation::window_share::CONTINUITY_CAPABILITY))
     }
@@ -158,7 +161,10 @@ impl WindowStreams {
         match action {
             Action::RequestDisplay { .. } => self.display_request(peer),
             Action::Control { .. } | Action::ViewerState { .. } | Action::Dock { .. } => self.workspace(peer),
-            Action::Encoder { .. } | Action::Playback { .. } => self.adaptive(peer),
+            Action::Encoder { sample, .. } => {
+                self.adaptive(peer) && (sample.capture.is_none() || self.capture_cadence(peer))
+            }
+            Action::Playback { .. } => self.adaptive(peer),
             Action::RejoinAck { .. } => self.rejoin_ack(peer),
             Action::Trace { trace, .. } if trace.requires_diagnostics() => self.timing_diagnostics(peer),
             Action::Rejoin { .. } | Action::Reoffer { .. } | Action::Reanswer { .. } | Action::Trace { .. } => {
@@ -177,6 +183,20 @@ impl WindowStreams {
     /// Peers that can show this Mac's extended display.
     pub fn display_peers(&self) -> Vec<DeviceId> {
         self.peers.keys().copied().filter(|p| self.viewer_peer(*p)).collect()
+    }
+    /// Older adaptive viewers reject unknown fields. Downgrade only the wire
+    /// copy, using this link's agreement rather than the initial session's.
+    pub fn send_encoder(&mut self, peer: DeviceId, id: &str, mut sample: EncoderSample) -> Result<(), PostError> {
+        if sample.capture.is_some() && !self.capture_cadence(peer) {
+            sample.capture = None;
+        }
+        self.send(
+            peer,
+            &Action::Encoder {
+                id: id.to_owned(),
+                sample,
+            },
+        )
     }
     pub fn send(&mut self, peer: DeviceId, action: &Action) -> Result<(), PostError> {
         if self.paused || !self.permits(peer, action) {

@@ -72,7 +72,8 @@
     "oink.display-adaptive/1",
     "oink.display-continuity/1",
     "oink.display-rejoin-ack/1",
-    "oink.display-timing-diagnostics/1"
+    "oink.display-timing-diagnostics/1",
+    "oink.display-capture-cadence/1"
   ],
   "diagnostic_events": [
     "protocol-violation/1",

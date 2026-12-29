@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { formatFixed, formatNumber, tr, type MessageKey } from '../i18n';
 import { useVisible } from '../window/useVisible';
 import { viewer as viewerApi, windowShare } from './api';
-import type { DisplayPace, DisplayPerformance, TimingDiagnostics, TimingStage, WindowSession } from './types';
+import type { CaptureSample, DisplayPace, DisplayPerformance, TimingDiagnostics, TimingStage, WindowSession } from './types';
 import './display-monitor.css';
 
 interface MonitorProps {
@@ -32,7 +32,11 @@ const guidance: Record<TimingStage, MessageKey> = {
 };
 
 function fixture(session: WindowSession): DisplayPerformance {
-  const mode = new URLSearchParams(location.search).get('timing');
+  const params = new URLSearchParams(location.search);
+  const cadence = params.get('capture');
+  const still = cadence === 'idle';
+  const slow = cadence === 'slow';
+  const mode = still ? 'waiting_input' : params.get('timing');
   const stage = mode && Object.hasOwn(guidance, mode) ? mode as TimingStage : 'measuring';
   const measured = !mode || mode === 'measuring' || mode === 'v091' || mode === 'stale';
   const revision = session.geometry.revision;
@@ -40,15 +44,27 @@ function fixture(session: WindowSession): DisplayPerformance {
   const windows = stage === 'waiting_delivery' || (session.direction === 'viewer' && stage !== 'clock_uncertain');
   const idle = stage === 'waiting_input' || stage === 'outside_display' || stage === 'waiting_anchor';
   const inputs = idle ? 0 : 24;
-  const captured = stage === 'waiting_capture' || stage === 'waiting_anchor' ? 0 : 72;
+  const captured = still || stage === 'waiting_capture' || stage === 'waiting_anchor' ? 0 : 72;
   const missingMac = stage === 'waiting_peer' && session.direction === 'viewer';
   const missingWindows = stage === 'waiting_peer' && session.direction === 'source';
   const samples = windows ? 17 : 12;
   const fast = session.workspace?.resolution === 'follow' || session.workspace?.resolution === 'fixed_1800p';
+  const sent = still ? 40 : slow && fast ? 404 : fast ? 594 : 299;
+  const repeat = still ? sent : slow && fast ? 4 : 0;
+  const capture: CaptureSample = {
+    panel_hz: 60, fresh_fps_x10: still ? 0 : slow ? 403 : 598,
+    submitted_fps_x10: sent - repeat, repeat_fps_x10: repeat,
+    interval_us: still ? null : slow ? 24800 : 16720, intervals: still ? 0 : slow ? 40 : 60,
+    gaps_over_25ms: slow ? 19 : 0, callback_us: still ? null : slow ? 7100 : 1300,
+  };
+  const legacy = !session.workspace?.transport_epoch || mode === 'v091' || cadence === 'old';
   return {
-    encoder: { revision, sent_fps_x10: fast ? 594 : 299, target_fps: fast ? 60 : 30,
-      encode_us: fast ? 6300 : 3600, bitrate_kbps: fast ? 32460 : 12180, reason: 'steady' },
-    viewer: { revision, presented_fps_x10: fast ? 589 : 298, decode_us: fast ? 4200 : 2400,
+    encoder: missingMac ? null : {
+      revision: cadence === 'stale' ? revision - 1 : revision, sent_fps_x10: sent, target_fps: fast ? 60 : 30,
+      encode_us: fast ? 6300 : 3600, bitrate_kbps: still ? 96 : fast ? 32460 : 12180, reason: still ? 'idle' : 'steady',
+      ...(!legacy && { capture: cadence === 'missing' ? null : capture }),
+    },
+    viewer: { revision, presented_fps_x10: still ? 40 : slow && fast ? 400 : fast ? 589 : 298, decode_us: fast ? 4200 : 2400,
       present_us: 1100, receive_to_present_us: fast ? 13600 : 9500, dropped: 0, overloaded: false },
     rtt_ms: 2,
     latency: !measured ? null : windows
@@ -95,14 +111,16 @@ function metric(label: MessageKey, value: string | null) {
   return <div><dt>{tr(label)}</dt><dd>{value ?? '—'}</dd></div>;
 }
 
+function collapseOnEscape(event: React.KeyboardEvent<HTMLDetailsElement>) {
+  if (event.key === 'Escape' && event.currentTarget.open) {
+    event.stopPropagation();
+    event.currentTarget.open = false;
+  }
+}
+
 function TimingDetails({ timing }: { timing: TimingDiagnostics | null }) {
   const count = (value: number | null) => value == null ? null : formatNumber(value);
-  return <details className="display-timing__details" onKeyDown={event => {
-    if (event.key === 'Escape' && event.currentTarget.open) {
-      event.stopPropagation();
-      event.currentTarget.open = false;
-    }
-  }}>
+  return <details className="display-timing__details" onKeyDown={collapseOnEscape}>
     <summary>{tr('测量详情')}</summary>
     {timing && <>
       <p>{tr('近期计数，横线表示数据不可用。')}</p>
@@ -116,6 +134,30 @@ function TimingDetails({ timing }: { timing: TimingDiagnostics | null }) {
       </dl>
     </>}
     <p>{tr('从输入到下一帧新画面由 Windows 呈现，不含屏幕发光时间。只统计时间，不记录输入内容。')}</p>
+  </details>;
+}
+
+function fps(rate: number) {
+  return `${formatFixed(rate / 10, 1)} fps`;
+}
+
+function CaptureDetails({ capture }: { capture?: CaptureSample | null }) {
+  // Keep an open disclosure mounted across Follow resizes, never its old readings.
+  return <details className="display-timing__details display-capture" data-unavailable={!capture || undefined}
+    onKeyDown={collapseOnEscape}>
+    <summary>{tr('SCK 新帧')} <span>{capture ? fps(capture.fresh_fps_x10) : '—'}</span></summary>
+    {capture && <>
+      <dl>
+        {metric('虚拟屏刷新率', capture.panel_hz == null ? null : `${formatNumber(capture.panel_hz)} Hz`)}
+        {metric('提交编码的新帧', fps(capture.submitted_fps_x10))}
+        {metric('提交编码的重复帧', fps(capture.repeat_fps_x10))}
+        {metric('平均新帧间隔', ms(capture.interval_us))}
+        {metric('间隔 > 25 ms / 总数', capture.intervals
+          ? `${formatNumber(capture.gaps_over_25ms)} / ${formatNumber(capture.intervals)}` : null)}
+        {metric('平均回调延迟', ms(capture.callback_us))}
+      </dl>
+      <p>{tr('ScreenCaptureKit 新帧不含重复帧。仅统计不超过 125 ms 的间隔。横线表示数据不可用。')}</p>
+    </>}
   </details>;
 }
 
@@ -178,8 +220,9 @@ function Metrics({ session, viewer, preview, id }: MonitorProps & { id: string }
       </div>
       <TimingDetails timing={timing}/>
     </div> : !data && <p role="status">{tr(hint)}</p>}
+    <CaptureDetails capture={source?.capture}/>
     <dl>
-      {metric('显示帧率', screen && `${formatFixed(screen.presented_fps_x10 / 10, 1)} fps`)}
+      {metric('显示帧率', screen && fps(screen.presented_fps_x10))}
       {metric('发送帧率 / 上限', source && `${formatFixed(source.sent_fps_x10 / 10, 1)} / ${formatNumber(source.target_fps)} fps`)}
       {metric('实际码率', source && `${formatFixed(source.bitrate_kbps / 1000, source.bitrate_kbps < 100 ? 3 : 2)} Mbps`)}
       {metric('平均编码', ms(source?.encode_us))}

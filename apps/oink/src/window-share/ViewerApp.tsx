@@ -589,7 +589,10 @@ export function ViewerPreview() {
   const [fullscreen, setFullscreen] = useState(false);
   const [windows, setWindows] = useState(false);
   const [ended, setEnded] = useState(false);
-  const reconnecting = !ended && new URLSearchParams(location.search).get('state') === 'reconnecting';
+  const params = new URLSearchParams(location.search);
+  const reconnecting = !ended && params.get('state') === 'reconnecting';
+  const capture = params.get('capture');
+  const fast = transport === 'follow' || transport === 'fixed_1800p';
   const { toolbar, overlay, focusProps } = useToolbar(fullscreen, false, ended || reconnecting, setFullscreen);
   useEffect(() => { document.documentElement.dataset.view = 'viewer'; }, []);
   const name = tr('{0} 的扩展屏', 'MacBook Pro');
@@ -615,7 +618,7 @@ export function ViewerPreview() {
       <footer ref={toolbar} {...focusProps} className="window-viewer__toolbar" hidden={windows || (fullscreen && !overlay)}>
         <ViewerControls name={name} title={name} geometry={ended || reconnecting ? null : session.geometry} reconnecting={reconnecting}
           session={session} toolbarVisible={!windows && (!fullscreen || overlay)} preview
-          fps={transport === 'follow' || transport === 'fixed_1800p' ? 59 : 30}
+          fps={capture === 'idle' ? 4 : fast ? (capture === 'slow' ? 40 : 59) : 30}
           display ended={ended} fullscreen={fullscreen} inputCompatible switchFailed={false}
           transport={transport} choose={setTransport} switchDesktop={() => setWindows(true)}
           toggleFullscreen={() => setFullscreen(!fullscreen)} stop={() => setEnded(!ended)} />

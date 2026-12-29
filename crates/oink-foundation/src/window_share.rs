@@ -31,6 +31,8 @@ pub const CONTINUITY_CAPABILITY: &str = "oink.display-continuity/1";
 pub const REJOIN_ACK_CAPABILITY: &str = "oink.display-rejoin-ack/1";
 /// Optional aggregate progress on the existing presentation timing exchange.
 pub const TIMING_DIAGNOSTICS_CAPABILITY: &str = "oink.display-timing-diagnostics/1";
+/// Optional source capture counters on adaptive display encoder reports.
+pub const CAPTURE_CADENCE_CAPABILITY: &str = "oink.display-capture-cadence/1";
 pub const DEFAULT_VIDEO_FPS: u32 = 30;
 pub const MAX_VIDEO_FPS: u32 = 240;
 pub const MAX_VIDEO_EDGE: u32 = 4096;
@@ -349,6 +351,50 @@ pub enum DisplayPace {
     Encoder,
 }
 
+/// Source observations for the enclosing encoder interval. A retained picture
+/// is never a fresh arrival or a fresh submission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureSample {
+    /// Verified virtual display mode, not the negotiated encoder target.
+    pub panel_hz: Option<u32>,
+    pub fresh_fps_x10: u32,
+    pub submitted_fps_x10: u32,
+    pub repeat_fps_x10: u32,
+    /// Mean positive separation of timestamped fresh frames, excluding idle gaps.
+    pub interval_us: Option<u32>,
+    pub intervals: u32,
+    pub gaps_over_25ms: u32,
+    /// Mean display-to-callback delay, only for samples with a valid clock.
+    pub callback_us: Option<u32>,
+}
+
+impl CaptureSample {
+    pub fn valid(self) -> bool {
+        if self.panel_hz.is_some_and(|hz| !(1..=MAX_VIDEO_FPS).contains(&hz))
+            || self.fresh_fps_x10 > 10_000
+            || self.submitted_fps_x10.saturating_add(self.repeat_fps_x10) > 10_000
+            || self.callback_us.is_some_and(|us| us > 60_000_000)
+            || (self.fresh_fps_x10 == 0 && (self.intervals != 0 || self.callback_us.is_some()))
+            || self.intervals > 10_000
+            || self.gaps_over_25ms > self.intervals
+        {
+            return false;
+        }
+        match (self.intervals, self.interval_us) {
+            (0, None) => true,
+            (0, Some(_)) | (_, None) => false,
+            (count, Some(mean)) => {
+                // Each short interval is 1..=25_000 us, each long one
+                // 25_001..=125_000. The source truncates the integer mean.
+                let min = 1 + 25_000 * self.gaps_over_25ms / count;
+                let max = 25_000 + 100_000 * self.gaps_over_25ms / count;
+                (min..=max).contains(&mean)
+            }
+        }
+    }
+}
+
 /// Per-interval counters use fixed units. None means no measured pictures,
 /// not a claim of zero latency. Revisions fence late pre-resize observations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +406,8 @@ pub struct EncoderSample {
     pub encode_us: Option<u32>,
     pub bitrate_kbps: u32,
     pub reason: DisplayPace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureSample>,
 }
 
 impl EncoderSample {
@@ -369,6 +417,7 @@ impl EncoderSample {
             && self.target_fps <= MAX_VIDEO_FPS
             && self.bitrate_kbps <= 10_000_000
             && self.encode_us.is_none_or(|v| v <= 60_000_000)
+            && self.capture.is_none_or(CaptureSample::valid)
     }
 }
 
@@ -723,6 +772,84 @@ mod tests {
             assert_eq!(mode.pixels, (width, height));
             assert_eq!(mode.video_fps(hz), fps);
             assert!(width.div_ceil(16) * height.div_ceil(16) * fps <= 2_073_600);
+        }
+    }
+
+    #[test]
+    fn capture_means_require_fresh_evidence_and_a_possible_gap_distribution() {
+        let idle = CaptureSample {
+            repeat_fps_x10: 40,
+            ..Default::default()
+        };
+        assert!(idle.valid());
+        assert!(
+            !CaptureSample {
+                callback_us: Some(0),
+                ..idle
+            }
+            .valid()
+        );
+        let live = CaptureSample {
+            panel_hz: Some(60),
+            fresh_fps_x10: 601,
+            submitted_fps_x10: 595,
+            callback_us: Some(0),
+            ..Default::default()
+        };
+        assert!(live.valid(), "a first timestamp need not have a predecessor");
+        let cadence = |intervals, gaps_over_25ms, interval_us| CaptureSample {
+            intervals,
+            gaps_over_25ms,
+            interval_us,
+            ..live
+        };
+        assert!(cadence(1, 0, Some(25_000)).valid());
+        assert!(cadence(1, 1, Some(25_001)).valid());
+        assert!(cadence(1, 1, Some(125_000)).valid());
+        assert!(cadence(2, 1, Some(25_000)).valid());
+        assert!(cadence(3, 1, Some(8_334)).valid());
+        for invalid in [
+            cadence(0, 0, Some(1)),
+            cadence(1, 0, None),
+            cadence(1, 0, Some(0)),
+            cadence(1, 0, Some(25_001)),
+            cadence(1, 1, Some(25_000)),
+            cadence(1, 1, Some(125_001)),
+            cadence(1, 2, Some(33_333)),
+            cadence(2, 1, Some(75_001)),
+            cadence(3, 1, Some(8_333)),
+            cadence(u32::MAX, u32::MAX, Some(33_333)),
+            CaptureSample {
+                fresh_fps_x10: 0,
+                callback_us: None,
+                ..cadence(1, 0, Some(16_667))
+            },
+            CaptureSample {
+                panel_hz: Some(0),
+                ..live
+            },
+            CaptureSample {
+                panel_hz: Some(MAX_VIDEO_FPS + 1),
+                ..live
+            },
+            CaptureSample {
+                fresh_fps_x10: u32::MAX,
+                ..live
+            },
+            CaptureSample {
+                submitted_fps_x10: u32::MAX,
+                ..idle
+            },
+            CaptureSample {
+                repeat_fps_x10: u32::MAX,
+                ..live
+            },
+            CaptureSample {
+                callback_us: Some(u32::MAX),
+                ..live
+            },
+        ] {
+            assert!(!invalid.valid(), "{invalid:?}");
         }
     }
 

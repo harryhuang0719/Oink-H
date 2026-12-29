@@ -37,6 +37,13 @@
 .display-timing__details summary:focus-visible { outline: 2px solid currentColor; outline-offset: -1px; }
 .display-timing__details dl { margin-block: 6px; }
 .display-timing__details p:last-child { margin-bottom: 5px; max-width: 75ch; }
+.display-capture[data-unavailable]:not([open]) { display: none; }
+.display-capture summary span {
+  margin-inline-start: 8px; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--ok-text);
+}
+.dev__display .display-capture summary { width: auto; }
+.dev__display .display-capture summary span { float: inline-end; }
+.display-capture[open] { margin-bottom: 7px; border-bottom: 1px solid var(--ok-line-2); }
 
 /* The native picture covers the entire stage. Expand the measured toolbar
    itself instead of positioning a popup on top of the picture window. */
@@ -55,7 +62,9 @@
   order: 1; color: #bdc1c9; border-color: #ffffff1c;
   max-height: calc(50vh - 50px); overflow-y: auto; scrollbar-gutter: stable;
 }
-.window-viewer__toolbar .display-timing { border-color: #ffffff1c; }
+.window-viewer__toolbar :is(.display-timing, .display-capture[open]) { border-color: #ffffff1c; }
+.window-viewer__toolbar .display-timing:has(+ .display-capture:not([data-unavailable])) { margin-bottom: 2px; }
+.window-viewer__toolbar .display-capture summary span { color: #f2f2f1; }
 .window-viewer__toolbar .display-timing__details summary { color: #9fcaff; }
 .window-viewer__toolbar .display-metrics dd,
 .window-viewer__toolbar .display-timing__reading > dl:first-child dt { color: #f2f2f1; }
@@ -68,7 +77,7 @@
   .window-viewer__toolbar .display-metrics > dl,
   .window-viewer__toolbar .display-timing__details dl,
   .window-viewer__toolbar .display-timing__reading > dl:last-child { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .window-viewer__toolbar .display-metrics[data-follow] { height: 12lh; }
+  .window-viewer__toolbar .display-metrics[data-follow] { height: 13lh; }
   .window-viewer__toolbar .display-metrics[data-follow]:has(details[open]) { height: 21lh; }
 }
 @media (min-width: 760px) {

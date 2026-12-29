@@ -13,7 +13,7 @@ import { dockHint, fixedResolutions, type DisplayControls } from './extendScreen
 import type { DisplayWorkspace } from './types';
 
 // Dev-only, isolated from IPC: ?fixture=display&active&dock[&reconnect][&timing=waiting_capture]
-// The viewer fixture uses the same timing query. Use v091 for latency without stage counters.
+// Both fixtures accept timing=v091 for latency only and capture=measured|missing|old|stale|idle|slow.
 const params = new URLSearchParams(location.search);
 setLanguage(params.get('lang') ?? 'zh-Hans');
 const mac: Device = {
@@ -38,7 +38,7 @@ export function DisplayPreview({ query = params }: { query?: URLSearchParams }) 
   const controls = !query.has('old') && (query.has('dock') || query.has('separate'));
   const enhanced = controls && !query.has('legacy');
   const initialWorkspace: DisplayWorkspace = {
-    visible: true, resolution: 'fixed_1200p', enhanced,
+    visible: true, resolution: enhanced && query.has('capture') ? 'fixed_1800p' : 'fixed_1200p', enhanced,
     transport_epoch: enhanced && !query.has('v09') ? 1 : 0,
     docked_to: controls && !query.has('separate') ? 'main' : null,
   };

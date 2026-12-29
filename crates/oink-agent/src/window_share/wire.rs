@@ -310,6 +310,52 @@ mod tests {
     }
 
     #[test]
+    fn capture_is_an_optional_strict_extension_of_the_encoder_record() {
+        assert!(v1::registry::CAPABILITIES.contains(&CAPTURE_CADENCE_CAPABILITY));
+        assert!(!v1::registry::BASELINE.contains(&CAPTURE_CADENCE_CAPABILITY));
+        let legacy = serde_json::json!({
+            "kind": "encoder", "id": "a".repeat(32),
+            "sample": {
+                "revision": 3, "sent_fps_x10": 590, "target_fps": 60,
+                "encode_us": null, "bitrate_kbps": 14000, "reason": "steady"
+            }
+        });
+        let mut action: Action = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&action).unwrap(), legacy);
+        let Action::Encoder { sample, .. } = &mut action else {
+            unreachable!()
+        };
+        sample.capture = Some(CaptureSample {
+            panel_hz: Some(60),
+            fresh_fps_x10: 601,
+            submitted_fps_x10: 585,
+            repeat_fps_x10: 5,
+            interval_us: Some(16_667),
+            intervals: 60,
+            gaps_over_25ms: 2,
+            callback_us: Some(3100),
+        });
+        assert_eq!(decode(encode(&action).unwrap()).unwrap(), action);
+        for (key, value) in [
+            ("window_id", 42.into()),
+            ("gaps_over_25ms", 61.into()),
+            ("interval_us", serde_json::Value::Null),
+            ("fresh_fps_x10", (-1).into()),
+        ] {
+            let mut obj = serde_json::to_value(&action).unwrap();
+            obj["sample"]["capture"][key] = value;
+            let bytes = serde_json::to_vec(&obj).unwrap();
+            let record = dto::WindowShareRecord::from_raw([(1, RawValue::Bytes(bytes))].into()).unwrap();
+            assert!(decode(Message::WindowShareRecord(record)).is_err(), "{key}");
+        }
+        let Action::Encoder { sample, .. } = &mut action else {
+            unreachable!()
+        };
+        sample.capture.as_mut().unwrap().intervals = 0;
+        assert!(encode(&action).is_err());
+    }
+
+    #[test]
     fn workspace_messages_are_bounded_and_cannot_carry_an_untyped_command() {
         let id = "a".repeat(32);
         for action in [

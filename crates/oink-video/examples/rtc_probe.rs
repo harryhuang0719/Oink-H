@@ -8,8 +8,8 @@
 //! Quartz while the display changes modes. This changes the real desktop.
 //! Add `--left` after `--move` to exercise all viewer presets along a free
 //! left edge of the primary monitor, including the HiDPI transitions.
-//! Append `--warm` to require 2880×1800 HiDPI at 60 Hz both at creation
-//! and on the live transition back to the largest preset.
+//! Append `--warm` to require a verified 2880×1800 HiDPI mode supporting
+//! 60 fps both at creation and on the live transition to the largest preset.
 //! Or create an extended display (optionally moving one window onto it) and stream it:
 //! rtc_probe --display [--window-id 123] [--size 1600x900] [--fps 60]
 //! For a cold transition, connect with `--display` alone, then issue
@@ -199,10 +199,10 @@ mod probe {
         ensure!(capture::is_extended_display(id), "not a dedicated extended display");
         let verify_retina = |hz| -> Result<()> {
             ensure!(
-                hz == 60 && display.has_mode((1440, 900), 2, 60),
-                "expected 1440×900 points, 2880×1800 HiDPI at 60 Hz, got {hz} Hz"
+                matches!(hz, 60 | 120 | 180) && display.has_mode((1440, 900), 2, hz),
+                "expected 1440×900 points, 2880×1800 HiDPI at 180, 120 or 60 Hz, got {hz} Hz"
             );
-            println!("verified 1440×900 points, 2880×1800 HiDPI at 60 Hz");
+            println!("verified 1440×900 points, 2880×1800 HiDPI at {hz} Hz for 60 fps video");
             Ok(())
         };
         println!("dedicated virtual display {id}, {width}×{height} points at {initial_hz} Hz; no capture");
@@ -331,7 +331,8 @@ mod probe {
             }
             if warm && preset == Follow {
                 ensure!(
-                    hz == refresh && display.has_mode(points, mode.density, hz),
+                    (hz == refresh || (refresh == 60 && matches!(hz, 120 | 180)))
+                        && display.has_mode(points, mode.density, hz),
                     "did not reach the requested Follow mode"
                 );
             }
@@ -636,17 +637,25 @@ mod probe {
             ("POST", path) if path.starts_with("resize?") => resize(&app, &path["resize?".len()..]).await,
             ("GET", "status") => Ok((200, "application/json", {
                 let c = app.sender.counters();
+                let geometry = *app.geometry.lock().unwrap();
                 serde_json::json!({
                     "status": app.status.lock().unwrap().clone(),
-                    "geometry": *app.geometry.lock().unwrap(),
+                    "geometry": geometry.map(|g| serde_json::json!({
+                        "revision": g.revision, "width": g.width, "height": g.height, "rtp_timestamp": g.rtp_timestamp,
+                    })),
                     "monotonic_ms": app.started.elapsed().as_secs_f64() * 1000.0,
+                    "encoder": app.sender.encoder_sample(),
                     "counters": {
-                        "target_fps":c.capture.target_fps,"screen_frames": c.capture.screen_frames, "submitted": c.capture.submitted,
+                        "panel_hz": c.capture.panel_hz, "target_fps": c.capture.target_fps,
+                        "screen_frames": c.capture.screen_frames, "submitted": c.capture.submitted,
+                        "intervals": c.capture.intervals, "interval_us": c.capture.interval_us,
+                        "gaps_over_25ms": c.capture.gaps_over_25ms,
+                        "callback_samples": c.capture.callback_samples, "callback_us": c.capture.callback_us,
                         "repeated": c.capture.repeated, "encoded": c.capture.encoded,
                         "encode_time_us": c.capture.encode_time_us, "target_bps": c.capture.target_bps,
                         "encoder_dropped": c.capture.encoder_dropped, "encoder_busy": c.capture.encoder_busy,
                         "sps_level": c.capture.sps_level, "queued": c.queued, "skipped": c.skipped, "sent": c.sent,
-                            "negotiated_level": c.negotiated_level,
+                        "negotiated_level": c.negotiated_level,
                     },
                 })
                 .to_string()

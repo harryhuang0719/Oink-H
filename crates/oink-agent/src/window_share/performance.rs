@@ -265,13 +265,7 @@ impl Owner {
             .filter(|s| s.revision == view.geometry.revision && s.valid())
         {
             session.metrics.encoder = Some((Instant::now(), sample));
-            let _ = self.streams.send(
-                view.peer,
-                &Action::Encoder {
-                    id: view.id.clone(),
-                    sample,
-                },
-            );
+            let _ = self.streams.send_encoder(view.peer, &view.id, sample);
         }
     }
 }
@@ -304,6 +298,13 @@ mod tests {
             revision: 1,
             sent_fps_x10: 601,
             target_fps: 60,
+            capture: Some(CaptureSample {
+                panel_hz: Some(60),
+                fresh_fps_x10: 599,
+                submitted_fps_x10: 597,
+                repeat_fps_x10: 4,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let encoder = Action::Encoder {
@@ -335,10 +336,29 @@ mod tests {
         metrics.remote(&view, encoder.clone(), now);
         view.workspace.as_mut().unwrap().enhanced = true;
         assert!(metrics.current(&view, now).encoder.is_none());
-        metrics.remote(&view, encoder, now);
+        metrics.remote(&view, encoder.clone(), now);
         assert_eq!(metrics.current(&view, now).encoder, Some(encoded));
+        assert!(metrics.current(&view, now + MEASUREMENT_LIFETIME).encoder.is_none());
         view.workspace.as_mut().unwrap().visible = false;
         assert_eq!(metrics.current(&view, now), DisplayPerformance::default());
+        view.workspace.as_mut().unwrap().visible = true;
+        view.geometry.revision += 1;
+        assert!(metrics.current(&view, now).encoder.is_none());
+        let resized = EncoderSample {
+            revision: view.geometry.revision,
+            capture: None,
+            ..encoded
+        };
+        metrics.remote(
+            &view,
+            Action::Encoder {
+                id: view.id.clone(),
+                sample: resized,
+            },
+            now,
+        );
+        metrics.remote(&view, encoder, now);
+        assert_eq!(metrics.current(&view, now).encoder, Some(resized));
     }
 
     #[test]

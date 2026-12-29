@@ -71,6 +71,17 @@ export interface DisplayWorkspace {
 }
 export type WindowTransfer = 'sent' | 'returned';
 export type DisplayPace = 'steady' | 'idle' | 'network' | 'viewer' | 'encoder';
+/** Shares the encoder sample's time window and geometry revision. */
+export interface CaptureSample {
+  panel_hz: number | null;
+  fresh_fps_x10: number;
+  submitted_fps_x10: number;
+  repeat_fps_x10: number;
+  interval_us: number | null;
+  intervals: number;
+  gaps_over_25ms: number;
+  callback_us: number | null;
+}
 export interface EncoderSample {
   revision: number;
   sent_fps_x10: number;
@@ -78,6 +89,7 @@ export interface EncoderSample {
   encode_us: number | null;
   bitrate_kbps: number;
   reason: DisplayPace;
+  capture?: CaptureSample | null;
 }
 export interface ViewerSample {
   revision: number;

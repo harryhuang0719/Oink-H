@@ -351,11 +351,30 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
         diagnostics::DiagnosticsStreams,
         window_share::{LaneLoss, WindowStreams},
     };
-    use crate::window_share::{timing::Trace, wire::Action};
-    use oink_foundation::window_share::{
-        ADAPTIVE_DISPLAY_CAPABILITY, CONTINUITY_CAPABILITY, DISPLAY_CAPABILITY, DISPLAY_REQUEST_CAPABILITY,
-        DisplayCommand, EncoderSample, REJOIN_ACK_CAPABILITY, TIMING_DIAGNOSTICS_CAPABILITY, WORKSPACE_CAPABILITY,
+    use crate::window_share::{
+        timing::Trace,
+        wire::{self, Action},
     };
+    use oink_foundation::window_share::{
+        ADAPTIVE_DISPLAY_CAPABILITY, CAPTURE_CADENCE_CAPABILITY, CONTINUITY_CAPABILITY, CaptureSample,
+        DISPLAY_CAPABILITY, DISPLAY_REQUEST_CAPABILITY, DisplayCommand, EncoderSample, REJOIN_ACK_CAPABILITY,
+        TIMING_DIAGNOSTICS_CAPABILITY, WORKSPACE_CAPABILITY,
+    };
+
+    async fn receive(receiver: &mut WindowStreams) -> Vec<(DeviceId, Action)> {
+        let wake = receiver.wake();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let messages = receiver.poll();
+                if !messages.is_empty() {
+                    return messages;
+                }
+                wake.notified().await;
+            }
+        })
+        .await
+        .expect("W0 record arrives")
+    }
 
     crate::test_watchdog::run(module_path!(), "window_share_link_authority", Some(4), async {
         let request = Action::RequestDisplay { id: "a".repeat(32) };
@@ -367,14 +386,23 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
             id: request.id().to_string(),
             command: DisplayCommand::Show { visible: false },
         };
+        let encoder = EncoderSample {
+            revision: 2,
+            target_fps: 60,
+            sent_fps_x10: 592,
+            capture: Some(CaptureSample {
+                panel_hz: Some(60),
+                fresh_fps_x10: 600,
+                submitted_fps_x10: 592,
+                interval_us: Some(16_667),
+                intervals: 60,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
         let metrics = Action::Encoder {
             id: request.id().to_owned(),
-            sample: EncoderSample {
-                revision: 2,
-                target_fps: 60,
-                sent_fps_x10: 592,
-                ..Default::default()
-            },
+            sample: encoder,
         };
         let rejoin = Action::Rejoin {
             id: request.id().to_owned(),
@@ -397,6 +425,7 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
             None,
             Some(REJOIN_ACK_CAPABILITY),
             Some(TIMING_DIAGNOSTICS_CAPABILITY),
+            Some(CAPTURE_CADENCE_CAPABILITY),
             Some(CONTINUITY_CAPABILITY),
             Some(DISPLAY_CAPABILITY),
             Some(DISPLAY_REQUEST_CAPABILITY),
@@ -418,7 +447,49 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
                     sender.send(peer, &rejoin).is_ok(),
                     "missing diagnostics must not disable recovery"
                 );
+            } else if omitted == Some(CAPTURE_CADENCE_CAPABILITY) {
+                assert!(sender.workspace_state(peer).unwrap().enhanced);
+                assert_eq!(sender.send(peer, &metrics), Err(PostError::Closed));
+                sender.send(peer, &request).unwrap();
+                let kind = StreamKind::WindowShare;
+                let stream = fixture.remote_inbound(kind).await;
+                let (mut rx, _) = stream.accept(QueueSpec::reliable(kind).1, QueueSpec::datagram(kind));
+                assert_eq!(read(&mut rx).await, wire::encode(&request).unwrap());
+                sender.send_encoder(peer, request.id(), encoder).unwrap();
+                let legacy = Action::Encoder {
+                    id: request.id().to_owned(),
+                    sample: EncoderSample {
+                        capture: None,
+                        ..encoder
+                    },
+                };
+                assert_eq!(read(&mut rx).await, wire::encode(&legacy).unwrap());
+
+                // Bypass the sender gate. The receiver must discard just the
+                // unnegotiated sample and deliver the next record on that lane.
+                let (tx, _) = fixture.nodes[0]
+                    .links
+                    .open_stream(
+                        fixture.link,
+                        kind.priority(),
+                        StreamTag { kind, ordinal: 2 },
+                        QueueSpec::reliable(kind).0,
+                        None,
+                    )
+                    .unwrap();
+                tx.post(encode(&wire::encode(&metrics).unwrap()).unwrap()).unwrap();
+                tx.post(encode(&wire::encode(&switch).unwrap()).unwrap()).unwrap();
+                let (links, config) = fixture.context(1);
+                let mut receiver = WindowStreams::new(links, config);
+                receiver.link_ready(fixture.remote_link, local);
+                receiver.inbound(fixture.remote_inbound(kind).await);
+                assert_eq!(receive(&mut receiver).await, [(local, switch.clone())]);
             } else if omitted == Some(CONTINUITY_CAPABILITY) {
+                assert_eq!(
+                    sender.send(peer, &metrics),
+                    Err(PostError::Full),
+                    "capture does not require recovery"
+                );
                 assert_eq!(sender.send(peer, &progress), Err(PostError::Closed));
                 assert_eq!(sender.send(peer, &ack), Err(PostError::Closed));
                 let workspace = sender.workspace_state(peer).unwrap();
@@ -450,59 +521,14 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
                 assert_eq!(sender.take_loss(Some(peer)), None);
                 sender.send(peer, &request).unwrap();
                 receiver.inbound(fixture.remote_inbound(StreamKind::WindowShare).await);
-                let wake = receiver.wake();
-                let messages = tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        let messages = receiver.poll();
-                        if !messages.is_empty() {
-                            return messages;
-                        }
-                        wake.notified().await;
-                    }
-                })
-                .await
-                .unwrap();
-                assert_eq!(messages, [(local, request.clone())]);
+                assert_eq!(receive(&mut receiver).await, [(local, request.clone())]);
                 sender.send(peer, &switch).unwrap();
-                let commands = tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        let commands = receiver.poll();
-                        if !commands.is_empty() {
-                            return commands;
-                        }
-                        wake.notified().await;
-                    }
-                })
-                .await
-                .unwrap();
-                assert_eq!(commands, [(local, switch.clone())]);
-                sender.send(peer, &metrics).unwrap();
-                let rates = tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        let rates = receiver.poll();
-                        if !rates.is_empty() {
-                            return rates;
-                        }
-                        wake.notified().await;
-                    }
-                })
-                .await
-                .unwrap();
-                assert_eq!(rates, [(local, metrics.clone())]);
+                assert_eq!(receive(&mut receiver).await, [(local, switch.clone())]);
+                sender.send_encoder(peer, request.id(), encoder).unwrap();
+                assert_eq!(receive(&mut receiver).await, [(local, metrics.clone())]);
                 assert_eq!(sender.workspace_state(peer).unwrap().transport_epoch, 1);
                 sender.send(peer, &rejoin).unwrap();
-                let receipts = tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        let receipts = receiver.poll();
-                        if !receipts.is_empty() {
-                            return receipts;
-                        }
-                        wake.notified().await;
-                    }
-                })
-                .await
-                .unwrap();
-                assert_eq!(receipts, [(local, rejoin.clone())]);
+                assert_eq!(receive(&mut receiver).await, [(local, rejoin.clone())]);
                 sender.pause_changed(true);
                 assert_eq!(sender.send(peer, &rejoin), Err(PostError::Closed));
                 assert_eq!(sender.send(peer, &metrics), Err(PostError::Closed));
@@ -512,6 +538,7 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
                 sender.pause_changed(false);
                 sender.link_lost(fixture.link, peer, LinkLost::ConnectionLost);
                 assert_eq!(sender.take_loss(Some(peer)), Some(LaneLoss::Interrupted));
+                assert_eq!(sender.send_encoder(peer, request.id(), encoder), Err(PostError::Closed));
                 assert_eq!(sender.send(peer, &request), Err(PostError::Closed));
             }
             drop(sender);

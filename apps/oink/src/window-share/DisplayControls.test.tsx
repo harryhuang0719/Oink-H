@@ -163,10 +163,67 @@ const measured: DisplayPerformance = {
   ...sample, latency: { revision: 1, source: 'source', samples: 23, input_to_present_us: 24700, uncertainty_us: 1246 },
 };
 
+const cadence = {
+  panel_hz: 60, fresh_fps_x10: 597, submitted_fps_x10: 436, repeat_fps_x10: 3,
+  interval_us: 16750, intervals: 119, gaps_over_25ms: 2, callback_us: 1240,
+};
+const withCapture = { ...measured, encoder: { ...sample.encoder!, capture: cadence } };
+
 const progress: TimingDiagnostics = {
   revision: 1, stage: 'waiting_presentation', mac_inputs: 0, windows_inputs: 27, delivered_inputs: 25,
   fresh_frames: 38, presented_frames: null, matched_samples: 0,
 };
+
+it('separates fresh capture, encoding submissions, sent and displayed rates on the source card', async () => {
+  // The source can measure capture even when the viewer predates timing support.
+  vi.mocked(windowShare.sessions).mockResolvedValue([{ ...session, workspace }]);
+  const query = vi.spyOn(windowShare, 'performance').mockResolvedValue(withCapture);
+  render(<Cards/>);
+  fireEvent.click(await screen.findByRole('button', { name: '扩展屏性能' }));
+  const summary = (await screen.findByText('59.7 fps')).closest('summary')!;
+  expect(summary.textContent).toContain('SCK 新帧');
+  const details = summary.closest('details')!;
+  expect(details.open).toBe(false);
+  fireEvent.click(summary);
+  expect(details.open).toBe(true);
+  for (const [label, value] of [
+    ['虚拟屏刷新率', '60 Hz'], ['平均新帧间隔', '16.8 ms'], ['间隔 > 25 ms / 总数', '2 / 119'],
+    ['平均回调延迟', '1.2 ms'], ['提交编码的新帧', '43.6 fps'], ['提交编码的重复帧', '0.3 fps'],
+    ['显示帧率', '42.8 fps'], ['发送帧率 / 上限', '43.9 / 45 fps'],
+  ]) expect(screen.getByText(label).nextElementSibling?.textContent).toBe(value);
+  fireEvent.keyDown(summary, { key: 'Escape' });
+  expect(details.open).toBe(false);
+  expect(query).toHaveBeenCalledExactlyOnceWith(session.id);
+});
+
+it('keeps the Follow disclosure open without carrying data across stale, idle and missing samples', async () => {
+  vi.useFakeTimers();
+  const current = { ...incoming, workspace: { ...capable, resolution: 'follow' as const } };
+  const query = vi.spyOn(viewer, 'performance').mockResolvedValue(withCapture);
+  const { rerender } = render(<DisplayMonitor session={current} viewer/>);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '扩展屏性能' })); });
+  const summary = screen.getByText('SCK 新帧');
+  fireEvent.click(summary);
+  const resized = { ...current, geometry: { ...current.geometry, revision: 2 } };
+  await act(async () => { rerender(<DisplayMonitor session={resized} viewer/>); });
+  expect(summary.textContent).not.toContain('59.7 fps');
+  expect(screen.queryByText('60 Hz')).toBeNull();
+  const idle = { ...cadence, panel_hz: null, fresh_fps_x10: 0, submitted_fps_x10: 0, repeat_fps_x10: 40,
+    interval_us: null, intervals: 0, gaps_over_25ms: 0, callback_us: null };
+  query.mockResolvedValueOnce({ ...sample, encoder: { ...sample.encoder!, revision: 2, capture: idle, sent_fps_x10: 40, reason: 'idle' } })
+    .mockResolvedValueOnce({ ...sample, encoder: { ...sample.encoder!, revision: 2 } });
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(summary.closest('details')?.open).toBe(true);
+  expect(summary.textContent).toContain('0.0 fps');
+  for (const [label, value] of [
+    ['虚拟屏刷新率', '—'], ['平均新帧间隔', '—'], ['间隔 > 25 ms / 总数', '—'], ['平均回调延迟', '—'],
+    ['提交编码的新帧', '0.0 fps'], ['提交编码的重复帧', '4.0 fps'],
+  ]) expect(screen.getByText(label).nextElementSibling?.textContent).toBe(value);
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(screen.queryByText('4.0 fps')).toBeNull();
+  expect(screen.queryByText('提交编码的新帧')).toBeNull();
+  expect(screen.getByText('43.9 / 45 fps')).toBeTruthy();
+});
 
 it.each([false, true])('shows the measured input origin and clock uncertainty on a 0.9.1 device card (Windows=%s)', async windows => {
   const current = { ...(windows ? incoming : session), workspace: capable };
@@ -284,13 +341,15 @@ it('discards late toolbar measurements across reconnect, revision, and idle peri
 
 it('retires a stale measurement even if a refresh stalls in local IPC', async () => {
   vi.useFakeTimers();
-  vi.spyOn(viewer, 'performance').mockResolvedValueOnce(measured)
-    .mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(measured), 1500)))
+  vi.spyOn(viewer, 'performance').mockResolvedValueOnce(withCapture)
+    .mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(withCapture), 1500)))
     .mockResolvedValue({ ...sample, latency: null });
   render(<DisplayMonitor session={{ ...incoming, workspace: capable }} viewer/>);
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '扩展屏性能' })); });
   expect(screen.getByText('24.7 ms')).toBeTruthy();
+  expect(screen.getByText('59.7 fps')).toBeTruthy();
   await act(() => vi.advanceTimersByTimeAsync(2500));
+  expect(screen.queryByText('59.7 fps')).toBeNull();
   expect(screen.queryByText('24.7 ms')).toBeNull();
   expect(screen.getByRole('status').textContent).toBe('性能数据暂不可用');
   await act(() => vi.advanceTimersByTimeAsync(1000));

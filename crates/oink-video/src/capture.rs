@@ -19,8 +19,8 @@ pub struct EncodedFrame {
     pub data: Vec<u8>,
     pub duration: Duration,
     pub timestamp: Instant,
-    /// Fresh WindowServer display time in raw uptime microseconds modulo 2³²,
-    /// independent of the media clock. Retained and untimed pictures have none.
+    /// Fresh WindowServer display time, bounded by the first SCK callback,
+    /// in raw uptime microseconds modulo 2³². Retained and untimed pictures have none.
     pub captured_us: Option<u32>,
     pub geometry: WindowGeometry,
 }
@@ -49,6 +49,15 @@ pub struct CaptureCounters {
     pub target_fps: u64,
     /// Cumulative submission-to-callback time for frames counted in `encoded`.
     pub encode_time_us: u64,
+    /// Verified virtual display frequency, zero if unavailable.
+    pub panel_hz: u64,
+    /// Positive new-picture intervals up to 125 ms and their total duration.
+    pub intervals: u64,
+    pub interval_us: u64,
+    pub gaps_over_25ms: u64,
+    /// Observations where the callback did not precede the reported scanout.
+    pub callback_samples: u64,
+    pub callback_us: u64,
 }
 
 pub type FrameCallback = Arc<dyn Fn(EncodedFrame) + Send + Sync>;
@@ -1040,7 +1049,7 @@ mod tests {
         for (fps, clock) in [
             (30, 60),
             (59, 60),
-            (60, 60),
+            (60, 180),
             (75, 121),
             (90, 121),
             (120, 121),
@@ -1071,13 +1080,19 @@ mod tests {
         let resized = plan(2880, 1800, 30, cold.capture, true);
         assert_eq!((resized.target, resized.capture, resized.update_stream), (30, 60, true));
         let motion = plan(2880, 1800, 60, resized.capture, false);
-        assert_eq!((motion.target, motion.capture, motion.update_stream), (60, 60, false));
+        assert_eq!((motion.target, motion.capture, motion.update_stream), (60, 120, true));
         let warm = plan(2880, 1800, 60, 0, false);
-        assert_eq!((warm.target, warm.capture), (60, 60));
+        assert_eq!((warm.target, warm.capture), (60, 120));
+        let mut clock = warm.capture;
+        for rate in [45, 30, 45, 60] {
+            let step = plan(2880, 1800, rate, clock, false);
+            assert_eq!((step.target, step.capture, step.update_stream), (rate, 120, false));
+            clock = step.capture;
+        }
         // An encoder that can already run at 60 must not hide a stale SCK clock.
         assert!(plan(2880, 1800, 60, 30, false).update_stream);
         let faster = plan(1920, 1200, 120, motion.capture, false);
-        assert_eq!((faster.target, faster.capture, faster.update_stream), (120, 120, true));
+        assert_eq!((faster.target, faster.capture, faster.update_stream), (120, 120, false));
         let idle = plan(1920, 1200, 30, faster.capture, false);
         assert_eq!((idle.target, idle.capture, idle.update_stream), (30, 120, false));
         let cursor = plan(1920, 1200, 30, idle.capture, true);
@@ -1092,48 +1107,101 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[repr(C)]
+    #[derive(Default)]
+    struct Picture {
+        newest: u64,
+        eligible_since: u64,
+        pending: u64,
+        last_display_us: u64,
+        fresh: bool,
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" {
+        fn oink_video_picture_reset(clock: &mut Picture, since: u64);
+        fn oink_video_picture_arrived(clock: &mut Picture, display_time: u64, arrival: u64) -> bool;
+        fn oink_video_picture_submitted(clock: &mut Picture, numer: u32, denom: u32) -> u64;
+        fn oink_video_measure_picture(clock: &mut Picture, out: &mut CaptureCounters, display: u64, arrival: u64);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn capture_intervals_exclude_untimed_hidden_and_idle_edges_without_losing_delayed_frames() {
+        let mut picture = Picture::default();
+        let mut totals = CaptureCounters::default();
+        // SAFETY: Both structs have the native layout and live through all calls.
+        unsafe {
+            for (display, arrival) in [
+                (100_000, 99_000),
+                (125_000, 126_000),
+                (150_001, 151_501),
+                (275_001, 275_101),
+                (400_002, 400_102),
+            ] {
+                oink_video_measure_picture(&mut picture, &mut totals, display, arrival);
+            }
+            assert_eq!(
+                (totals.intervals, totals.interval_us, totals.gaps_over_25ms),
+                (3, 175_001, 2)
+            );
+            assert_eq!((totals.callback_samples, totals.callback_us), (4, 2_700));
+            oink_video_measure_picture(&mut picture, &mut totals, 0, 403_000);
+            oink_video_measure_picture(&mut picture, &mut totals, 420_000, 421_000);
+            oink_video_picture_reset(&mut picture, 425_000);
+            oink_video_measure_picture(&mut picture, &mut totals, 436_667, 437_667);
+            assert_eq!((totals.screen_frames, totals.intervals), (8, 3));
+            assert_eq!((totals.callback_samples, totals.callback_us), (6, 4_700));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_predicted_scanout_cannot_match_input_that_arrives_after_the_picture() {
+        let mut picture = Picture::default();
+        // SAFETY: Uses a live repr(C) clock and a 1:1 nanosecond timebase.
+        unsafe {
+            assert!(oink_video_picture_arrived(&mut picture, 18_000_000, 10_000_000));
+            assert_eq!(oink_video_picture_submitted(&mut picture, 1, 1), 10_000);
+            assert!(!oink_video_picture_arrived(&mut picture, 18_000_000, 19_000_000));
+            oink_video_picture_reset(&mut picture, 29_000_000);
+            assert!(oink_video_picture_arrived(&mut picture, 32_000_000, 28_000_000));
+            assert_eq!(oink_video_picture_submitted(&mut picture, 1, 1), 0);
+            assert!(oink_video_picture_arrived(&mut picture, 34_000_000, 35_000_000));
+            assert_eq!(oink_video_picture_submitted(&mut picture, 1, 1), 34_000);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn only_new_visible_screen_pictures_carry_a_capture_time() {
-        #[repr(C)]
-        #[derive(Default)]
-        struct Picture {
-            newest: u64,
-            eligible_since: u64,
-            pending: u64,
-            fresh: bool,
-        }
-        unsafe extern "C" {
-            fn oink_video_picture_reset(clock: &mut Picture, since: u64);
-            fn oink_video_picture_arrived(clock: &mut Picture, display_time: u64) -> bool;
-            fn oink_video_picture_submitted(clock: &mut Picture, numer: u32, denom: u32) -> u64;
-        }
         let mut picture = Picture::default();
         // SAFETY: Native calls only mutate this repr(C) state during the call.
         // The 125/3 timebase corresponds to 24 ticks per microsecond.
         unsafe {
-            assert!(oink_video_picture_arrived(&mut picture, 24_000));
-            assert!(!oink_video_picture_arrived(&mut picture, 24_000));
-            assert!(!oink_video_picture_arrived(&mut picture, 23_999));
+            assert!(oink_video_picture_arrived(&mut picture, 24_000, 24_000));
+            assert!(!oink_video_picture_arrived(&mut picture, 24_000, 24_000));
+            assert!(!oink_video_picture_arrived(&mut picture, 23_999, 23_999));
             assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 1000);
             assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 0);
-            assert!(oink_video_picture_arrived(&mut picture, 48_000));
-            assert!(oink_video_picture_arrived(&mut picture, 0));
+            assert!(oink_video_picture_arrived(&mut picture, 48_000, 48_000));
+            assert!(oink_video_picture_arrived(&mut picture, 0, 0));
             assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 0);
-            assert!(!oink_video_picture_arrived(&mut picture, 48_000));
+            assert!(!oink_video_picture_arrived(&mut picture, 48_000, 48_000));
 
             oink_video_picture_reset(&mut picture, u64::MAX);
-            assert!(oink_video_picture_arrived(&mut picture, 72_000));
+            assert!(oink_video_picture_arrived(&mut picture, 72_000, 72_000));
             oink_video_picture_reset(&mut picture, 96_000);
             // Retained IDR on restore, then a queued pre-restore SCK sample.
             assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 0);
-            assert!(oink_video_picture_arrived(&mut picture, 90_000));
+            assert!(oink_video_picture_arrived(&mut picture, 90_000, 90_000));
             assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 0);
-            assert!(oink_video_picture_arrived(&mut picture, 96_000));
-            assert!(oink_video_picture_arrived(&mut picture, 120_000));
+            assert!(oink_video_picture_arrived(&mut picture, 96_000, 96_000));
+            assert!(oink_video_picture_arrived(&mut picture, 120_000, 120_000));
             assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 5000);
-            assert!(oink_video_picture_arrived(&mut picture, 144_000));
+            assert!(oink_video_picture_arrived(&mut picture, 144_000, 144_000));
             assert_eq!(oink_video_picture_submitted(&mut picture, 125, 0), 0);
-            assert!(oink_video_picture_arrived(&mut picture, 24 << 32));
+            assert!(oink_video_picture_arrived(&mut picture, 24 << 32, 24 << 32));
             assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 1 << 32);
         }
     }
@@ -1241,7 +1309,7 @@ mod tests {
         }
         // SAFETY: Pure timing arithmetic; no capture or display is opened.
         unsafe {
-            for (clock, fps) in [(60, 30), (120, 60), (144, 48)] {
+            for (clock, fps) in [(60, 30), (120, 60), (144, 48), (180, 60), (180, 45), (180, 30)] {
                 let last = 1_000_000;
                 let deadline = last + 1_000_000 / u64::from(fps);
                 let intermediate = last + 1_000_000 / u64::from(clock);

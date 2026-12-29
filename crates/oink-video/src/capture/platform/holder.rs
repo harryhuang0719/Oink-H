@@ -68,13 +68,14 @@ impl Mode {
         Ok(())
     }
 
-    // Keep the logical desktop unchanged. For a 60 Hz Retina request, prefer
-    // the previous release's 2×30 mode over giving up the backing resolution.
+    // For 60 fps try integer multiples before the requested clock. Never
+    // sacrifice logical size or HiDPI merely to obtain more refreshes.
     fn candidates(self) -> impl Iterator<Item = Self> {
         // SAFETY: Pure calculation on a validated frame rate.
         let clock = unsafe { oink_vdisplay_source_hz(self.hz) };
         [
             (clock != self.hz).then_some(Self { hz: clock, ..self }),
+            (self.hz == 60).then_some(Self { hz: 120, ..self }),
             Some(self),
             (self.hz > 60).then_some(Self { hz: 60, ..self }),
             (self.hz == 60).then_some(Self {
@@ -313,8 +314,13 @@ mod tests {
                 Ok(true)
             })
             .unwrap();
-        assert_eq!(accepted, RETINA);
-        assert_eq!(attempts, [RETINA]);
+        let fast = Mode { hz: 180, ..RETINA };
+        let double = Mode { hz: 120, ..RETINA };
+        assert_eq!(RETINA.configure(|mode| Ok(mode.hz <= 120)).unwrap(), double);
+        assert_eq!(accepted, fast);
+        assert_eq!(attempts, [fast]);
+        assert_eq!(RETINA.verify_reply(fast).unwrap(), fast);
+        assert_eq!(RETINA.configure(|mode| Ok(mode.hz == 60)).unwrap(), RETINA);
 
         attempts.clear();
         let reduced = RETINA
@@ -324,7 +330,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(reduced, Mode { hz: 30, ..RETINA });
-        assert_eq!(attempts, [RETINA, reduced]);
+        assert_eq!(attempts, [fast, double, RETINA, reduced]);
 
         let single = RETINA.configure(|mode| Ok(mode.density == 1)).unwrap();
         assert_eq!(single, Mode { density: 1, ..RETINA });
@@ -337,7 +343,7 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(error.to_string(), "stale_extended_display");
-        assert_eq!(attempts, [RETINA]);
+        assert_eq!(attempts, [fast]);
     }
 
     #[test]
@@ -411,7 +417,8 @@ mod tests {
         .unwrap();
         let request = receive::<Create>(&mut child).unwrap();
         assert!(request.mode.verify_reply(RETINA).is_err());
-        assert!(request.mode.verify_reply(Mode { hz: 120, ..follow }).is_err());
+        assert_eq!(request.mode.verify_reply(Mode { hz: 120, ..follow }).unwrap().hz, 120);
+        assert!(request.mode.verify_reply(Mode { hz: 121, ..follow }).is_err());
         assert!(request.mode.verify_reply(Mode { density: 0, ..follow }).is_err());
         assert_eq!(request.mode.verify_reply(follow).unwrap(), follow);
     }
