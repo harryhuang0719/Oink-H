@@ -305,6 +305,7 @@ pub fn shuttle_probe(
     ensure!(live == window, "transfer changed the initial frame: {:?}", live.frame);
 
     for tile in [WindowTile::Left, WindowTile::Right, WindowTile::Fill] {
+        let desktop = Desktop::read(display, bounds)?;
         let target = desktop.extension.tile(tile);
         live.frame = desktop
             .arrange(live, target, true, || true)
@@ -323,6 +324,7 @@ pub fn shuttle_probe(
     // Exercise the non-activating scene path without opening a second window
     // or allowing the probe to choose any other process as a target.
     ensure!(focused_fixture(child)?.key == window.key, "fixture lost focus");
+    let desktop = Desktop::read(display, bounds)?;
     desktop.eligible(live).context("rechecking the test subject")?;
     let destination = desktop
         .mac
@@ -337,6 +339,12 @@ pub fn shuttle_probe(
     live.frame = desktop
         .arrange(live, window.frame, false, || true)
         .context("undoing scene placement")?;
+    ensure!(
+        live == window,
+        "scene undo changed the original frame: {:?} -> {:?}",
+        window.frame,
+        live.frame
+    );
     Ok((window.frame, sent, live.frame))
 }
 
@@ -431,6 +439,18 @@ unsafe extern "C" {
     fn oink_shuttle_scan(display: NativeRect, extension: bool, out: *mut NativeWindow, capacity: usize) -> usize;
     fn oink_shuttle_focus(allowed_pid: i32, window: *mut NativeWindow) -> i32;
     fn oink_shuttle_eligible(window: NativeWindow, from: NativeScreen, extension: NativeScreen) -> i32;
+    #[cfg(test)]
+    fn oink_shuttle_shrink_first(start: NativeRect, target: NativeRect, destination: NativeRect) -> bool;
+    #[cfg(test)]
+    fn oink_shuttle_resolve(
+        extension: NativeScreen,
+        from: NativeScreen,
+        to: NativeScreen,
+        screens: *const NativeScreen,
+        n: i32,
+        target: *const NativeRect,
+        area: *mut NativeRect,
+    ) -> bool;
     fn oink_shuttle_arrange(
         request: *const NativeMove,
         extension: NativeScreen,
@@ -474,6 +494,71 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn portrait_to_laptop_shrinks_before_crossing_but_growth_is_applied_at_destination() {
+        let portrait = rect(1728., 24., 540., 1896.);
+        let laptop = rect(0., 33., 1728., 1006.);
+        let home = rect(32., 695., 480., 312.);
+        let first = |a: WindowRect, b: WindowRect, size: WindowRect| {
+            // SAFETY: pure native decision on three by-value rectangles.
+            unsafe { oink_shuttle_shrink_first(a.into(), b.into(), size.into()) }
+        };
+        assert!(first(portrait, home, laptop));
+        assert!(first(rect(0., 0., 1920., 700.), home, laptop));
+        assert!(!first(home, portrait, rect(1728., 24., 1080., 1896.)));
+        assert!(!first(portrait, rect(0., 33., 900., 500.), laptop));
+        assert!(!first(rect(32., 50., 720., 600.), home, laptop));
+    }
+
+    #[test]
+    fn focus_can_change_dock_insets_but_not_the_binding_or_target_safety() {
+        let d = desktop();
+        let extension = d.extension;
+        let from = d.mac[0];
+        let target = extension.tile(WindowTile::Left);
+        let resolve = |source: Screen, dest: Screen, target: WindowRect| {
+            let screens: [NativeScreen; 2] = [dest.into(), source.into()];
+            let mut visible = NativeRect::default();
+            // SAFETY: Both native records and the target remain valid for
+            // this synchronous geometry check. No system display is read.
+            let ok = unsafe {
+                oink_shuttle_resolve(
+                    extension.into(),
+                    from.into(),
+                    extension.into(),
+                    screens.as_ptr(),
+                    screens.len() as i32,
+                    &target.into(),
+                    &mut visible,
+                )
+            };
+            ok.then(|| WindowRect::from(visible))
+        };
+        let mut before = from;
+        before.visible.height -= 2.;
+        assert_eq!(resolve(before, extension, target), Some(extension.visible));
+        let mut smaller = extension;
+        smaller.visible.height -= 2.;
+        assert_eq!(
+            resolve(from, smaller, target),
+            None,
+            "the old tile overlaps the new Dock"
+        );
+        assert_eq!(
+            resolve(from, smaller, smaller.tile(WindowTile::Left)),
+            Some(smaller.visible)
+        );
+        let mut moved = from;
+        moved.bounds.x += 1.;
+        assert_eq!(resolve(moved, extension, target), None);
+        let mut replaced = extension;
+        replaced.id += 1;
+        assert_eq!(resolve(from, replaced, target), None);
+        let mut changed = extension;
+        changed.bounds.width += 1.;
+        assert_eq!(resolve(from, changed, target), None);
     }
 
     #[test]

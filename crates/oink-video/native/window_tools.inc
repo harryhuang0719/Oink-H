@@ -224,23 +224,34 @@ static BOOL shuttle_current(ShuttleKey key, const CGRect *frame) {
         && (!frame || CGRectEqualToRect(*frame, shuttle_rect(live.frame)));
 }
 
-static BOOL shuttle_screen_equal(ShuttleScreen a, ShuttleScreen b) {
-    return a.id == b.id && CGRectEqualToRect(shuttle_rect(a.bounds), shuttle_rect(b.bounds))
-        && CGRectEqualToRect(shuttle_rect(a.visible), shuttle_rect(b.visible));
+static BOOL shuttle_same_display(ShuttleScreen a, ShuttleScreen b) {
+    return a.id == b.id && CGRectEqualToRect(shuttle_rect(a.bounds), shuttle_rect(b.bounds));
 }
 
-// Even a Mac-to-Mac scene placement depends on the original, exclusive
-// extension. Check all three snapshots against one fresh AppKit layout.
-static BOOL shuttle_arranged(ShuttleScreen extension, ShuttleScreen from, ShuttleScreen to) {
+// Focus can change Dock insets during the very move being verified. Insets
+// are not monitor identity. Never tolerate an ID or bounds change, and still
+// require explicit arrangements to fit the current destination work area.
+bool oink_shuttle_resolve(ShuttleScreen extension, ShuttleScreen from, ShuttleScreen to,
+                          const ShuttleScreen *screens, int32_t n, const OinkRect *target, OinkRect *area) {
+    if (n < 2 || !shuttle_same_display(extension, screens[0])) return false;
+    bool source = false;
+    const ShuttleScreen *destination = NULL;
+    for (int32_t i = 0; i < n; i++) {
+        if (shuttle_same_display(from, screens[i])) source = true;
+        if (shuttle_same_display(to, screens[i])) destination = &screens[i];
+    }
+    if (!source || !destination) return false;
+    if (target && !CGRectContainsRect(shuttle_rect(destination->visible), shuttle_rect(*target))) return false;
+    if (area) *area = destination->visible;
+    return true;
+}
+
+// oink_shuttle_screens revalidates isolation even for a Mac-to-Mac scene.
+static BOOL shuttle_arranged(ShuttleScreen extension, ShuttleScreen from, ShuttleScreen to,
+                              const OinkRect *target, OinkRect *area) {
     ShuttleScreen screens[32];
     int32_t n = oink_shuttle_screens(extension.id, extension.bounds, screens, 32);
-    if (n < 2 || !shuttle_screen_equal(extension, screens[0])) return NO;
-    BOOL source = NO, destination = NO;
-    for (int32_t i = 0; i < n; i++) {
-        if (shuttle_screen_equal(from, screens[i])) source = YES;
-        if (shuttle_screen_equal(to, screens[i])) destination = YES;
-    }
-    return source && destination;
+    return oink_shuttle_resolve(extension, from, to, screens, n, target, area);
 }
 
 static int32_t shuttle_open(ShuttleWindow subject, CFAbsoluteTime deadline, AXUIElementRef *out) {
@@ -267,7 +278,7 @@ int32_t oink_shuttle_eligible(ShuttleWindow subject, ShuttleScreen from, Shuttle
         if (!movable) return ShuttleUnsupported;
         if (!CGRectEqualToRect(frame, shuttle_rect(subject.frame)) || CFAbsoluteTimeGetCurrent() >= deadline)
             return ShuttleUnavailable;
-        if (!shuttle_arranged(extension, from, from)) return ShuttleDisplay;
+        if (!shuttle_arranged(extension, from, from, NULL, NULL)) return ShuttleDisplay;
         if (!shuttle_current(subject.key, &frame) || NSEvent.pressedMouseButtons || CFAbsoluteTimeGetCurrent() >= deadline)
             return ShuttleUnavailable;
         return 0;
@@ -282,11 +293,12 @@ typedef struct {
     const void *context;
     CFAbsoluteTime deadline;
     bool arrange;
+    OinkRect visible;
 } ShuttleJob;
 
 // Synchronous worker only. While a move is in flight the CG frame may lag
 // AX; both must agree exactly before the first write and at settlement.
-static int32_t shuttle_ready(const ShuttleJob *job, BOOL exact, CGRect *frame) {
+static int32_t shuttle_ready(ShuttleJob *job, BOOL exact, CGRect *frame) {
     const ShuttleMove *move = job->move;
     if (!job->active(job->context) || NSEvent.pressedMouseButtons) return ShuttleCancelled;
     if (CFAbsoluteTimeGetCurrent() >= job->deadline) return ShuttleFailed;
@@ -297,7 +309,8 @@ static int32_t shuttle_ready(const ShuttleJob *job, BOOL exact, CGRect *frame) {
         if (shuttle_focus(move->window.key.pid, YES, &focused) != 0
             || !shuttle_same(move->window.key, focused.key)) return ShuttleUnavailable;
     }
-    if (!shuttle_arranged(job->extension, move->from, move->to)) return ShuttleDisplay;
+    if (!shuttle_arranged(job->extension, move->from, move->to,
+                          job->arrange ? &move->target : NULL, &job->visible)) return ShuttleDisplay;
     if (!shuttle_current(move->window.key, exact ? frame : NULL)) return ShuttleUnavailable;
     if (CFAbsoluteTimeGetCurrent() >= job->deadline) return ShuttleFailed;
     if (NSEvent.pressedMouseButtons || !job->active(job->context)) return ShuttleCancelled;
@@ -311,17 +324,38 @@ static CGPoint shuttle_origin(const ShuttleJob *job, CGSize size) {
     CGRect frame = shuttle_rect(job->move->target);
     if (!job->arrange) return frame.origin;
     frame.size = size;
-    OinkRect area = job->move->to.visible;
+    OinkRect area = job->visible;
     return shuttle_rect(oink_vdisplay_return_frame(shuttle_frame(frame), area, area)).origin;
 }
 
-static int32_t shuttle_apply(const ShuttleJob *job, OinkRect *actual) {
+// Carrying a portrait-height window into a shorter display can trigger
+// AppKit's own fit while AX is restoring its width. Shrink it in place
+// first when possible. Never grow a window against the source limits.
+bool oink_shuttle_shrink_first(OinkRect start, OinkRect target, OinkRect destination) {
+    return (start.width > destination.width || start.height > destination.height)
+        && target.width <= start.width && target.height <= start.height
+        && target.width <= destination.width && target.height <= destination.height;
+}
+
+static int32_t shuttle_resize(ShuttleJob *job, CGRect *frame) {
+    AXError resized = ax_set_size(job->window, shuttle_rect(job->move->target).size);
+    if (job->arrange && resized != kAXErrorSuccess && resized != kAXErrorAttributeUnsupported)
+        return ShuttleFailed;
+    return shuttle_ready(job, NO, frame);
+}
+
+static int32_t shuttle_apply(ShuttleJob *job, OinkRect *actual) {
     const ShuttleMove *move = job->move;
     CGRect frame = CGRectZero, target = shuttle_rect(move->target);
     int32_t status = shuttle_ready(job, YES, &frame);
     if (status) return status;
     if (!CGRectEqualToRect(frame, shuttle_rect(move->window.frame))) return ShuttleUnavailable;
     BOOL resizing = !CGSizeEqualToSize(frame.size, target.size);
+    if (resizing && move->from.id != move->to.id
+        && oink_shuttle_shrink_first(move->window.frame, move->target, job->visible)) {
+        status = shuttle_resize(job, &frame);
+        if (status) return status;
+    }
     CGPoint origin = shuttle_origin(job, frame.size);
     if (!CGPointEqualToPoint(frame.origin, origin)) {
         if (ax_set_point(job->window, origin) != kAXErrorSuccess) return ShuttleFailed;
@@ -333,10 +367,7 @@ static int32_t shuttle_apply(const ShuttleJob *job, OinkRect *actual) {
     if (resizing) {
         // Moving to a smaller screen may itself have changed the size.
         if (!CGSizeEqualToSize(frame.size, target.size)) {
-            AXError resized = ax_set_size(job->window, target.size);
-            if (job->arrange && resized != kAXErrorSuccess && resized != kAXErrorAttributeUnsupported)
-                return ShuttleFailed;
-            status = shuttle_ready(job, NO, &frame);
+            status = shuttle_resize(job, &frame);
             if (status) return status;
         }
         origin = shuttle_origin(job, frame.size);
@@ -388,7 +419,7 @@ static int32_t shuttle_move(const ShuttleMove *move, ShuttleScreen extension, bo
         if (extension.id != move->display || !valid_rect(shuttle_rect(move->target))
             || !oink_vdisplay_window_on(move->target, move->to.bounds)
             || !oink_vdisplay_window_on(move->window.frame, move->from.bounds)) return ShuttleDisplay;
-        ShuttleJob job = { move, extension, NULL, active, context, CFAbsoluteTimeGetCurrent() + 0.8, arrange };
+        ShuttleJob job = { move, extension, NULL, active, context, CFAbsoluteTimeGetCurrent() + 0.8, arrange, move->to.visible };
         int32_t status = shuttle_open(move->window, job.deadline, &job.window);
         if (status) return status;
         status = shuttle_apply(&job, actual);
