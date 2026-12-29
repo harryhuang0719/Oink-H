@@ -35,6 +35,7 @@ export const viewer = {
   /** `native` is set when the window shows the stream itself and has already answered the offer. */
   attach: (initialResolution?: ViewerTransport, transportEpoch?: number) => transport.shell<{
     session: WindowSession; language: string; native?: NativeStatus | null;
+    pinned: boolean; fullscreen: boolean;
     control_epoch?: number;
     resolution_request?: ResolutionRequest | null;
   }>(
@@ -46,6 +47,8 @@ export const viewer = {
   minimize: () => transport.shell<void>('viewer_minimize', { generation: generation() }),
   restore: (sessionId: string) => transport.shell<void>('viewer_restore', { sessionId }),
   fullscreen: (fullscreen: boolean) => transport.shell<void>('viewer_fullscreen', { generation: generation(), fullscreen }),
+  pin: (pinned: boolean, transportEpoch: number) =>
+    transport.shell<boolean>('viewer_pin', { generation: generation(), transportEpoch, pinned }),
   stats: (rate: PresentedRate) => transport.shell<void>('viewer_stats', { generation: generation(), rate }),
   performance: () => transport.shell<DisplayPerformance>('viewer_performance', { generation: generation() }),
 };

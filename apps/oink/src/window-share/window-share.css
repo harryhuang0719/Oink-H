@@ -39,6 +39,20 @@ html[data-view="viewer"], html[data-view="viewer"] body, html[data-view="viewer"
 .window-viewer .window-viewer__actions .window-viewer__windows { background: #344b68; color: #f1f7ff; }
 .window-viewer .window-viewer__actions .window-viewer__windows:hover { background: #41618b; }
 .window-viewer__windows svg { width: 14px; height: 14px; fill: currentColor; }
+.window-viewer__pin {
+  display: inline-grid; place-items: center; width: 32px; padding: 0; border: 0; border-radius: 6px;
+  background: #303237; color: inherit; cursor: pointer;
+}
+.window-viewer__pin svg {
+  width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round;
+  stroke-linecap: round; fill: none; transform: rotate(35deg);
+}
+.window-viewer__pin:hover:enabled { background: #41444c; }
+.window-viewer__pin[aria-pressed="true"] { background: #344b68; color: #bdddff; }
+.window-viewer__pin[aria-pressed="true"] svg { fill: currentColor; transform: none; }
+.window-viewer__pin:active:enabled { background: #41618b; }
+.window-viewer__pin:disabled { opacity: .55; cursor: default; }
+.window-viewer__pin[aria-busy="true"] { cursor: progress; }
 .window-viewer .window-viewer__actions .window-viewer__stop { color: #ffb6bf; background: #ff77901c; }
 .window-viewer .window-viewer__actions .window-viewer__stop:hover { background: #ff779036; }
 .window-viewer__compact { display: none; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
@@ -65,11 +79,11 @@ html[data-view="viewer"], html[data-view="viewer"] body, html[data-view="viewer"
   .window-viewer__switch { display: none; }
   .window-viewer .window-viewer__actions button { min-width: 32px; padding-inline: 6px; }
 }
-@media (max-width: 370px) {
+@media (max-width: 412px) {
   .window-viewer__actions { flex-wrap: wrap; justify-content: end; padding-block: 5px; }
   .window-viewer__actions select { flex-basis: 100%; }
   .window-viewer__actions .window-viewer__switch { display: inline; }
 }
-@media (max-width: 310px) {
+@media (max-width: 368px) {
   .window-viewer__actions .window-viewer__switch { display: none; }
 }

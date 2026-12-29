@@ -18,6 +18,8 @@ With 0.9.2 on both ends, the active pair also exchanges recent aggregate counts 
 
 With 0.9.3 on both ends, the Mac can also share the virtual refresh rate, fresh and repeated frame rates, aggregate frame intervals, long-gap counts and average capture callback delay. These readings do not include individual frame timestamps or images.
 
+With 0.9.4 on both ends, the native Windows viewer can report monitor refresh, average frame reception time, average and maximum decode queue time and a count of replaced pictures. No monitor identifier is included. Pinning a viewer affects only that local window and does not grant any remote permissions.
+
 Only the person at the Mac can move a foreground window with the local button, menu or shortcut. For Mac-initiated sessions, Oink-H keeps a small local history of window numbers, process identities and positions, not titles or documents. A later local start to the same paired device may move eligible open windows back onto the shared display automatically. To prevent this, move those windows back to the Mac before stopping. A Windows-initiated request does not read or replace that history.
 
 ## Original Oink reporting and services notice

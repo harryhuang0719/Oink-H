@@ -59,7 +59,7 @@ export interface NativeStatus {
   /** Why presentation ended. */
   error: string | null;
 }
-/** First use: 1920×1200/30. Adaptive 1800p and Follow have a 60 fps ceiling. */
+/** First use: 1920×1200/30. Adaptive HiDPI and Follow have a 60 fps ceiling. */
 export type ViewerTransport = 'fixed_800p' | 'fixed_1000p' | 'fixed_1200p' | 'fixed_1600p' | 'fixed_1800p' | 'follow';
 export type DisplayCommand = { kind: 'show'; visible: boolean } | { kind: 'resolution'; resolution: ViewerTransport };
 export interface DisplayWorkspace {
@@ -91,6 +91,14 @@ export interface EncoderSample {
   reason: DisplayPace;
   capture?: CaptureSample | null;
 }
+/** Native receiver breakdown for the same window as the presentation rate. */
+export interface DeliverySample {
+  receive_us: number | null;
+  queue_us: number | null;
+  queue_max_us: number | null;
+  superseded: number;
+  refresh_hz: number | null;
+}
 export interface ViewerSample {
   revision: number;
   presented_fps_x10: number;
@@ -99,6 +107,7 @@ export interface ViewerSample {
   receive_to_present_us: number | null;
   dropped: number;
   overloaded: boolean;
+  delivery?: DeliverySample | null;
 }
 export interface InputLatency {
   revision: number;

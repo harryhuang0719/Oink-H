@@ -3291,21 +3291,49 @@ impl CaptureLoop for Driver {
                 self.adapter.router_mut().set_input_suspended(true);
             }
         }
-        while let Some(command) = self.shared.commands.pop() {
+        // Limit the scan to the current FIFO snapshot. A producer refilling
+        // the queue cannot keep the input thread here indefinitely. Only W0
+        // absolute moves from the viewer can replace each other; even state
+        // and overflow markers are ordering fences.
+        use super::commands::Batch;
+        use oink_foundation::window_share::WindowInputEvent;
+        let mut pending = None;
+        for _ in 0..self.shared.commands.pending() {
+            let Some(command) = self.shared.commands.pop() else {
+                break;
+            };
+            if let Some(previous) = pending.take()
+                && !matches!(&command, Batch::Action(next)
+                    if matches!(&next.command, InputCommand::WindowShareInput(input)
+                        if crate::window_share::replaces_pointer(input, &previous)))
+            {
+                self.command(InputCommand::WindowShareInput(previous));
+            }
             match command {
-                super::commands::Batch::Action(command) => self.queued(command),
-                super::commands::Batch::WindowReset => {
+                Batch::Action(super::drag::Queued {
+                    command: InputCommand::WindowShareInput(input),
+                    ..
+                }) if input.origin.device_id != self.local
+                    && matches!(input.event, WindowInputEvent::Pointer { .. }) =>
+                {
+                    pending = Some(input);
+                }
+                Batch::Action(command) => self.queued(command),
+                Batch::WindowReset => {
                     // The owner closes this session when its sole sender goes away.
                     self.window_share_output = None;
                     self.adapter.router_mut().clear_window_share();
                     self.outputs(None);
                 }
-                super::commands::Batch::State => {
+                Batch::State => {
                     for command in self.shared.commands.take_state() {
                         self.queued(command.queued());
                     }
                 }
             }
+        }
+        if let Some(input) = pending {
+            self.command(InputCommand::WindowShareInput(input));
         }
         let safety = self.inject.backend().input_safety();
         if safety != self.input_safety {
@@ -3349,7 +3377,7 @@ impl CaptureLoop for Driver {
         }
         self.cursor_resume();
         self.cursor_diagnostics();
-        let mut more = false;
+        let mut more = self.shared.commands.pending() != 0;
         if !self.stopping {
             loop {
                 if !self.read() {

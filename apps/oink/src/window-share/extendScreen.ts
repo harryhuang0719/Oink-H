@@ -20,7 +20,11 @@ for (const value of Object.keys(fixedResolutions) as Array<keyof typeof fixedRes
   const size = `${width} × ${height}${scale === 2 ? ' · HiDPI' : ''}`;
   const standard = { value, label: `${size} · 30 fps` };
   fixedOptions.push(standard);
-  enhancedOptions.push(value === 'fixed_1800p' ? { value, label: `${size} · ≤ 60 fps` } : standard);
+  enhancedOptions.push(scale === 2 ? { value, label: `${size} · ≤ 60 fps` } : standard);
+}
+
+export function adaptiveResolution(value: ViewerTransport) {
+  return value === 'follow' || fixedResolutions[value].scale === 2;
 }
 
 export function resolutionOptions(enhanced = false): ResolutionOption[] {

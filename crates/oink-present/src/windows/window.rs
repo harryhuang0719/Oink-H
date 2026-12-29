@@ -41,6 +41,8 @@ pub(crate) struct PictureWindow {
     parent: isize,
     shared: Arc<Shared>,
     refresh_hz: AtomicU32,
+    visibility_epoch: AtomicU32,
+    requested_visible: AtomicBool,
 }
 
 impl PictureWindow {
@@ -110,6 +112,8 @@ impl PictureWindow {
             parent,
             shared,
             refresh_hz: AtomicU32::new(0),
+            visibility_epoch: AtomicU32::new(0),
+            requested_visible: AtomicBool::new(false),
         })
     }
 
@@ -144,10 +148,17 @@ impl PictureWindow {
     /// can still have WS_VISIBLE and a full-sized child.
     pub fn visible(&self) -> bool {
         self.hwnd().is_some_and(|hwnd| {
-            self.shared.clip.load(Ordering::Acquire) != 0
+            self.requested_visible.load(Ordering::Acquire)
+                && self.shared.clip.load(Ordering::Acquire) != 0
                 // SAFETY: read-only queries on the child and its owning viewer.
                 && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(HWND(self.parent as _)).as_bool() }
         })
+    }
+
+    /// A hide and restore can both happen within one call to Present.
+    pub(super) fn visible_epoch(&self) -> Option<u32> {
+        let epoch = self.visibility_epoch.load(Ordering::Acquire);
+        self.visible().then_some(epoch)
     }
 
     pub fn cursor_available(&self) -> bool {
@@ -200,6 +211,9 @@ impl PictureWindow {
         if let Some(hwnd) = self.hwnd()
             && self.shared.clip.swap(height, Ordering::AcqRel) != height
         {
+            if height == 0 {
+                self.visibility_epoch.fetch_add(1, Ordering::AcqRel);
+            }
             // SAFETY: no pointers cross threads. The owner reads the latest height.
             let _ = unsafe { PostMessageW(Some(hwnd), UPDATE_CLIP, WPARAM(0), LPARAM(0)) };
         }
@@ -212,6 +226,9 @@ impl PictureWindow {
 
     fn show(&self, visible: bool) {
         if let Some(hwnd) = self.hwnd() {
+            if self.requested_visible.swap(visible, Ordering::AcqRel) && !visible {
+                self.visibility_epoch.fetch_add(1, Ordering::AcqRel);
+            }
             // Shown without activation: the viewer window keeps the focus.
             // SAFETY: as in `place`; the request is posted, never waited for.
             let _ = unsafe { ShowWindowAsync(hwnd, if visible { SW_SHOWNA } else { SW_HIDE }) };
@@ -456,13 +473,19 @@ mod tests {
             shown(picture.handle()) && cursor.is_none_or(shown)
         });
 
-        assert!(picture.visible());
+        let epoch = picture.visible_epoch().expect("visible picture");
         picture.clip_height(Some(0));
         assert!(!picture.visible(), "fully clipped pictures produce no timing samples");
         picture.clip_height(None);
+        let restored = picture.visible_epoch().expect("unclipped picture");
+        assert_ne!(restored, epoch);
         // A minimized viewer hides both layers, but the same child and
         // cursor must resume without rebuilding the decoder or stealing focus.
         picture.hide();
+        assert!(
+            picture.visible_epoch().is_none(),
+            "hide must fence timing before the next pump"
+        );
         wait_for("the hidden picture and cursor", &mut || {
             !shown(picture.handle()) && cursor.is_none_or(|hwnd| !shown(hwnd))
         });
@@ -471,7 +494,7 @@ mod tests {
         wait_for("the restored picture and cursor", &mut || {
             shown(picture.handle()) && cursor.is_none_or(shown)
         });
-        assert!(picture.visible());
+        assert_ne!(picture.visible_epoch().expect("restored picture"), restored);
         let here = window_at(centre.0, centre.1);
         ask.send(()).unwrap();
         wait_for("the browser's answer", &mut || browser.is_finished());

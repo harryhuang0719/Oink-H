@@ -7,7 +7,7 @@ import { shell } from '../api/client';
 import { revealWhenReady } from '../window/ready';
 import { viewer, type ResolutionRequest } from './api';
 import { shareErrorText } from './errors';
-import { fixedResolutions, resolutionOptions } from './extendScreen';
+import { adaptiveResolution, fixedResolutions, resolutionOptions } from './extendScreen';
 import { DisplayMonitor } from './DisplayMonitor';
 import { PLAYBACK_WINDOW_MS, PRESENTED_WINDOW_MS, presentedSampler } from './presented';
 import { receiveWindow } from './receiver';
@@ -63,6 +63,10 @@ export function ViewerApp() {
   const [presentedRevision, setPresentedRevision] = useState(0);
   const [inputCompatible, setInputCompatible] = useState(true);
   const [fullscreen, setFullscreen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinFailed, setPinFailed] = useState(false);
+  const chromeBusy = useRef(false);
   const [choice, setChoice] = useState<Choice | null>(null);
   const [rate, setRate] = useState<{ revision: number; fps: number } | null>(null);
   const sequence = useRef(0);
@@ -86,8 +90,27 @@ export function ViewerApp() {
   const video = useRef<HTMLVideoElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const changeFullscreen = useCallback((next: boolean) => {
-    void viewer.fullscreen(next).then(() => setFullscreen(next)).catch(() => {});
+    if (chromeBusy.current) return;
+    chromeBusy.current = true;
+    setSwitchFailed(false);
+    void viewer.fullscreen(next).then(() => {
+      setFullscreen(next);
+      if (next) { setPinned(false); setPinFailed(false); }
+    }).catch(() => setSwitchFailed(true)).finally(() => { chromeBusy.current = false; });
   }, []);
+  const togglePin = () => {
+    if (chromeBusy.current || closing.current || fullscreen || reconnecting || session?.state !== 'ready') return;
+    chromeBusy.current = true;
+    setPinBusy(true);
+    setPinFailed(false);
+    void viewer.pin(!pinned, epoch).then(applied => {
+      setPinned(applied);
+      if (applied === pinned) setPinFailed(true);
+    }).catch(() => setPinFailed(true)).finally(() => {
+      chromeBusy.current = false;
+      setPinBusy(false);
+    });
+  };
   const { toolbar, overlay, setControls, focusProps } = useToolbar(fullscreen, receiver === 'native',
     ended || reconnecting || !!error || switchFailed, changeFullscreen);
   const lastFrame = useRef<{ width: number; height: number; rtpTimestamp?: number } | null>(null);
@@ -195,6 +218,10 @@ export function ViewerApp() {
         || expected !== transportEpoch(attached.session) || current.id !== attached.session.id
         || current.peer !== attached.session.peer || current.direction !== attached.session.direction)) return;
       setLanguage(attached.language);
+      if (!expected) {
+        setFullscreen(!!attached.fullscreen);
+        setPinned(!!attached.pinned);
+      }
       const snapshot = attached.session;
       if (!current) {
         current = pendingSession ? retainOffer(snapshot, pendingSession) : snapshot;
@@ -447,6 +474,7 @@ export function ViewerApp() {
           setChoice(current => current && { ...current, value });
         }}
         switchDesktop={switchToWindows} toggleFullscreen={() => changeFullscreen(!fullscreen)}
+        pinned={pinned} pinBusy={pinBusy} pinFailed={pinFailed} togglePin={togglePin}
         stop={() => {
           if (closing.current) return;
           closing.current = true;
@@ -525,6 +553,10 @@ interface ControlProps {
   ended: boolean;
   reconnecting: boolean;
   fullscreen: boolean;
+  pinned: boolean;
+  pinBusy?: boolean;
+  pinFailed?: boolean;
+  togglePin: () => void;
   inputCompatible: boolean;
   switchFailed: boolean;
   transport: ViewerTransport;
@@ -535,7 +567,8 @@ interface ControlProps {
 }
 
 function ViewerControls({ session, toolbarVisible, preview, name, title, geometry, fps, display, ended, fullscreen, inputCompatible,
-  switchFailed, transport, choose, switchDesktop, toggleFullscreen, stop, reconnecting }: ControlProps) {
+  switchFailed, transport, choose, switchDesktop, toggleFullscreen, pinned, pinBusy, pinFailed, togglePin,
+  stop, reconnecting }: ControlProps) {
   const stopLabel = ended ? tr('关闭') : display ? tr('停止扩展屏') : tr('停止共享窗口');
   const fullLabel = fullscreen ? tr('退出全屏') : tr('全屏');
   const pointerSelection = useRef(false);
@@ -549,6 +582,7 @@ function ViewerControls({ session, toolbarVisible, preview, name, title, geometr
     </span>
     {!inputCompatible && !reconnecting && <span role="status">{tr('请更新系统浏览器组件以启用窗口控制')}</span>}
     {switchFailed && <span role="alert">{tr('操作失败')}</span>}
+    {pinFailed && !ended && !reconnecting && <span role="alert">{tr('置顶设置失败，请重试')}</span>}
     {toolbarVisible && session && !reconnecting && <DisplayMonitor session={session} viewer preview={preview} />}
     <span className="window-viewer__actions">
       {display && <select aria-label={tr('传输分辨率')} disabled={ended || reconnecting} value={transport}
@@ -567,7 +601,15 @@ function ViewerControls({ session, toolbarVisible, preview, name, title, geometr
         <svg viewBox="0 0 16 16" aria-hidden><path d="M1 2h6v5H1zm8 0h6v5H9zM1 9h6v5H1zm8 0h6v5H9z"/></svg>
         <span className="window-viewer__switch">{tr('切回 Windows')}</span><kbd aria-hidden>F8</kbd>
       </Button>}
-      {(!ended || fullscreen) && <Button size="sm" onClick={toggleFullscreen} aria-label={fullLabel}
+      {display && !ended && !fullscreen && <button type="button" className="window-viewer__pin ok-focusable"
+        aria-label={tr('窗口置顶')} aria-pressed={pinned} aria-busy={pinBusy || undefined}
+        disabled={pinBusy || reconnecting || session?.state !== 'ready'} onClick={togglePin}
+        title={pinned ? tr('取消窗口置顶') : tr('置顶窗口，全屏时自动取消')}>
+        <svg viewBox="0 0 16 16" aria-hidden>
+          <path d="M5 2h6L10 4v3l2.5 2.5v1H3.5v-1L6 7V4L5 2Z"/><path d="M8 10.5V15"/>
+        </svg>
+      </button>}
+      {(!ended || fullscreen) && <Button size="sm" disabled={pinBusy} onClick={toggleFullscreen} aria-label={fullLabel}
         title={fullscreen ? fullLabel : tr('全屏时，将鼠标移到底部以显示控制栏')}>
         <svg className="window-viewer__compact" viewBox="0 0 16 16" aria-hidden>
           <path d={fullscreen ? 'M5 1v4H1m10-4v4h4M5 15v-4H1m10 4v-4h4' : 'M2 6V2h4m4 0h4v4M2 10v4h4m4 0h4v-4'}/>
@@ -587,12 +629,13 @@ export function ViewerPreview() {
   const language = useLanguage();
   const [transport, setTransport] = useState<ViewerTransport>('fixed_1800p');
   const [fullscreen, setFullscreen] = useState(false);
+  const [pinned, setPinned] = useState(false);
   const [windows, setWindows] = useState(false);
   const [ended, setEnded] = useState(false);
   const params = new URLSearchParams(location.search);
   const reconnecting = !ended && params.get('state') === 'reconnecting';
   const capture = params.get('capture');
-  const fast = transport === 'follow' || transport === 'fixed_1800p';
+  const fast = adaptiveResolution(transport);
   const { toolbar, overlay, focusProps } = useToolbar(fullscreen, false, ended || reconnecting, setFullscreen);
   useEffect(() => { document.documentElement.dataset.view = 'viewer'; }, []);
   const name = tr('{0} 的扩展屏', 'MacBook Pro');
@@ -621,7 +664,8 @@ export function ViewerPreview() {
           fps={capture === 'idle' ? 4 : fast ? (capture === 'slow' ? 40 : 59) : 30}
           display ended={ended} fullscreen={fullscreen} inputCompatible switchFailed={false}
           transport={transport} choose={setTransport} switchDesktop={() => setWindows(true)}
-          toggleFullscreen={() => setFullscreen(!fullscreen)} stop={() => setEnded(!ended)} />
+          pinned={pinned} togglePin={() => setPinned(!pinned)}
+          toggleFullscreen={() => { setPinned(false); setFullscreen(!fullscreen); }} stop={() => setEnded(!ended)} />
       </footer>
     </main>
   </OinkProvider>;

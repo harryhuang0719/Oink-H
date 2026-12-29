@@ -430,6 +430,7 @@ pub fn run() {
                 crate::viewer::viewer_bounds,
                 crate::viewer::viewer_stop,
                 crate::viewer::viewer_fullscreen,
+                crate::viewer::viewer_pin,
                 crate::viewer::viewer_minimize,
                 crate::viewer::viewer_restore,
                 crate::viewer::viewer_stats,

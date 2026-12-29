@@ -9,7 +9,7 @@ import type { ResolutionRequest } from './api';
 const native = vi.hoisted(() => ({
   attach: vi.fn(), answer: vi.fn(), bounds: vi.fn(), stop: vi.fn(), fullscreen: vi.fn(), stats: vi.fn(),
   ready: vi.fn(), close: vi.fn(), unlisten: vi.fn(), minimize: vi.fn(), performance: vi.fn(),
-  interrupted: vi.fn(),
+  interrupted: vi.fn(), pin: vi.fn(),
   session: null as null | ((event: { payload: WindowSession }) => void),
   picture: null as null | ((event: { payload: NativeStatus }) => void),
   toolbar: null as null | ((event: { payload: boolean }) => void),
@@ -77,6 +77,7 @@ beforeEach(() => {
   native.stop.mockResolvedValue(undefined);
   native.interrupted.mockResolvedValue(undefined);
   native.fullscreen.mockResolvedValue(undefined);
+  native.pin.mockReset().mockImplementation(async (value: boolean) => value);
   native.minimize.mockResolvedValue(undefined);
   native.stats.mockResolvedValue(undefined);
   native.performance.mockResolvedValue({ viewer: null, encoder: null, rtt_ms: null });
@@ -349,6 +350,46 @@ function capable(epoch: number, state: WindowSession['state'], visible = true): 
     workspace: { ...workspace, enhanced: true, transport_epoch: epoch, visible } };
 }
 
+it('pins only the current viewer, waits for confirmation and clears pin on full screen', async () => {
+  const current = capable(1, 'ready');
+  native.attach.mockResolvedValueOnce({ session: current, language: 'en', native: { ...waiting, playing: true, presented_revision: 1, transport_epoch: 1 } });
+  let confirm!: (pinned: boolean) => void;
+  native.pin.mockImplementationOnce(() => new Promise<boolean>(resolve => { confirm = resolve; }));
+  const view = await openViewer();
+  const button = view.getByRole('button', { name: 'Always on top' }) as HTMLButtonElement;
+  fireEvent.click(button);
+  fireEvent.click(button);
+  expect(button.disabled).toBe(true);
+  expect(button.getAttribute('aria-pressed')).toBe('false');
+  expect(native.pin).toHaveBeenCalledExactlyOnceWith(true, 1);
+  await act(async () => confirm(true));
+  expect(button.getAttribute('aria-pressed')).toBe('true');
+  await act(async () => fireEvent.click(view.getByText('Full screen')));
+  fireEvent.keyDown(window, { key: 'Tab' });
+  expect(view.queryByRole('button', { name: 'Always on top' })).toBeNull();
+  await act(async () => fireEvent.click(view.getByText('Exit full screen')));
+  expect(view.getByRole('button', { name: 'Always on top' }).getAttribute('aria-pressed')).toBe('false');
+  expect(native.stop).not.toHaveBeenCalled();
+});
+
+it('uses native pin state on reload and preserves it on a rejected change', async () => {
+  native.attach.mockResolvedValueOnce({ session: capable(1, 'ready'), language: 'en', pinned: true, native: waiting });
+  const view = await openViewer();
+  const button = view.getByRole('button', { name: 'Always on top' }) as HTMLButtonElement;
+  native.pin.mockRejectedValueOnce(new Error('refused'));
+  await act(async () => fireEvent.click(button));
+  expect(native.pin).toHaveBeenCalledExactlyOnceWith(false, 1);
+  expect(button.getAttribute('aria-pressed')).toBe('true');
+  expect(view.getByRole('alert').textContent).toContain('Could not change pin');
+  await act(async () => fireEvent.click(button));
+  expect(button.getAttribute('aria-pressed')).toBe('false');
+  expect(view.queryByRole('alert')).toBeNull();
+  await publishSession(capable(2, 'reconnecting'));
+  expect(button.disabled).toBe(true);
+  await publishSession(capable(2, 'closed'));
+  expect(view.queryByRole('button', { name: 'Always on top' })).toBeNull();
+});
+
 it('retires the native picture and ignores stale status, deadlines and offers through a fast restore', async () => {
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 800, height: 600 } as DOMRect);
   native.attach.mockResolvedValueOnce({ session: capable(1, 'ready'), language: 'en', control_epoch: 1,
@@ -607,7 +648,7 @@ it('keeps a legacy page transport failure terminal', async () => {
   expect(native.interrupted).not.toHaveBeenCalled();
 });
 
-it.each(['fixed_1800p', 'follow'] as const)('primes %s before the native answer without a transient default', async mode => {
+it.each(['fixed_1600p', 'fixed_1800p', 'follow'] as const)('primes %s before the native answer without a transient default', async mode => {
   const current = { ...session(), workspace: { ...workspace, enhanced: true }, state: 'ready' as const };
   vi.stubGlobal('__OINK_VIEWER_PEER__', current.peer);
   localStorage.setItem(`oink.viewer.resolution.${current.peer}`, mode);
@@ -617,8 +658,9 @@ it.each(['fixed_1800p', 'follow'] as const)('primes %s before the native answer 
   expect(native.attach).toHaveBeenCalledExactlyOnceWith(mode);
   expect(native.bounds.mock.calls[0][0].transport).toBe(mode);
   expect(view.getByRole('option', { name: '2880 × 1800 · HiDPI · ≤ 60 fps' })).toBeTruthy();
-  expect(view.getByRole('option', { name: '2560 × 1600 · HiDPI · 30 fps' })).toBeTruthy();
+  expect(view.getByRole('option', { name: '2560 × 1600 · HiDPI · ≤ 60 fps' })).toBeTruthy();
   await publishSession({ ...current, workspace });
+  expect(view.getByRole('option', { name: '2560 × 1600 · HiDPI · 30 fps' })).toBeTruthy();
   expect(view.getByRole('option', { name: '2880 × 1800 · HiDPI · 30 fps' })).toBeTruthy();
   expect(view.queryByRole('button', { name: 'Display performance' })).toBeNull();
 });

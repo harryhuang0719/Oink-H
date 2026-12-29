@@ -174,15 +174,12 @@ mod probe {
             None
         };
         let request = |preset: DisplayResolution| {
-            let mut size = preset.fixed_size().unwrap_or(ViewerSize {
+            let size = preset.fixed_request(60, warm).unwrap_or(ViewerSize {
                 width: 2784,
                 height: 1666,
                 scale: 2.,
                 refresh_hz: 60,
             });
-            if warm && preset == Fixed1800p {
-                size.refresh_hz = 60;
-            }
             let mode = size.display_mode(true);
             (mode, mode.video_fps(size.refresh_hz))
         };
@@ -329,11 +326,10 @@ mod probe {
             if warm && preset == Fixed1800p {
                 verify_retina(hz)?;
             }
-            if warm && preset == Follow {
+            if warm && matches!(preset, Fixed1600p | Follow) {
                 ensure!(
-                    (hz == refresh || (refresh == 60 && matches!(hz, 120 | 180)))
-                        && display.has_mode(points, mode.density, hz),
-                    "did not reach the requested Follow mode"
+                    refresh == 60 && matches!(hz, 60 | 120 | 180) && display.has_mode(points, mode.density, hz),
+                    "did not reach the requested {preset:?} mode at 60 fps"
                 );
             }
             place(if left {

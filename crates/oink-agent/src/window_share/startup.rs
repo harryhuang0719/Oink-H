@@ -27,22 +27,11 @@ impl StartupMode {
         if !self.size.valid() {
             return None;
         }
-        if let Some(fixed) = self.resolution.fixed_size() {
+        if let Some(fixed) = self.resolution.fixed_request(self.size.refresh_hz, enhanced) {
             if self.size.display_mode(true) != fixed.display_mode(true) || self.size.scale != fixed.scale {
                 return None;
             }
-            let hz = if self.resolution == DisplayResolution::Fixed1800p && enhanced {
-                match self.size.refresh_hz {
-                    0 => 60,
-                    hz => hz.min(60),
-                }
-            } else {
-                DEFAULT_VIDEO_FPS
-            };
-            self.size = ViewerSize {
-                refresh_hz: hz,
-                ..fixed
-            };
+            self.size = fixed;
         } else {
             if self.size.width < 320 || self.size.height < 200 {
                 return None;
@@ -139,6 +128,24 @@ mod tests {
         assert_eq!(StartupMode { size, ..saved }.checked(true).unwrap().request(true).1, 60);
         size.width = 1920;
         assert!(StartupMode { size, ..saved }.checked(true).is_none());
+    }
+
+    #[test]
+    fn startup_restores_1600p_hidpi_and_obeys_the_confirmed_viewer_clock() {
+        let resolution = DisplayResolution::Fixed1600p;
+        for (reported, expected) in [(0, 60), (30, 30), (48, 48), (60, 60), (144, 60)] {
+            let size = ViewerSize {
+                refresh_hz: reported,
+                ..resolution.fixed_size().unwrap()
+            };
+            let saved = StartupMode { resolution, size };
+            let (mode, fps) = saved.checked(true).unwrap().request(true);
+            assert_eq!(
+                (mode.points, mode.pixels, mode.density, fps),
+                ((1280, 800), (2560, 1600), 2, expected)
+            );
+            assert_eq!(saved.checked(false).unwrap().request(true), (mode, 30));
+        }
     }
 
     #[test]

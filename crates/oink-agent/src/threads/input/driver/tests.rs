@@ -1887,6 +1887,137 @@ fn display_timing_links_only_physical_w0_to_accepted_native_delivery() {
 }
 
 #[test]
+fn queued_viewer_positions_reach_native_edges_in_order_with_only_their_own_timing_marks() {
+    use oink_foundation::{
+        Point,
+        input::{KeyCode, MouseButton},
+        window_share::{WindowDirection, WindowGeometry, WindowInput, WindowInputEvent, WindowRect},
+    };
+    let (mut h, backend, _writer) = target_cursor_fixture();
+    let (out, _owner) = tokio::sync::mpsc::channel(4);
+    h.driver.command(InputCommand::WindowShareOutput(out));
+    let id = "a".repeat(32);
+    let rect = WindowRect {
+        x: 100.,
+        y: 50.,
+        width: 640.,
+        height: 480.,
+    };
+    let tap = Arc::new(display::Tap::new(&id, peer(), WindowDirection::Source, 3, rect));
+    h.driver.shared.display_tap.force_push(Arc::downgrade(&tap));
+    let source = || InputCommand::WindowShareSource {
+        session_id: id.clone(),
+        peer: peer(),
+        geometry: WindowGeometry {
+            revision: 3,
+            rtp_timestamp: Some(5),
+            rect,
+            width: 640,
+            height: 480,
+        },
+    };
+    let input = |sequence, event| WindowInput {
+        session_id: id.clone(),
+        sequence,
+        event,
+        origin: fixture_boot(peer()),
+        geometry_revision: 3,
+    };
+    let point = |seq| {
+        input(
+            seq,
+            WindowInputEvent::Pointer {
+                u: (seq % 64) as f64 / 64.,
+                v: 0.5,
+            },
+        )
+    };
+    let queue = &h.driver.shared.commands;
+    let push = |input| queue.push(InputCommand::WindowShareInput(input));
+    queue.push(source());
+    for seq in 1..=160 {
+        push(point(seq));
+    }
+    push(input(
+        161,
+        WindowInputEvent::Button {
+            button: MouseButton::Left,
+            pressed: true,
+        },
+    ));
+    for seq in 162..=200 {
+        push(point(seq));
+    }
+    let code = KeyCode::keyboard(4);
+    push(input(201, WindowInputEvent::Key { code, pressed: true }));
+    push(point(202));
+    queue.push(InputCommand::EventFrequency(crate::api::EventFrequency::Hz125));
+    push(point(203));
+    push(input(204, WindowInputEvent::Key { code, pressed: false }));
+    queue.push(InputCommand::WindowShareRelease { session_id: id.clone() });
+    push(point(205)); // No route until the next admission.
+    queue.push(source());
+    push(point(200)); // A replay cannot reset the terminal sequence fence.
+    push(point(206));
+    let mut returned = point(207);
+    returned.origin = fixture_boot(h.driver.local);
+    push(returned);
+    let mut returned = point(208);
+    returned.origin = fixture_boot(h.driver.local);
+    push(returned);
+    push(point(209));
+    let mut stale = point(210);
+    stale.origin.nonce[0] ^= 1;
+    push(stale);
+    h.poll();
+    h.driver
+        .inject
+        .read_cursor(0)
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    let events: Vec<_> = backend
+        .take_injected()
+        .into_iter()
+        .filter_map(|event| match event {
+            InjectEvent::MoveTo { pos } | InjectEvent::MoveToWithDelta { pos, .. } => Some(InjectEvent::MoveTo { pos }),
+            InjectEvent::Button { .. } | InjectEvent::Key { .. } => Some(event),
+            _ => None,
+        })
+        .collect();
+    let at = |seq: u64| InjectEvent::MoveTo {
+        pos: Point::new(100. + (seq % 64) as f64 * 10., 290.),
+    };
+    assert_eq!(
+        events,
+        [
+            at(160),
+            at(160), // The router reasserts the admitted position for DOWN.
+            InjectEvent::Button {
+                button: MouseButton::Left,
+                pressed: true
+            },
+            at(200),
+            InjectEvent::Key { code, pressed: true },
+            at(202),
+            at(203),
+            InjectEvent::Key { code, pressed: false },
+            InjectEvent::Button {
+                button: MouseButton::Left,
+                pressed: false
+            },
+            at(206),
+            at(207),
+            at(208),
+            at(209),
+        ]
+    );
+    assert_eq!(
+        tap.drain().map(|mark| mark.sequence).collect::<Vec<_>>(),
+        [160, 161, 200, 201, 202, 203, 206, 209]
+    );
+}
+
+#[test]
 fn native_drag_releases_window_share_input_without_retiring_the_extended_display() {
     use oink_foundation::window_share::{WindowGeometry, WindowInput, WindowInputEvent, WindowRect};
     use oink_input::KeyCode;

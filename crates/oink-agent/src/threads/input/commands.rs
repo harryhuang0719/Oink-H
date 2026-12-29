@@ -230,6 +230,9 @@ impl Commands {
         }
         assert!(self.queue.push(Batch::Action(Queued::prepare(command))).is_ok());
     }
+    pub(super) fn pending(&self) -> usize {
+        self.queue.len()
+    }
     pub(super) fn pop(&self) -> Option<Batch> {
         let batch = self.queue.pop()?;
         match batch {

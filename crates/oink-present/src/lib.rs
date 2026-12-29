@@ -1,7 +1,7 @@
 //! Shows a received extended display on Windows: hardware H.264 decoding and
 //! a swap chain that takes each picture as soon as it is decoded. Nothing is
 //! held back for smoothness. When frames arrive faster than they can be
-//! shown, all are decoded and only the newest is shown.
+//! shown, the decoder keeps its reference chain but the newest picture wins.
 //!
 //! The picture lives in its own child window on top of the viewer's web
 //! content, so the web page can never draw over it: hide it to show the page.
@@ -9,6 +9,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(any(windows, test))]
+mod schedule;
 #[cfg(windows)]
 mod windows;
 

@@ -86,14 +86,15 @@ impl<M> Decoder<M> {
         self.held.len()
     }
 
-    /// Decodes one access unit and appends every picture that is ready.
+    /// Release each output to the scheduler immediately, including pictures
+    /// drained before ProcessInput accepts this access unit.
     pub fn decode(
         &mut self,
         data: &[u8],
         timestamp: u32,
         refresh_hz: u32,
         meta: M,
-        pictures: &mut Vec<Picture<M>>,
+        mut ready: impl FnMut(Picture<M>),
     ) -> Result<()> {
         let length = u32::try_from(data.len()).context("access unit is too large")?;
         ensure!(length > 0, "empty access unit");
@@ -122,15 +123,15 @@ impl<M> Decoder<M> {
                 // The decoder must hand out pictures before it takes more.
                 Err(error) if error.code() == MF_E_NOTACCEPTING && !retried => {
                     retried = true;
-                    self.drain(pictures)?;
+                    self.drain(&mut ready)?;
                 }
                 Err(error) => return Err(error).context("the H.264 decoder rejected a frame"),
             }
         }
-        self.drain(pictures)
+        self.drain(&mut ready)
     }
 
-    fn drain(&mut self, pictures: &mut Vec<Picture<M>>) -> Result<()> {
+    fn drain(&mut self, ready: &mut impl FnMut(Picture<M>)) -> Result<()> {
         loop {
             let mut output = [MFT_OUTPUT_DATA_BUFFER::default()];
             let mut status = 0;
@@ -178,7 +179,7 @@ impl<M> Decoder<M> {
                 bail!("the H.264 decoder returned a picture nobody asked for");
             };
             ensure!(held == time, "the H.264 decoder returned pictures out of order");
-            pictures.push(Picture {
+            ready(Picture {
                 texture,
                 slice,
                 meta,

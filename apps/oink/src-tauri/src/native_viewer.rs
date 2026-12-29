@@ -3,7 +3,7 @@
 //! top of the page. Nothing buffers them on the way. Windows only; elsewhere,
 //! and whenever this cannot start, the page's own WebRTC receiver shows the stream.
 
-use oink_foundation::window_share::{PresentedPoint, ViewerSample, WindowGeometry};
+use oink_foundation::window_share::{DeliverySample, MAX_VIDEO_FPS, PresentedPoint, ViewerSample, WindowGeometry};
 use oink_present::{CursorBitmap, CursorOverlay, Event, Frame, Presentation, Presenter, Rect, Stats, Window};
 use oink_video::cursor::{CursorBitmap as SourceBitmap, CursorSample};
 use oink_video::receiver::{ErrorCallback, FrameCallback, ReceivedFrame, Receiver, ReceiverCounters, ReceiverError};
@@ -578,22 +578,30 @@ fn playback_pressure(stats: &Stats, received: u64, seconds: f64, visible: bool) 
         || (replaced >= 0.15 && (queue >= budget * 0.5 || decode + present >= budget * 0.7))
 }
 
-fn measured_sample(stats: &Stats, revision: u64, seconds: f64, overloaded: bool) -> ViewerSample {
+fn measured_sample(stats: &Stats, revision: u64, seconds: f64, overloaded: bool, refresh_hz: u32) -> ViewerSample {
     let mean = |total: u64, count: u64| {
         total
             .saturating_add(count / 2)
             .checked_div(count)
             .and_then(|us| u32::try_from(us).ok())
     };
+    let presented_fps_x10 = (stats.presented as f64 * 10. / seconds).round() as u32;
     ViewerSample {
         revision,
-        presented_fps_x10: (stats.presented as f64 * 10. / seconds).round() as u32,
+        presented_fps_x10,
         decode_us: mean(stats.decode.total_us, stats.decoded),
         present_us: mean(stats.present.total_us, stats.presented),
         receive_to_present_us: mean(stats.total.total_us, stats.presented),
         // Disjoint counters: waiting for a keyframe vs decoded but replaced.
         dropped: stats.dropped.saturating_add(stats.superseded).min(u64::from(u32::MAX)) as u32,
         overloaded,
+        delivery: (presented_fps_x10 != 0).then(|| DeliverySample {
+            receive_us: mean(stats.receive.total_us, stats.presented),
+            queue_us: mean(stats.queue.total_us, stats.presented),
+            queue_max_us: u32::try_from(stats.queue.max_us).ok(),
+            superseded: stats.superseded.min(u64::from(u32::MAX)) as u32,
+            refresh_hz: (30..=MAX_VIDEO_FPS).contains(&refresh_hz).then_some(refresh_hz),
+        }),
     }
 }
 
@@ -643,8 +651,9 @@ async fn report(
         let received = b.assembly.frames.saturating_sub(a.assembly.frames);
         let overloaded = playback_pressure(&stats, received, seconds, revision.is_some());
         receiver.set_playback_pressure(overloaded);
+        let refresh_hz = presenter.refresh_hz();
         if let (Some(revision), Some(source)) = (revision, source) {
-            let sample = measured_sample(&stats, revision, seconds, overloaded);
+            let sample = measured_sample(&stats, revision, seconds, overloaded, refresh_hz);
             let fps = (stats.presented as f64 / seconds).round() as u32;
             let _ = shared.app.emit_to(
                 EventTarget::webview_window(shared.label.clone()),
@@ -656,7 +665,7 @@ async fn report(
         let pair = |mean: f64, max: f64| format!("{mean:.1}/{max:.1}");
         tracing::info!(
             view = %shared.label,
-            refresh_hz = presenter.refresh_hz(),
+            refresh_hz,
             visible,
             overloaded,
             window_ms = (seconds * 1000.0).round() as u64,
@@ -710,7 +719,11 @@ mod tests {
         stats.decode.total_us = 100 * 3_200;
         stats.present.total_us = 93 * 1_311;
         stats.total.total_us = 93 * 10_000 + 60;
-        let sample = measured_sample(&stats, 4, 2., true);
+        stats.receive.total_us = 93 * 2_500 + 47;
+        stats.queue.total_us = 93 * 120;
+        stats.queue.max_us = 7_000;
+        let sample = measured_sample(&stats, 4, 2., true, 144);
+        assert!(sample.valid());
         assert_eq!(
             sample,
             ViewerSample {
@@ -721,19 +734,49 @@ mod tests {
                 receive_to_present_us: Some(10_001),
                 dropped: 9,
                 overloaded: true,
+                delivery: Some(DeliverySample {
+                    receive_us: Some(2_501),
+                    queue_us: Some(120),
+                    queue_max_us: Some(7_000),
+                    superseded: 7,
+                    refresh_hz: Some(144),
+                }),
             }
         );
         assert_eq!(
-            measured_sample(&Stats::default(), 4, 2., false),
+            measured_sample(&Stats::default(), 4, 2., false, 60),
             ViewerSample {
                 revision: 4,
                 ..ViewerSample::default()
             }
         );
         stats.presented = 0;
-        let stalled = measured_sample(&stats, 4, 2., false);
+        let stalled = measured_sample(&stats, 4, 2., false, 144);
+        assert_eq!(stalled.delivery, None);
+        assert_eq!(stalled.dropped, 9);
         assert_eq!(stalled.decode_us, Some(3_200));
         assert_eq!((stalled.present_us, stalled.receive_to_present_us), (None, None));
+    }
+
+    #[test]
+    fn a_visible_presentation_can_measure_zero_without_a_monitor_reading() {
+        let stats = Stats {
+            presented: 1,
+            ..Default::default()
+        };
+        for hz in [0, 1, 29, 241] {
+            let sample = measured_sample(&stats, 1, 2., false, hz);
+            assert!(sample.valid());
+            assert_eq!(
+                sample.delivery,
+                Some(DeliverySample {
+                    receive_us: Some(0),
+                    queue_us: Some(0),
+                    queue_max_us: Some(0),
+                    ..Default::default()
+                })
+            );
+        }
     }
 
     #[test]
@@ -931,6 +974,29 @@ mod tests {
                 at_us: 40
             }]
         );
+    }
+
+    #[test]
+    fn delivery_windows_cannot_straddle_visibility_or_transport_changes() {
+        let stats = Stats {
+            presented: 1,
+            picture: (1600, 900),
+            ..Default::default()
+        };
+        let mut state = State::new(geometry(1, Some(1)), 2);
+        state.armed = true;
+        state.set_visible(true);
+        swap(&mut state, 1, 10);
+        let since = state.visible_since.unwrap();
+        let revision = state.take_revision(&stats).unwrap();
+        assert!(state.presenting(2, since, revision));
+        assert!(!state.presenting(1, since, revision));
+        state.set_visible(false);
+        state.set_visible(true);
+        swap(&mut state, 2, 20);
+        assert_eq!(state.take_revision(&stats), None);
+        swap(&mut state, 3, 30);
+        assert_eq!(state.take_revision(&stats), Some(revision));
     }
 
     #[test]

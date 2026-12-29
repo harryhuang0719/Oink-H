@@ -1,7 +1,8 @@
 //! The graphics device shared with the decoder, and the picture window's swap
 //! chain. A decoded texture is converted and scaled straight into the back
-//! buffer and presented without waiting for vertical sync.
+//! buffer. The latest picture always uses interval zero.
 
+use super::{Meta, decoder::Picture};
 use crate::fit;
 use anyhow::{Context, Result, ensure};
 use std::mem::ManuallyDrop;
@@ -22,9 +23,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice1, IDXGIFactory2,
-    IDXGISwapChain1,
+    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_DO_NOT_WAIT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::core::Interface;
@@ -98,6 +99,12 @@ struct Converter {
     output: ID3D11VideoProcessorOutputView,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Swap {
+    Latest,
+    SpareRefresh,
+}
+
 /// The swap chain of one picture window.
 pub(super) struct Output {
     swap_chain: IDXGISwapChain1,
@@ -147,12 +154,12 @@ impl Output {
     pub fn present(
         &mut self,
         gpu: &Gpu,
-        texture: &ID3D11Texture2D,
-        slice: u32,
-        picture: (u32, u32),
+        source: &Picture<Meta>,
         window: (u32, u32),
         refresh_hz: u32,
+        swap: Swap,
     ) -> Result<bool> {
+        let picture = source.meta.size;
         ensure!(picture.0 > 0 && picture.1 > 0, "decoded picture has no size");
         let refresh_hz = crate::effective_hz(refresh_hz);
         let window = (window.0.max(1), window.1.max(1));
@@ -183,13 +190,18 @@ impl Output {
                 Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_VPIV {
                         MipSlice: 0,
-                        ArraySlice: slice,
+                        ArraySlice: source.slice,
                     },
                 },
             };
             let mut input: Option<ID3D11VideoProcessorInputView> = None;
             gpu.video_device
-                .CreateVideoProcessorInputView(texture, &converter.enumerator, &input_description, Some(&mut input))
+                .CreateVideoProcessorInputView(
+                    &source.texture,
+                    &converter.enumerator,
+                    &input_description,
+                    Some(&mut input),
+                )
                 .context("the decoded picture cannot be converted")?;
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -204,8 +216,17 @@ impl Output {
             );
             ManuallyDrop::drop(&mut stream.pInputSurface);
             drawn.context("the decoded picture could not be drawn")?;
-            // Interval 0: do not wait for vertical sync.
-            let result = self.swap_chain.Present(0, DXGI_PRESENT(0));
+            // Two queued interval-zero flips can discard the first before
+            // scanout. Request one refresh for the optional picture only if
+            // DXGI can accept it now; never retry a busy chain. The newest
+            // picture still goes straight through the low-latency path.
+            let result = match swap {
+                Swap::Latest => self.swap_chain.Present(0, DXGI_PRESENT(0)),
+                Swap::SpareRefresh => self.swap_chain.Present(1, DXGI_PRESENT_DO_NOT_WAIT),
+            };
+            if swap == Swap::SpareRefresh && result == DXGI_ERROR_WAS_STILL_DRAWING {
+                return Ok(false);
+            }
             result.ok().context("the picture could not be presented")?;
             Ok(result == S_OK)
         }

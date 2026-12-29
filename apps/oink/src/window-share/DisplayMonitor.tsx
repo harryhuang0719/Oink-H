@@ -2,7 +2,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { formatFixed, formatNumber, tr, type MessageKey } from '../i18n';
 import { useVisible } from '../window/useVisible';
 import { viewer as viewerApi, windowShare } from './api';
-import type { CaptureSample, DisplayPace, DisplayPerformance, TimingDiagnostics, TimingStage, WindowSession } from './types';
+import { adaptiveResolution } from './extendScreen';
+import type { CaptureSample, DisplayPace, DisplayPerformance, TimingDiagnostics, TimingStage, ViewerSample, WindowSession } from './types';
 import './display-monitor.css';
 
 interface MonitorProps {
@@ -48,11 +49,11 @@ function fixture(session: WindowSession): DisplayPerformance {
   const missingMac = stage === 'waiting_peer' && session.direction === 'viewer';
   const missingWindows = stage === 'waiting_peer' && session.direction === 'source';
   const samples = windows ? 17 : 12;
-  const fast = session.workspace?.resolution === 'follow' || session.workspace?.resolution === 'fixed_1800p';
+  const fast = !!session.workspace && adaptiveResolution(session.workspace.resolution);
   const sent = still ? 40 : slow && fast ? 404 : fast ? 594 : 299;
   const repeat = still ? sent : slow && fast ? 4 : 0;
   const capture: CaptureSample = {
-    panel_hz: 60, fresh_fps_x10: still ? 0 : slow ? 403 : 598,
+    panel_hz: fast && !slow ? 180 : 60, fresh_fps_x10: still ? 0 : slow ? 403 : 598,
     submitted_fps_x10: sent - repeat, repeat_fps_x10: repeat,
     interval_us: still ? null : slow ? 24800 : 16720, intervals: still ? 0 : slow ? 40 : 60,
     gaps_over_25ms: slow ? 19 : 0, callback_us: still ? null : slow ? 7100 : 1300,
@@ -64,8 +65,14 @@ function fixture(session: WindowSession): DisplayPerformance {
       encode_us: fast ? 6300 : 3600, bitrate_kbps: still ? 96 : fast ? 32460 : 12180, reason: still ? 'idle' : 'steady',
       ...(!legacy && { capture: cadence === 'missing' ? null : capture }),
     },
-    viewer: { revision, presented_fps_x10: still ? 40 : slow && fast ? 400 : fast ? 589 : 298, decode_us: fast ? 4200 : 2400,
-      present_us: 1100, receive_to_present_us: fast ? 13600 : 9500, dropped: 0, overloaded: false },
+    viewer: { revision: cadence === 'stale' ? revision - 1 : revision,
+      presented_fps_x10: still ? 40 : slow && fast ? 400 : fast ? 589 : 298, decode_us: fast ? 4200 : 2400,
+      present_us: 1100, receive_to_present_us: fast ? 13600 : 9500, dropped: slow ? 5 : 0, overloaded: false,
+      ...(!legacy && cadence !== 'missing' && { delivery: {
+        refresh_hz: 120, receive_us: fast ? 7300 : 5000, queue_us: 1000,
+        queue_max_us: slow ? 25900 : 3600, superseded: slow ? 4 : 0,
+      } }),
+    },
     rtt_ms: 2,
     latency: !measured ? null : windows
       ? { revision: sampleRevision, source: 'viewer', input_to_present_us: 25300, uncertainty_us: 0, samples }
@@ -143,7 +150,7 @@ function fps(rate: number) {
 
 function CaptureDetails({ capture }: { capture?: CaptureSample | null }) {
   // Keep an open disclosure mounted across Follow resizes, never its old readings.
-  return <details className="display-timing__details display-capture" data-unavailable={!capture || undefined}
+  return <details className="display-timing__details display-stage display-capture" data-unavailable={!capture || undefined}
     onKeyDown={collapseOnEscape}>
     <summary>{tr('SCK 新帧')} <span>{capture ? fps(capture.fresh_fps_x10) : '—'}</span></summary>
     {capture && <>
@@ -157,6 +164,25 @@ function CaptureDetails({ capture }: { capture?: CaptureSample | null }) {
         {metric('平均回调延迟', ms(capture.callback_us))}
       </dl>
       <p>{tr('ScreenCaptureKit 新帧不含重复帧。仅统计不超过 125 ms 的间隔。横线表示数据不可用。')}</p>
+    </>}
+  </details>;
+}
+
+function DeliveryDetails({ screen }: { screen: ViewerSample | null }) {
+  const delivery = screen?.delivery;
+  return <details className="display-timing__details display-stage display-delivery" data-unavailable={!delivery || undefined}
+    onKeyDown={collapseOnEscape}>
+    <summary>{tr('Windows 接收详情')} <span>{screen && delivery ? tr('未呈现 {0} 帧', formatNumber(screen.dropped)) : '—'}</span></summary>
+    {screen && delivery && <>
+      <dl>
+        {metric('显示器刷新率', delivery.refresh_hz == null ? null : `${formatNumber(delivery.refresh_hz)} Hz`)}
+        {metric('收齐一帧（平均）', ms(delivery.receive_us))}
+        {metric('排队（平均）', ms(delivery.queue_us))}
+        {metric('排队（最长）', ms(delivery.queue_max_us))}
+        {metric('解码后被替换', formatNumber(delivery.superseded))}
+        {metric('解码前丢弃', formatNumber(screen.dropped - delivery.superseded))}
+      </dl>
+      <p>{tr('排队从收到最后一个包算到开始解码。被替换的帧已解码，但显示前被更新的画面取代。')}</p>
     </>}
   </details>;
 }
@@ -221,6 +247,7 @@ function Metrics({ session, viewer, preview, id }: MonitorProps & { id: string }
       <TimingDetails timing={timing}/>
     </div> : !data && <p role="status">{tr(hint)}</p>}
     <CaptureDetails capture={source?.capture}/>
+    <DeliveryDetails screen={screen}/>
     <dl>
       {metric('显示帧率', screen && fps(screen.presented_fps_x10))}
       {metric('发送帧率 / 上限', source && `${formatFixed(source.sent_fps_x10 / 10, 1)} / ${formatNumber(source.target_fps)} fps`)}

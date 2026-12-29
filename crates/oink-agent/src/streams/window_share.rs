@@ -8,7 +8,10 @@ use crate::{
     config_module::ConfigModule,
     window_share::wire::{self, Action},
 };
-use oink_foundation::{DeviceId, window_share::EncoderSample};
+use oink_foundation::{
+    DeviceId,
+    window_share::{EncoderSample, ViewerSample},
+};
 use oink_network::link::{
     InboundLow, InboundStream, LinkId, LinkLayer, LinkLost, PostError, QueueSpec, RecvStream, SendStream, StreamClosed,
     StreamDir, StreamId,
@@ -128,6 +131,9 @@ impl WindowStreams {
     fn capture_cadence(&self, peer: DeviceId) -> bool {
         self.agreed(peer, Some(oink_foundation::window_share::CAPTURE_CADENCE_CAPABILITY))
     }
+    fn delivery(&self, peer: DeviceId) -> bool {
+        self.agreed(peer, Some(oink_foundation::window_share::DELIVERY_CAPABILITY))
+    }
     pub fn continuity(&self, peer: DeviceId) -> bool {
         self.adaptive(peer) && self.agreed(peer, Some(oink_foundation::window_share::CONTINUITY_CAPABILITY))
     }
@@ -164,7 +170,9 @@ impl WindowStreams {
             Action::Encoder { sample, .. } => {
                 self.adaptive(peer) && (sample.capture.is_none() || self.capture_cadence(peer))
             }
-            Action::Playback { .. } => self.adaptive(peer),
+            Action::Playback { sample, .. } => {
+                self.adaptive(peer) && (sample.delivery.is_none() || self.delivery(peer))
+            }
             Action::RejoinAck { .. } => self.rejoin_ack(peer),
             Action::Trace { trace, .. } if trace.requires_diagnostics() => self.timing_diagnostics(peer),
             Action::Rejoin { .. } | Action::Reoffer { .. } | Action::Reanswer { .. } | Action::Trace { .. } => {
@@ -197,6 +205,14 @@ impl WindowStreams {
                 sample,
             },
         )
+    }
+    /// Retain native measurements locally even when the paired source only
+    /// understands the original adaptive playback fields.
+    pub fn send_playback(&mut self, peer: DeviceId, id: String, mut sample: ViewerSample) -> Result<(), PostError> {
+        if sample.delivery.is_some() && !self.delivery(peer) {
+            sample.delivery = None;
+        }
+        self.send(peer, &Action::Playback { id, sample })
     }
     pub fn send(&mut self, peer: DeviceId, action: &Action) -> Result<(), PostError> {
         if self.paused || !self.permits(peer, action) {

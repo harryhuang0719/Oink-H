@@ -202,6 +202,8 @@ impl Owner {
             s.view.id == id
                 && s.view.direction == WindowDirection::Viewer
                 && visible(&s.view)
+                && !s.resizing
+                && !s.recovery.pending()
                 && sample.revision == s.view.geometry.revision
                 && !lock(&self.handle.snapshot).input_blocked(&id)
         }) else {
@@ -209,12 +211,14 @@ impl Owner {
         };
         session.metrics.viewer = Some((Instant::now(), sample));
         // The next sample supersedes this one. Never retry across a generation.
-        let _ = self.streams.send(session.view.peer, &Action::Playback { id, sample });
+        let _ = self.streams.send_playback(session.view.peer, id, sample);
         Ok(())
     }
 
     pub(super) fn observe_performance(&mut self, action: Action) {
         if let Some(session) = self.session.as_mut()
+            && !session.resizing
+            && !session.recovery.pending()
             && !lock(&self.handle.snapshot).input_blocked(&session.view.id)
         {
             session.metrics.remote(&session.view, action, Instant::now());
@@ -288,6 +292,13 @@ mod tests {
             revision: 1,
             presented_fps_x10: 599,
             decode_us: Some(7300),
+            delivery: Some(DeliverySample {
+                receive_us: Some(1_000),
+                queue_us: Some(0),
+                queue_max_us: Some(0),
+                refresh_hz: Some(120),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let playback = Action::Playback {
@@ -324,6 +335,26 @@ mod tests {
         metrics.remote(&view, playback.clone(), now);
         assert_eq!(metrics.current(&view, now).viewer, Some(viewer));
         assert!(metrics.current(&view, now + MEASUREMENT_LIFETIME).viewer.is_none());
+        let mut session = Session::new(view.clone(), false);
+        session.metrics.remote(&session.view, playback.clone(), now);
+        let resolution = session.view.workspace.as_ref().unwrap().resolution;
+        session.observe_viewer(false, resolution);
+        session.metrics.remote(&session.view, playback.clone(), now);
+        session.observe_viewer(true, resolution);
+        assert!(session.metrics.current(&session.view, now).viewer.is_none());
+        let legacy = ViewerSample {
+            delivery: None,
+            ..viewer
+        };
+        metrics.remote(
+            &view,
+            Action::Playback {
+                id: view.id.clone(),
+                sample: legacy,
+            },
+            now,
+        );
+        assert_eq!(metrics.current(&view, now).viewer, Some(legacy));
         view.geometry.revision += 1;
         metrics.remote(&view, playback.clone(), now);
         assert!(metrics.current(&view, now).viewer.is_none());

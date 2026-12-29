@@ -420,6 +420,7 @@ fn offer_profile(components: super::Components) -> oink_network::negotiation::Of
             oink_foundation::window_share::REJOIN_ACK_CAPABILITY,
             oink_foundation::window_share::TIMING_DIAGNOSTICS_CAPABILITY,
             oink_foundation::window_share::CAPTURE_CADENCE_CAPABILITY,
+            oink_foundation::window_share::DELIVERY_CAPABILITY,
             "oink.sync-lock/1",
             "oink.wallpaper/1",
             "oink.layout.projection/1",
@@ -486,6 +487,7 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
                 oink_foundation::window_share::REJOIN_ACK_CAPABILITY,
                 oink_foundation::window_share::TIMING_DIAGNOSTICS_CAPABILITY,
                 oink_foundation::window_share::CAPTURE_CADENCE_CAPABILITY,
+                oink_foundation::window_share::DELIVERY_CAPABILITY,
                 "oink.wallpaper/1",
                 "oink.layout.projection/1",
                 "oink.layout.profiles/3",
@@ -502,4 +504,17 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
     profile.formats = oink_clipboard::negotiation::formats();
     profile.audio = oink_audio::negotiation::audio();
     profile
+}
+
+#[test]
+fn only_companion_profiles_offer_delivery_measurements() {
+    use oink_foundation::window_share::DELIVERY_CAPABILITY;
+    let offers = |profile| {
+        Node::offer_profile_for(profile)
+            .capabilities
+            .iter()
+            .any(|c| c == DELIVERY_CAPABILITY)
+    };
+    assert!(offers(super::Profile::User));
+    assert!(!offers(super::Profile::Prelogin));
 }

@@ -6,7 +6,9 @@ use oink_foundation::window_share::{
     CaptureSample, CapturedPoint, DisplayPace, EncoderSample, MAX_SDP_BYTES, MAX_VIDEO_FPS, WindowGeometry,
 };
 use rtc::ice::mdns::MulticastDnsMode;
-use rtc::interceptor::{Attribute, Interceptor, PacerBuilder, Packet, Registry, Slot, StreamInfo, TaggedPacket};
+use rtc::interceptor::{
+    Attribute, Interceptor, PacerBuilder, PacerInterceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket,
+};
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
@@ -59,6 +61,9 @@ const FEEDBACK_WINDOW: Duration = Duration::from_secs(1);
 // below the viewer socket buffer and budget ~2 ms for a 56 KiB picture.
 // This is a peak transport rate, independent of the encoder average.
 const BURST_BYTES: usize = 24 * 1024;
+// At the slowest smoothing step the tail of a 96 KiB delta takes
+// ~6 ms at 60 fps. Drain larger pictures and recovery IDRs at full speed.
+const MAX_SMOOTH_BYTES: usize = 96 * 1024;
 const BASE_PACING_BPS: u64 = 128_000_000;
 const DEFAULT_FRAME_RATE: u32 = oink_foundation::window_share::DEFAULT_VIDEO_FPS;
 const CURSOR_STARTUP_GRACE: Duration = Duration::from_secs(2);
@@ -327,16 +332,6 @@ impl Sender {
         let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
         #[cfg(feature = "test-support")]
         let wire_loss = Arc::new(AtomicU64::new(0));
-        // Pace originals before the NACK cache. Repairs bypass the pacing
-        // backlog so they can still meet the receiver's 40 ms deadline.
-        let registry = registry.with(
-            Slot::from(4500),
-            PacerBuilder::new()
-                .with_target_bitrate(pacing_bps(initial_fps) as f64)
-                .with_burst_bits((BURST_BYTES * 8) as f64)
-                .with_queue_limit(4096)
-                .build(),
-        );
         let registry = registry.with(
             Slot::from(500),
             WireObserver {
@@ -347,11 +342,13 @@ impl Sender {
                 remaining: Arc::clone(&wire_loss),
             },
         );
+        // Pace originals before the NACK cache. Repairs bypass the pacing
+        // backlog so they can still meet the receiver's 40 ms deadline.
         let registry = registry.with(
             Slot::from(14_000),
             MediaObserver {
                 read: VecDeque::new(),
-                write: VecDeque::new(),
+                pacer: media_pacer(initial_fps),
                 ssrc,
                 last_timestamp: None,
                 discard_picture: false,
@@ -539,9 +536,7 @@ impl Sender {
         let mut frames = lock(&self.frames.state);
         if frames.rates.cadence.requested != fps {
             let session = lock(&self.capture).clone().context("display capture is not running")?;
-            frames
-                .rates
-                .set_ceiling(fps, &self.frames.pacing_update, |fps| session.set_frame_rate(fps))?;
+            frames.rates.set_ceiling(fps, |fps| session.set_frame_rate(fps))?;
         }
         Ok(())
     }
@@ -560,9 +555,7 @@ impl Sender {
             let session = capture.as_ref().context("display capture is not running")?;
             if *lock(&self.state.size) != (geometry.width, geometry.height) {
                 let requested = frames.rates.cadence.requested;
-                frames
-                    .rates
-                    .set_ceiling(requested, &self.frames.pacing_update, |fps| session.set_frame_rate(fps))?;
+                frames.rates.set_ceiling(requested, |fps| session.set_frame_rate(fps))?;
             }
             session.resize(geometry)?;
             self.frames.change_revision(&mut frames, geometry.revision);
@@ -830,15 +823,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WireObserver {
     type Error = rtc::shared::error::Error;
     type Time = Instant;
 
-    fn handle_read(&mut self, mut packet: TaggedPacket) -> std::result::Result<(), Self::Error> {
-        // rtc's pacer accepts a local ceiling change on the read leg. Attach
-        // it once, before slot 4500. This attribute never goes on the wire.
-        let bps = self.frames.pacing_update.swap(0, Ordering::AcqRel);
-        if bps != 0 {
-            packet.message.add(Attribute::TargetBitrateChanged {
-                bits_per_second: bps as f64,
-            });
-        }
+    fn handle_read(&mut self, packet: TaggedPacket) -> std::result::Result<(), Self::Error> {
         self.read.push_back(packet);
         Ok(())
     }
@@ -1461,7 +1446,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 struct FrameQueue {
     state: Mutex<Frames>,
     hidden: AtomicBool,
-    pacing_update: AtomicU64,
     changed: Notify,
     /// Encoded frames queued for sending.
     queued: AtomicU64,
@@ -1507,6 +1491,30 @@ enum Chain {
 }
 
 impl Frames {
+    fn begin_picture(
+        &mut self,
+        timestamp: u32,
+        now: Instant,
+        pacer: &mut PacerInterceptor,
+    ) -> Result<Option<WindowGeometry>> {
+        let drain = pacer.queued() != 0
+            || !self.frames.is_empty()
+            || self.markers.pending.len() > 1
+            || self.markers.pending.front().is_some_and(|marker| marker.drain);
+        let geometry = self.markers.observe(timestamp)?;
+        if geometry.is_some() {
+            // rtc 0.21.5 only observes TargetBitrateChanged on the READ leg.
+            // Waiting for remote RTCP could miss a whole spike (or a reset).
+            // Set the same live bucket here, once per picture, preserving its
+            // tokens, burst cap, deadlines and any already queued packets.
+            let peak = self.rates.picture_peak(now, drain) as f64;
+            if pacer.pacer().target_bitrate() != peak {
+                pacer.pacer_mut().set_target_bitrate(peak);
+            }
+        }
+        Ok(geometry)
+    }
+
     /// Keep the RTP clock continuous when unsent pictures are abandoned.
     fn discard(&mut self, count: usize) {
         for old in self.frames.drain(..count) {
@@ -1563,10 +1571,7 @@ impl FrameQueue {
         {
             if visible {
                 let requested = state.rates.cadence.requested;
-                if let Err(error) = state
-                    .rates
-                    .set_ceiling(requested, &self.pacing_update, |fps| session.set_frame_rate(fps))
-                {
+                if let Err(error) = state.rates.set_ceiling(requested, |fps| session.set_frame_rate(fps)) {
                     tracing::warn!(%error, "could not restore display cadence");
                 }
             }
@@ -1821,6 +1826,14 @@ fn pacing_bps(fps: u32) -> u64 {
     BASE_PACING_BPS * u64::from(fps.max(DEFAULT_FRAME_RATE)) / 60
 }
 
+fn media_pacer(fps: u32) -> PacerInterceptor {
+    PacerBuilder::new()
+        .with_target_bitrate(pacing_bps(fps) as f64)
+        .with_burst_bits((BURST_BYTES * 8) as f64)
+        .with_queue_limit(4096)
+        .build()
+}
+
 const RATE_STEPS: &[u32] = &[30, 45, 60, 75, 90, 120, 144, 165, 200, 240];
 const PLAYBACK_EXPIRY: Duration = Duration::from_secs(5);
 
@@ -2014,6 +2027,7 @@ struct NetworkSample {
     at: Instant,
     pictures: u64,
     fps: u64,
+    encoder_bps: u64,
     packets: u64,
     repairs: u64,
     requests: u64,
@@ -2027,6 +2041,7 @@ impl NetworkSample {
             at,
             pictures: capture.screen_frames,
             fps: capture.target_fps,
+            encoder_bps: capture.target_bps,
             packets: queue.packets.load(Ordering::Relaxed),
             repairs: queue.repairs.load(Ordering::Relaxed),
             requests: queue.keyframe_requests.load(Ordering::Relaxed),
@@ -2036,8 +2051,42 @@ impl NetworkSample {
     }
 }
 
+/// Refill rate, not encoder quality. Each step removes an eighth of the
+/// normal peak. Don't turn a temporarily high VT rate into pacer backlog.
+#[derive(Default)]
+struct BurstPacing {
+    steps: u8,
+    clean_since: Option<Instant>,
+}
+
+impl BurstPacing {
+    fn peak(&self, base: u64, encoder_bps: u64) -> u64 {
+        let reduced = base - base * u64::from(self.steps) / 8;
+        reduced.max(encoder_bps.saturating_mul(2)).min(base)
+    }
+
+    fn observe(&mut self, now: Instant, pressure: u8, clean: bool) {
+        if pressure != 0 {
+            self.steps = self.steps.max(pressure);
+            self.clean_since = None;
+        } else if self.steps != 0 && clean {
+            // Two independent good observations per step. Don't count
+            // adjacent owner ticks as a pair of healthy heartbeats.
+            let since = self.clean_since.get_or_insert(now);
+            let span = now.saturating_duration_since(*since);
+            if span > SIGNAL_LIFETIME {
+                *since = now;
+            } else if span >= Duration::from_millis(400) {
+                self.steps -= 1;
+                self.clean_since = None;
+            }
+        }
+    }
+}
+
 struct VideoBudget {
     percent: u32,
+    burst: BurstPacing,
     previous: Option<NetworkSample>,
     rtt: Option<(Instant, u32)>,
     loss: Option<(Instant, f64)>,
@@ -2050,6 +2099,7 @@ impl Default for VideoBudget {
     fn default() -> Self {
         Self {
             percent: 100,
+            burst: BurstPacing::default(),
             previous: None,
             rtt: None,
             loss: None,
@@ -2076,6 +2126,10 @@ impl VideoBudget {
             || elapsed > SIGNAL_LIFETIME
             || a.fps != b.fps
             || b.fps != u64::from(target)
+            || b.packets < a.packets
+            || b.repairs < a.repairs
+            || b.requests < a.requests
+            || b.overflows < a.overflows
             || b.pictures.saturating_sub(a.pictures) < (12. * elapsed.as_secs_f64()).ceil().max(3.) as u64
         {
             self.reset();
@@ -2105,11 +2159,12 @@ impl VideoBudget {
         // Driver backlog and the pre-write queue are sampled off the capture
         // path. A lone PLI (including duplicate FIRs), repair or IDR burst
         // cannot throttle a healthy stream.
-        let packets = b.packets.saturating_sub(a.packets);
-        let repairs = b.repairs.saturating_sub(a.repairs);
-        let overflows = b.overflows.saturating_sub(a.overflows);
+        let packets = b.packets - a.packets;
+        let repairs = b.repairs - a.repairs;
+        let overflows = b.overflows - a.overflows;
         let queueing = b.backlog >= 2;
-        let media = queueing || overflows > 0 || b.requests > a.requests || (repairs >= 5 && repairs * 100 >= packets);
+        let repair_burst = repairs >= 5 && repairs * 100 >= packets;
+        let media = queueing || overflows > 0 || b.requests > a.requests || repair_burst;
         let repeated_media = media && self.media.is_some_and(recent);
         if media {
             self.media = Some(now);
@@ -2122,6 +2177,28 @@ impl VideoBudget {
             || (losing && prior_loss.is_some_and(|pct| pct >= 2.))
             || (delay && losing)
             || (media && (delay || losing));
+
+        // One delayed Pong, disjoint loss interval or cluster of wire repairs
+        // smooths the next delta without itself changing quality or cadence.
+        // Queue pressure alone needs faster draining, not slower pacing.
+        let burst_pressure = if delay || losing || repair_burst {
+            1 + u8::from(confirmed)
+        } else {
+            0
+        };
+        let link_recent = prior_rtt.is_some() || prior_loss.is_some();
+        // Empty polls between heartbeats don't count as clean link samples.
+        // In the absence of link measurements use disjoint, progressing
+        // wire intervals; neither a stalled output nor repairs count.
+        let clean_wire = !media && repairs == 0 && packets > 0;
+        if !clean_wire {
+            self.burst.clean_since = None;
+        }
+        let clean = clean_wire
+            && (rtt_ms.is_some() || loss.is_some() || !link_recent)
+            && !self.rtt.is_some_and(|(at, ms)| recent(at) && ms >= 25)
+            && !self.loss.is_some_and(|(at, pct)| recent(at) && pct >= 2.);
+        self.burst.observe(now, burst_pressure, clean);
 
         if !confirmed {
             if delay || losing || media {
@@ -2178,6 +2255,7 @@ impl VideoBudget {
 #[derive(Default)]
 struct RateMonitor {
     revision: u64,
+    min_peak_bps: Option<u64>,
     recent: Option<(Instant, VideoCounters)>,
     sample: Option<(Instant, EncoderSample)>,
     cadence: FrameRate,
@@ -2190,6 +2268,7 @@ struct RateMonitor {
 impl RateMonitor {
     fn clear_measurements(&mut self) {
         self.recent = None;
+        self.min_peak_bps = None;
         self.sample = None;
         self.idle = false;
         self.quiet = 0;
@@ -2208,22 +2287,37 @@ impl RateMonitor {
             .map(|(_, sample)| sample)
     }
 
-    fn reason(&self) -> DisplayPace {
+    fn picture_peak(&mut self, now: Instant, drain: bool) -> u64 {
+        let base = pacing_bps(self.cadence.target);
+        let peak = match &self.budget.previous {
+            Some(last)
+                if !drain
+                    && self.budget.burst.steps != 0
+                    && now.saturating_duration_since(last.at) <= SIGNAL_LIFETIME =>
+            {
+                self.budget.burst.peak(base, last.encoder_bps)
+            }
+            _ => base,
+        };
+        self.min_peak_bps = Some(self.min_peak_bps.unwrap_or(peak).min(peak));
+        peak
+    }
+
+    fn reason(&self, min_peak_bps: Option<u64>) -> DisplayPace {
         if self.idle {
             DisplayPace::Idle
         } else if self.limit != DisplayPace::Steady {
             self.limit
-        } else if self.budget.percent < 100 {
+        } else if self.budget.percent < 100 || min_peak_bps.is_some_and(|peak| peak < pacing_bps(self.cadence.target)) {
             DisplayPace::Network
         } else {
             DisplayPace::Steady
         }
     }
 
-    fn set_ceiling(&mut self, fps: u32, pacer: &AtomicU64, schedule: impl FnOnce(u32) -> Result<()>) -> Result<()> {
+    fn set_ceiling(&mut self, fps: u32, schedule: impl FnOnce(u32) -> Result<()>) -> Result<()> {
         if self.cadence.target != fps {
             schedule(fps)?;
-            pacer.store(pacing_bps(fps), Ordering::Release);
         }
         self.cadence.reset(fps);
         self.limit = DisplayPace::Steady;
@@ -2249,7 +2343,12 @@ impl RateMonitor {
         }
     }
 
-    fn measure(&mut self, now: Instant, b: VideoCounters) -> Option<(VideoCounters, Duration, CaptureSample)> {
+    fn measure(
+        &mut self,
+        now: Instant,
+        b: VideoCounters,
+    ) -> Option<(VideoCounters, Duration, CaptureSample, Option<u64>)> {
+        let min_peak_bps = self.min_peak_bps.take();
         let (at, a) = self.recent.replace((now, b))?;
         let elapsed = now.duration_since(at);
         let Some(capture) = capture_sample(&a.capture, &b.capture, elapsed).filter(|_| {
@@ -2286,12 +2385,12 @@ impl RateMonitor {
                 target_fps: self.cadence.target,
                 encode_us: (b.capture.encoded > a.capture.encoded).then(|| mean_encode_us(a, b) as u32),
                 bitrate_kbps: (rate(a.sent_bytes, b.sent_bytes, elapsed) * 8. / 1000.).round() as u32,
-                reason: self.reason(),
+                reason: self.reason(min_peak_bps),
                 capture: Some(capture),
             };
             self.sample = sample.valid().then_some((now, sample));
         }
-        Some((a, elapsed, capture))
+        Some((a, elapsed, capture, min_peak_bps))
     }
 
     fn set_budget(&mut self, percent: u32, schedule: impl FnOnce(u32) -> Result<()>) {
@@ -2335,20 +2434,15 @@ impl RateMonitor {
         }
     }
 
-    fn set_cadence(
-        &mut self,
-        next: u32,
-        why: DisplayPace,
-        pacer: &AtomicU64,
-        schedule: impl FnOnce(u32) -> Result<()>,
-    ) {
+    fn set_cadence(&mut self, next: u32, why: DisplayPace, schedule: impl FnOnce(u32) -> Result<()>) {
         if let Err(error) = schedule(next) {
             tracing::warn!(%error, next, "could not schedule display rate change");
             return;
         }
         self.sample = None;
         self.cadence.target = next;
-        pacer.store(pacing_bps(next), Ordering::Release);
+        self.budget.reset();
+        self.min_peak_bps = None;
         if next == self.cadence.requested || why != DisplayPace::Steady {
             self.limit = why;
         }
@@ -2364,7 +2458,7 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
             _ = state.closed() => return,
             _ = tokio::time::sleep(FEEDBACK_WINDOW) => {}
         }
-        let (current, last, interval, sample, requested_fps, target_fps, reason) = {
+        let (current, last, interval, sample, requested_fps, target_fps, reason, min_peak_bps) = {
             let mut queue = lock(&frames.state);
             let revision = frames.sent_revision.load(Ordering::Acquire);
             if queue.closed
@@ -2391,15 +2485,15 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
                     .poll_network(sample, None, None, |percent| session.set_bitrate_percent(percent));
             }
             let rates = &mut queue.rates;
-            let Some((last, interval, sample)) = rates.measure(current.0, current.1) else {
+            let Some((last, interval, sample, min_peak_bps)) = rates.measure(current.0, current.1) else {
                 previous = current;
                 continue;
             };
             let target_fps = rates.cadence.target;
-            let reason = rates.reason();
+            let reason = rates.reason(min_peak_bps);
             if let Some(session) = lock(&capture).as_ref() {
                 if let Some((next, why)) = rates.adjust(last, current.1, current.0, interval) {
-                    rates.set_cadence(next, why, &frames.pacing_update, |fps| session.set_frame_rate(fps));
+                    rates.set_cadence(next, why, |fps| session.set_frame_rate(fps));
                 } else {
                     rates.restore_quality(|percent| session.set_bitrate_percent(percent));
                 }
@@ -2412,6 +2506,7 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
                 rates.cadence.requested,
                 target_fps,
                 reason,
+                min_peak_bps,
             )
         };
         let b = current.1;
@@ -2428,6 +2523,7 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
                 requested_fps,
                 target_fps,
                 ?reason,
+                min_peak_bps,
                 panel_hz = sample.panel_hz,
                 screen_fps = f64::from(sample.fresh_fps_x10) / 10.,
                 submitted_fps = f64::from(sample.submitted_fps_x10) / 10.,
@@ -2519,7 +2615,7 @@ fn is_keyframe_request(packet: &dyn rtc::rtcp::Packet) -> bool {
 /// interceptors have consumed statistics, NACK and transport feedback.
 struct MediaObserver {
     read: VecDeque<TaggedPacket>,
-    write: VecDeque<TaggedPacket>,
+    pacer: PacerInterceptor,
     ssrc: u32,
     last_timestamp: Option<u32>,
     discard_picture: bool,
@@ -2572,7 +2668,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for MediaObserver {
             let timestamp = rtp.header.timestamp;
             if self.last_timestamp != Some(timestamp) {
                 self.last_timestamp = Some(timestamp);
-                let observed = lock(&self.frames.state).markers.observe(timestamp);
+                let observed = lock(&self.frames.state).begin_picture(timestamp, packet.now, &mut self.pacer);
                 let Ok(geometry) = observed else {
                     self.discard_picture = true;
                     self.state.fail("window video frame lost its presentation metadata");
@@ -2592,12 +2688,19 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for MediaObserver {
                 return Ok(());
             }
         }
-        self.write.push_back(packet);
-        Ok(())
+        self.pacer.handle_write(packet)
     }
 
     fn poll_write(&mut self) -> Option<Self::Wout> {
-        self.write.pop_front()
+        self.pacer.poll_write()
+    }
+
+    fn handle_timeout(&mut self, now: Instant) -> std::result::Result<(), Self::Error> {
+        self.pacer.handle_timeout(now)
+    }
+
+    fn poll_timeout(&mut self) -> Option<Instant> {
+        self.pacer.poll_timeout()
     }
 }
 
@@ -2613,6 +2716,7 @@ impl Interceptor for MediaObserver {
 /// retransmissions originate farther toward the wire and cannot consume markers.
 struct FrameMarker {
     geometry: WindowGeometry,
+    drain: bool,
     generation: u64,
     encoded_at: Instant,
     captured_us: Option<u32>,
@@ -2658,6 +2762,7 @@ impl FrameMarkers {
         );
         self.pending.push_back(FrameMarker {
             geometry: queued.frame.geometry,
+            drain: queued.idr || queued.frame.captured_us.is_none() || queued.frame.data.len() > MAX_SMOOTH_BYTES,
             generation: queued.generation,
             encoded_at: queued.frame.timestamp,
             captured_us: queued.frame.captured_us,
@@ -2863,7 +2968,7 @@ mod tests {
         elapsed_ms: u64,
         fps: u32,
         quality: u32,
-        pacer: AtomicU64,
+        peak: u64,
     }
 
     impl Replay {
@@ -2877,6 +2982,7 @@ mod tests {
                 at: Instant::now(),
                 pictures: 0,
                 fps: fps.into(),
+                encoder_bps: 0,
                 packets: 0,
                 repairs: 0,
                 requests: 0,
@@ -2894,7 +3000,7 @@ mod tests {
                 elapsed_ms: 0,
                 fps,
                 quality: 100,
-                pacer: AtomicU64::default(),
+                peak: pacing_bps(fps),
             }
         }
 
@@ -2908,6 +3014,7 @@ mod tests {
                 self.quality = percent;
                 Ok(())
             });
+            self.peak = self.rates.picture_peak(self.poll.at, false);
             if self.elapsed_ms.is_multiple_of(1000) {
                 let mut b = self.rates.recent.map(|(_, v)| v).unwrap_or_default();
                 b.capture.target_fps = self.poll.fps;
@@ -2916,15 +3023,16 @@ mod tests {
                 b.capture.encoded += self.poll.fps;
                 b.capture.encode_time_us += self.poll.fps * 9000;
                 b.sent += self.poll.fps;
-                let Some((a, elapsed, _)) = self.rates.measure(self.poll.at, b) else {
+                let Some((a, elapsed, _, _)) = self.rates.measure(self.poll.at, b) else {
                     return (self.quality, self.fps);
                 };
                 if let Some((next, reason)) = self.rates.adjust(a, b, self.poll.at, elapsed) {
-                    self.rates.set_cadence(next, reason, &self.pacer, |fps| {
+                    self.rates.set_cadence(next, reason, |fps| {
                         self.fps = fps;
                         Ok(())
                     });
-                    assert_eq!(self.pacer.swap(0, Ordering::Relaxed), pacing_bps(self.fps));
+                    self.peak = self.rates.picture_peak(self.poll.at, false);
+                    assert_eq!(self.peak, pacing_bps(self.fps));
                 } else {
                     self.rates.restore_quality(|percent| {
                         self.quality = percent;
@@ -2940,6 +3048,120 @@ mod tests {
                 self.tick(rtt, None);
             }
             self.tick(Some(second), None)
+        }
+    }
+
+    #[test]
+    fn isolated_tail_latency_smooths_deltas_without_changing_encoder_or_clock() {
+        let mut replay = Replay::new(60);
+        replay.poll.encoder_bps = 38_880_000; // 2880×1800 at 60 fps
+        for (first, second) in [(11, 16), (9, 12), (16, 10)] {
+            assert_eq!(replay.second(first, second), (100, 60));
+            assert_eq!(replay.peak, BASE_PACING_BPS);
+        }
+        for spike in [43, 63, 146, 230] {
+            assert_eq!(replay.second(11, spike), (100, 60));
+            assert_eq!(replay.peak, 112_000_000);
+            let sample = replay.rates.sample(replay.poll.at).unwrap();
+            assert_eq!(
+                (sample.reason, sample.target_fps, sample.sent_fps_x10),
+                (DisplayPace::Network, 60, 600)
+            );
+            // A poll is not a Pong. A single low RTT amidst the spikes
+            // neither raises the rate nor confirms a queue.
+            for rtt in [None, None, Some(11), None, Some(spike)] {
+                assert_eq!(replay.tick(rtt, None), (100, 60));
+                assert_eq!(replay.peak, 112_000_000);
+            }
+            assert_eq!(replay.second(10, 12), (100, 60));
+            assert_eq!(replay.peak, BASE_PACING_BPS);
+            // The recovery window still contained paced pictures.
+            assert_eq!(
+                replay.rates.sample(replay.poll.at).unwrap().reason,
+                DisplayPace::Network
+            );
+            replay.second(11, 10);
+            assert_eq!(replay.rates.sample(replay.poll.at).unwrap().reason, DisplayPace::Steady);
+        }
+    }
+
+    #[test]
+    fn loss_and_wire_intervals_are_consumed_once_and_recover_in_bounded_steps() {
+        let mut replay = Replay::new(60);
+        assert_eq!(replay.tick(None, Some(2.5)), (100, 60));
+        for _ in 0..4 {
+            assert_eq!(replay.tick(None, None), (100, 60));
+            assert_eq!(replay.peak, 112_000_000);
+        }
+        assert_eq!(replay.tick(None, Some(3.)), (80, 60));
+        assert_eq!(replay.peak, 96_000_000);
+        for expected in [112_000_000, BASE_PACING_BPS] {
+            let before = replay.peak;
+            replay.tick(None, Some(0.));
+            replay.tick(None, None);
+            assert_eq!(replay.peak, before);
+            replay.tick(None, Some(0.));
+            assert_eq!(replay.peak, expected);
+        }
+
+        // Legacy RTC-only sender: a disjoint repair burst is evidence;
+        // a duplicate FIR, a single repair or stalled output is not.
+        let mut wire = Replay::new(60);
+        wire.poll.requests += 2;
+        wire.poll.repairs += 1;
+        wire.tick(None, None);
+        assert_eq!(wire.peak, BASE_PACING_BPS);
+        for _ in 0..7 {
+            wire.tick(None, None);
+        }
+        wire.poll.repairs += 6;
+        assert_eq!(wire.tick(None, None), (100, 60));
+        for _ in 0..8 {
+            wire.poll.packets -= 400;
+            assert_eq!(wire.tick(None, None), (100, 60));
+            assert_eq!(wire.peak, 112_000_000);
+        }
+        for _ in 0..3 {
+            wire.tick(None, None);
+        }
+        assert_eq!(wire.peak, BASE_PACING_BPS);
+    }
+
+    #[test]
+    fn burst_governor_bounds_headroom_and_does_not_cross_pause_idle_or_caps() {
+        for fps in [30, 45, 60, 120, 240] {
+            let mut replay = Replay::new(fps);
+            let base = pacing_bps(fps);
+            replay.tick(Some(43), None);
+            assert_eq!(replay.peak, base * 7 / 8);
+            let stale = replay.poll.at + SIGNAL_LIFETIME + Duration::from_millis(1);
+            assert_eq!(replay.rates.picture_peak(stale, false), base);
+            replay.poll.at = stale;
+            replay.tick(Some(63), None);
+            assert_eq!(replay.peak, base);
+            replay.tick(Some(43), None);
+            assert_eq!(replay.peak, base * 7 / 8);
+            replay.poll.encoder_bps = base * 49 / 100;
+            replay.tick(None, None);
+            assert_eq!(replay.peak, replay.poll.encoder_bps * 2);
+            replay.poll.pictures -= 12;
+            replay.tick(Some(230), None);
+            assert_eq!(replay.peak, base);
+            replay.poll.encoder_bps = 0;
+            replay.tick(Some(63), None);
+            assert_eq!(replay.peak, base * 7 / 8);
+            let new = if fps == 45 { 60 } else { 45 };
+            assert!(
+                replay
+                    .rates
+                    .set_ceiling(new, |_| Err(anyhow!("not scheduled")))
+                    .is_err()
+            );
+            assert_eq!(replay.rates.picture_peak(replay.poll.at, false), base * 7 / 8);
+            replay.rates.set_ceiling(new, |_| Ok(())).unwrap();
+            assert_eq!(replay.rates.picture_peak(replay.poll.at, false), pacing_bps(new));
+            assert_eq!(replay.rates.cadence.requested, new);
+            assert!(replay.rates.sample(replay.poll.at).is_none());
         }
     }
 
@@ -3061,19 +3283,19 @@ mod tests {
             for _ in 0..8 {
                 rates.observe_idle(VideoCounters::default(), idle);
             }
-            assert_eq!((rates.cadence.target, rates.reason()), (60, DisplayPace::Idle));
+            assert_eq!((rates.cadence.target, rates.reason(None)), (60, DisplayPace::Idle));
         }
         let mut repeat = frame(false);
         repeat.captured_us = None;
         queue.push(repeat).unwrap();
-        assert_eq!(lock(&queue.state).rates.reason(), DisplayPace::Idle);
+        assert_eq!(lock(&queue.state).rates.reason(None), DisplayPace::Idle);
         let mut fresh = frame(false);
         fresh.duration = Duration::from_millis(500);
         fresh.captured_us = Some(0);
         queue.push(fresh).unwrap();
         let state = lock(&queue.state);
         assert_eq!(
-            (state.rates.cadence.target, state.rates.reason()),
+            (state.rates.cadence.target, state.rates.reason(None)),
             (60, DisplayPace::Steady)
         );
     }
@@ -3086,13 +3308,13 @@ mod tests {
         let mut applied = Vec::new();
         for _ in 0..2 {
             rates
-                .set_ceiling(60, &queue.pacing_update, |fps| {
+                .set_ceiling(60, |fps| {
                     applied.push(fps);
                     Ok(())
                 })
                 .unwrap();
-            assert_eq!(queue.pacing_update.swap(0, Ordering::Relaxed), BASE_PACING_BPS);
-            assert_eq!((rates.cadence.target, rates.reason()), (60, DisplayPace::Steady));
+            assert_eq!(rates.picture_peak(Instant::now(), false), BASE_PACING_BPS);
+            assert_eq!((rates.cadence.target, rates.reason(None)), (60, DisplayPace::Steady));
             rates.cadence.target = 30;
             rates.limit = DisplayPace::Viewer;
         }
@@ -3121,12 +3343,10 @@ mod tests {
         // of the old and new rates while the native clock catches up.
         let mut replay = Replay::new(60);
         assert_eq!(replay.second(8, 7), (100, 60));
-        replay
-            .rates
-            .set_cadence(45, DisplayPace::Encoder, &replay.pacer, |fps| {
-                replay.fps = fps;
-                Ok(())
-            });
+        replay.rates.set_cadence(45, DisplayPace::Encoder, |fps| {
+            replay.fps = fps;
+            Ok(())
+        });
         assert!(replay.rates.sample(replay.poll.at).is_none());
         assert_eq!(replay.second(8, 7), (100, 45));
         assert!(replay.rates.sample(replay.poll.at).is_none());
@@ -3542,8 +3762,8 @@ mod tests {
         assert_eq!(summary, CandidateSummary::default());
     }
 
-    async fn loopback_peer() -> Result<(Arc<dyn PeerConnection>, Arc<State>)> {
-        let state = Arc::new(State {
+    fn test_state() -> Arc<State> {
+        Arc::new(State {
             closed: AtomicBool::new(false),
             cursor_advertised: AtomicBool::new(false),
             connection: watch::channel(ConnectionState::Pending).0,
@@ -3551,7 +3771,11 @@ mod tests {
             on_error: Arc::new(|_| {}),
             negotiated_level: AtomicU8::new(0),
             size: Mutex::new((0, 0)),
-        });
+        })
+    }
+
+    async fn loopback_peer() -> Result<(Arc<dyn PeerConnection>, Arc<State>)> {
+        let state = test_state();
         let connection: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
                 .with_setting_engine(media_settings())
@@ -3711,6 +3935,73 @@ mod tests {
         let queue = FrameQueue::default();
         queue.start_stream(&CaptureOwner::default());
         queue
+    }
+
+    #[test]
+    fn paced_originals_change_release_schedule_without_inbound_rtcp_and_drain_recovery_at_full_rate() {
+        use rtc::interceptor::AttributedPacket;
+
+        let mut replay = Replay::new(60);
+        replay.tick(Some(43), None);
+        let queue = Arc::new(connected_queue());
+        lock(&queue.state).rates = replay.rates;
+        let mut observer = MediaObserver {
+            read: VecDeque::new(),
+            pacer: media_pacer(60),
+            ssrc: 1,
+            last_timestamp: None,
+            discard_picture: false,
+            last_geometry: None,
+            frames: queue.clone(),
+            on_geometry: Arc::new(|_| {}),
+            state: test_state(),
+            playout_delay_id: Arc::new(AtomicU8::new(0)),
+        };
+        // 32 packets of exactly 1 KiB. After the 24 KiB burst, the full
+        // rate releases eight more in 512 us; the smoothed rate only seven.
+        for (index, idr, expected_tail) in [(0, true, 8), (1, false, 7), (2, true, 8), (3, false, 8)] {
+            let now = replay.poll.at + Duration::from_millis(index * 17);
+            let mut picture = frame(idr);
+            picture.data.resize(32 * 1024, 0x80);
+            queue.push(picture).unwrap();
+            let queued = queue.pop().unwrap();
+            if index == 3 {
+                // The next capture is already waiting: don't add delay.
+                queue.push(frame(false)).unwrap();
+            }
+            {
+                let mut state = lock(&queue.state);
+                assert!(state.markers.push(&queued).unwrap());
+                state.markers.submitted();
+            }
+            for seq in 0..32 {
+                observer
+                    .handle_write(TaggedPacket {
+                        now,
+                        transport: Default::default(),
+                        message: AttributedPacket::new(Packet::Rtp(rtc::rtp::Packet {
+                            header: rtc::rtp::header::Header {
+                                version: 2,
+                                payload_type: 102,
+                                sequence_number: index as u16 * 32 + seq,
+                                timestamp: index as u32 * 1500,
+                                ssrc: 1,
+                                ..Default::default()
+                            },
+                            payload: vec![0x80; 1012].into(),
+                        })),
+                    })
+                    .unwrap();
+            }
+            assert_eq!(observer.poll_timeout(), Some(now));
+            observer.handle_timeout(now).unwrap();
+            assert_eq!(std::iter::from_fn(|| observer.poll_write()).count(), 24);
+            observer.handle_timeout(now + Duration::from_micros(512)).unwrap();
+            assert_eq!(std::iter::from_fn(|| observer.poll_write()).count(), expected_tail);
+            observer.handle_timeout(now + Duration::from_millis(1)).unwrap();
+            assert_eq!(std::iter::from_fn(|| observer.poll_write()).count(), 8 - expected_tail);
+            assert!(observer.poll_timeout().is_none());
+        }
     }
 
     #[test]

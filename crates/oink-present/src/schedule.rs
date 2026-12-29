@@ -1,0 +1,277 @@
+//! No playout timer. Only a fresh pair already in hand can spend a refresh
+//! on its first picture; a burst never becomes a queue of pictures to replay.
+
+use crate::{Frame, effective_hz};
+use std::time::{Duration, Instant};
+
+const MAX_BACKLOG: usize = 15;
+const MAX_BEHIND: usize = 3;
+
+/// Reuse the packet list across wakes. An IDR supersedes the whole prefix.
+/// Beyond even the sustained overload limit, stop retaining packets until an
+/// IDR: decoding a long chain just to catch up would itself grow the backlog.
+#[derive(Default)]
+pub(super) struct Batch {
+    pub frames: Vec<Frame>,
+    submitted: usize,
+    waiting: usize,
+}
+
+impl Batch {
+    pub fn push(&mut self, frame: Frame) {
+        self.submitted += 1;
+        if frame.keyframe {
+            self.frames.clear();
+            self.waiting = 0;
+        }
+        self.waiting += 1;
+        if self.waiting <= MAX_BACKLOG * MAX_BEHIND {
+            self.frames.push(frame);
+        } else {
+            self.frames.clear();
+        }
+    }
+
+    /// Returns the original input count and whether we must request an IDR.
+    /// The caller drains `frames` before the next wake, keeping its capacity.
+    pub fn finish(&mut self, behind: &mut usize) -> (usize, bool) {
+        let submitted = std::mem::take(&mut self.submitted);
+        let waiting = std::mem::take(&mut self.waiting);
+        if waiting > MAX_BACKLOG {
+            *behind += 1;
+        } else {
+            *behind = 0;
+        }
+        if *behind >= MAX_BEHIND || waiting > self.frames.len() {
+            *behind = 0;
+            self.frames.clear();
+            return (submitted, true);
+        }
+        (submitted, false)
+    }
+}
+
+/// The transform can produce zero, one or several pictures per input. Release
+/// GPU samples as soon as they cannot win, including both predecessors when
+/// a pair turns into a burst.
+pub(super) enum Ready<T> {
+    Empty,
+    Single(T),
+    Pair(T, T),
+    Burst(T),
+}
+
+impl<T> Ready<T> {
+    /// Number of pictures replaced before presentation.
+    pub fn push(&mut self, picture: T, generation: u64, current: u64, burst: bool) -> u64 {
+        if generation != current {
+            return 1;
+        }
+        let (next, superseded) = match std::mem::replace(self, Self::Empty) {
+            Self::Empty if burst => (Self::Burst(picture), 0),
+            Self::Empty => (Self::Single(picture), 0),
+            Self::Single(first) => (Self::Pair(first, picture), 0),
+            Self::Pair(..) => (Self::Burst(picture), 2),
+            Self::Burst(_) => (Self::Burst(picture), 1),
+        };
+        *self = next;
+        superseded
+    }
+
+    /// Try the older picture at most once. A busy chain or an arrival while
+    /// decoding supersedes it; an actual output error aborts the whole pass.
+    pub fn select(
+        self,
+        more_waiting: bool,
+        try_first: impl FnOnce(T, &T) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<Option<(T, bool)>> {
+        let (latest, replaced) = match self {
+            Self::Empty => return Ok(None),
+            Self::Single(latest) | Self::Burst(latest) => (latest, false),
+            Self::Pair(first, latest) => {
+                let replaced = more_waiting || !try_first(first, &latest)?;
+                (latest, replaced)
+            }
+        };
+        Ok(Some((latest, replaced)))
+    }
+}
+
+/// Changes of visibility, client size or monitor invalidate old measurements.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Target {
+    pub visibility: u32,
+    pub client: (u32, u32),
+    pub hz: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Budget {
+    last: Option<(Target, Instant, Duration)>,
+}
+
+impl Budget {
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+
+    /// Measure actual conversion + Present cost, not how long a picture
+    /// spent waiting for its sibling. A slow swap also gates the next pair.
+    pub fn swapped(&mut self, target: Target, started: Instant, finished: Instant) {
+        self.last = Some((target, finished, finished.saturating_duration_since(started)));
+    }
+
+    pub fn allows(&self, target: Target, first: Instant, newest: Instant, now: Instant) -> bool {
+        let Some((previous, finished, cost)) = self.last else {
+            return false;
+        };
+        let refresh = Duration::from_secs(1) / effective_hz(target.hz);
+        let gap = now.saturating_duration_since(finished);
+        // Require an unused scanout opportunity, a recent cheap swap, and
+        // room for the newest picture even after one optional refresh. Never
+        // buy an extra refresh on slow panels, or with stale packet bursts.
+        previous == target
+            && refresh <= Duration::from_millis(20)
+            && gap >= refresh
+            && gap < Duration::from_millis(100)
+            && cost <= refresh / 2
+            && now.saturating_duration_since(first) <= refresh + refresh / 2 - cost
+            && now.saturating_duration_since(newest) <= refresh - cost
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TARGET: Target = Target {
+        visibility: 1,
+        client: (2880, 1800),
+        hz: 60,
+    };
+
+    #[test]
+    fn only_a_timely_pair_gets_two_opportunities() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut budget = Budget::default();
+        budget.swapped(TARGET, at(0), at(4));
+        // Arrival age starts at the first packet, not completion or decode.
+        for (first, second, replaced) in [(20, 27, false), (1, 27, true), (20, 10, true)] {
+            let mut ready = Ready::Empty;
+            assert_eq!(ready.push(at(first), 1, 1, false), 0);
+            assert_eq!(ready.push(at(second), 1, 1, false), 0);
+            let selected = ready
+                .select(false, |older, newest| Ok(budget.allows(TARGET, older, *newest, at(30))))
+                .unwrap();
+            assert_eq!(selected, Some((at(second), replaced)));
+        }
+    }
+
+    #[test]
+    fn a_spare_refresh_requires_recent_visible_slack_on_this_target() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut budget = Budget::default();
+        let allows = |budget: &Budget, target, now: u64| budget.allows(target, at(now - 6), at(now - 2), at(now));
+        assert!(!allows(&budget, TARGET, 30));
+        budget.swapped(TARGET, at(0), at(10));
+        assert!(!allows(&budget, TARGET, 30), "recent swap was slow");
+        budget.swapped(TARGET, at(10), at(13));
+        assert!(!allows(&budget, TARGET, 25), "no spare refresh");
+        assert!(allows(&budget, TARGET, 31));
+        assert!(!allows(
+            &budget,
+            Target {
+                visibility: 2,
+                ..TARGET
+            },
+            31
+        ));
+        assert!(!allows(
+            &budget,
+            Target {
+                client: (1920, 1200),
+                ..TARGET
+            },
+            31
+        ));
+        assert!(!allows(&budget, TARGET, 160), "history expired");
+        for (hz, allowed) in [(0, true), (30, false), (120, true), (240, false)] {
+            let target = Target { hz, ..TARGET };
+            assert!(!allows(&budget, target, 31), "monitor changed");
+            budget.swapped(target, at(10), at(13));
+            assert_eq!(allows(&budget, target, 31), allowed);
+        }
+        budget.swapped(TARGET, at(10), at(13));
+        budget.reset();
+        assert!(!allows(&budget, TARGET, 31));
+    }
+
+    #[test]
+    fn a_busy_or_failing_chain_never_retries_or_claims_the_optional_picture() {
+        let pair = || Ready::Pair(1, 2);
+        assert_eq!(pair().select(false, |_, _| Ok(false)).unwrap(), Some((2, true)));
+        let result = pair().select(false, |_, _| anyhow::bail!("device removed"));
+        assert!(result.is_err());
+        let latest = pair()
+            .select(true, |_, _| panic!("another input already queued"))
+            .unwrap();
+        assert_eq!(latest, Some((2, true)));
+    }
+
+    #[test]
+    fn multiple_decoder_outputs_collapse_bursts_and_fence_the_previous_idr() {
+        // The old generation can emerge first during MF_E_NOTACCEPTING.
+        let mut ready = Ready::Empty;
+        assert_eq!(ready.push(1, 1, 2, false), 1);
+        assert!(ready.select(false, |_, _| panic!()).unwrap().is_none());
+        for (burst, count) in [(true, 2_u64), (false, 3), (false, 7), (true, 7)] {
+            let mut ready = Ready::Empty;
+            let mut replaced = 0;
+            for id in 1..=count {
+                replaced += ready.push(id, 2, 2, burst);
+            }
+            assert_eq!(replaced, count - 1);
+            let latest = ready.select(false, |_, _| panic!("burst replay")).unwrap();
+            assert_eq!(latest, Some((count, false)));
+        }
+    }
+
+    #[test]
+    fn backlog_jumps_only_to_an_idr_or_requests_one() {
+        let start = Instant::now();
+        let frame = |rtp_timestamp, keyframe| Frame {
+            data: Vec::new(),
+            rtp_timestamp,
+            keyframe,
+            width: 2880,
+            height: 1800,
+            first_packet: start,
+            completed: start,
+        };
+        let mut batch = Batch::default();
+        let mut behind = 0;
+        for i in 0..60 {
+            batch.push(frame(i, i == 10 || i == 58));
+        }
+        assert_eq!(batch.finish(&mut behind), (60, false));
+        assert_eq!(
+            batch.frames.drain(..).map(|f| f.rtp_timestamp).collect::<Vec<_>>(),
+            [58, 59]
+        );
+        for i in 0..60 {
+            batch.push(frame(i, false));
+        }
+        assert_eq!(batch.finish(&mut behind), (60, true));
+        assert!(batch.frames.is_empty());
+        for pass in 0..3 {
+            for i in 0..16 {
+                batch.push(frame(i, false));
+            }
+            assert_eq!(batch.finish(&mut behind), (16, pass == 2));
+            assert_eq!(batch.frames.len(), if pass == 2 { 0 } else { 16 });
+            batch.frames.clear();
+        }
+    }
+}

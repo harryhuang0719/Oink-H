@@ -357,8 +357,8 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
     };
     use oink_foundation::window_share::{
         ADAPTIVE_DISPLAY_CAPABILITY, CAPTURE_CADENCE_CAPABILITY, CONTINUITY_CAPABILITY, CaptureSample,
-        DISPLAY_CAPABILITY, DISPLAY_REQUEST_CAPABILITY, DisplayCommand, EncoderSample, REJOIN_ACK_CAPABILITY,
-        TIMING_DIAGNOSTICS_CAPABILITY, WORKSPACE_CAPABILITY,
+        DELIVERY_CAPABILITY, DISPLAY_CAPABILITY, DISPLAY_REQUEST_CAPABILITY, DeliverySample, DisplayCommand,
+        EncoderSample, REJOIN_ACK_CAPABILITY, TIMING_DIAGNOSTICS_CAPABILITY, ViewerSample, WORKSPACE_CAPABILITY,
     };
 
     async fn receive(receiver: &mut WindowStreams) -> Vec<(DeviceId, Action)> {
@@ -404,6 +404,23 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
             id: request.id().to_owned(),
             sample: encoder,
         };
+        let viewer = ViewerSample {
+            revision: 2,
+            presented_fps_x10: 575,
+            dropped: 3,
+            delivery: Some(DeliverySample {
+                receive_us: Some(2800),
+                queue_us: Some(200),
+                queue_max_us: Some(1840),
+                superseded: 2,
+                refresh_hz: Some(120),
+            }),
+            ..Default::default()
+        };
+        let playback = Action::Playback {
+            id: request.id().to_owned(),
+            sample: viewer,
+        };
         let rejoin = Action::Rejoin {
             id: request.id().to_owned(),
             epoch: 2,
@@ -426,6 +443,7 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
             Some(REJOIN_ACK_CAPABILITY),
             Some(TIMING_DIAGNOSTICS_CAPABILITY),
             Some(CAPTURE_CADENCE_CAPABILITY),
+            Some(DELIVERY_CAPABILITY),
             Some(CONTINUITY_CAPABILITY),
             Some(DISPLAY_CAPABILITY),
             Some(DISPLAY_REQUEST_CAPABILITY),
@@ -447,21 +465,39 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
                     sender.send(peer, &rejoin).is_ok(),
                     "missing diagnostics must not disable recovery"
                 );
-            } else if omitted == Some(CAPTURE_CADENCE_CAPABILITY) {
+            } else if matches!(omitted, Some(CAPTURE_CADENCE_CAPABILITY | DELIVERY_CAPABILITY)) {
                 assert!(sender.workspace_state(peer).unwrap().enhanced);
-                assert_eq!(sender.send(peer, &metrics), Err(PostError::Closed));
+                let missing_delivery = omitted == Some(DELIVERY_CAPABILITY);
+                let (unsupported, supported) = if missing_delivery {
+                    (&playback, &metrics)
+                } else {
+                    (&metrics, &playback)
+                };
+                assert_eq!(sender.send(peer, unsupported), Err(PostError::Closed));
+                assert_eq!(sender.send(peer, supported), Err(PostError::Full));
                 sender.send(peer, &request).unwrap();
                 let kind = StreamKind::WindowShare;
                 let stream = fixture.remote_inbound(kind).await;
                 let (mut rx, _) = stream.accept(QueueSpec::reliable(kind).1, QueueSpec::datagram(kind));
                 assert_eq!(read(&mut rx).await, wire::encode(&request).unwrap());
-                sender.send_encoder(peer, request.id(), encoder).unwrap();
-                let legacy = Action::Encoder {
-                    id: request.id().to_owned(),
-                    sample: EncoderSample {
-                        capture: None,
-                        ..encoder
-                    },
+                let legacy = if missing_delivery {
+                    sender.send_playback(peer, request.id().to_owned(), viewer).unwrap();
+                    Action::Playback {
+                        id: request.id().to_owned(),
+                        sample: ViewerSample {
+                            delivery: None,
+                            ..viewer
+                        },
+                    }
+                } else {
+                    sender.send_encoder(peer, request.id(), encoder).unwrap();
+                    Action::Encoder {
+                        id: request.id().to_owned(),
+                        sample: EncoderSample {
+                            capture: None,
+                            ..encoder
+                        },
+                    }
                 };
                 assert_eq!(read(&mut rx).await, wire::encode(&legacy).unwrap());
 
@@ -477,19 +513,20 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
                         None,
                     )
                     .unwrap();
-                tx.post(encode(&wire::encode(&metrics).unwrap()).unwrap()).unwrap();
-                tx.post(encode(&wire::encode(&switch).unwrap()).unwrap()).unwrap();
+                tx.post(encode(&wire::encode(unsupported).unwrap()).unwrap()).unwrap();
+                tx.post(encode(&wire::encode(&legacy).unwrap()).unwrap()).unwrap();
                 let (links, config) = fixture.context(1);
                 let mut receiver = WindowStreams::new(links, config);
                 receiver.link_ready(fixture.remote_link, local);
                 receiver.inbound(fixture.remote_inbound(kind).await);
-                assert_eq!(receive(&mut receiver).await, [(local, switch.clone())]);
+                assert_eq!(receive(&mut receiver).await, [(local, legacy)]);
             } else if omitted == Some(CONTINUITY_CAPABILITY) {
                 assert_eq!(
                     sender.send(peer, &metrics),
                     Err(PostError::Full),
                     "capture does not require recovery"
                 );
+                assert_eq!(sender.send(peer, &playback), Err(PostError::Full));
                 assert_eq!(sender.send(peer, &progress), Err(PostError::Closed));
                 assert_eq!(sender.send(peer, &ack), Err(PostError::Closed));
                 let workspace = sender.workspace_state(peer).unwrap();
@@ -500,6 +537,7 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
             } else if omitted == Some(ADAPTIVE_DISPLAY_CAPABILITY) {
                 assert!(!sender.workspace_state(peer).unwrap().enhanced);
                 assert_eq!(sender.send(peer, &metrics), Err(PostError::Closed));
+                assert_eq!(sender.send(peer, &playback), Err(PostError::Closed));
                 assert!(sender.send(peer, &switch).is_ok(), "0.8 controls stay available");
             } else if omitted == Some(WORKSPACE_CAPABILITY) {
                 assert_eq!(sender.send(peer, &switch), Err(PostError::Closed));
@@ -526,11 +564,14 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
                 assert_eq!(receive(&mut receiver).await, [(local, switch.clone())]);
                 sender.send_encoder(peer, request.id(), encoder).unwrap();
                 assert_eq!(receive(&mut receiver).await, [(local, metrics.clone())]);
+                sender.send_playback(peer, request.id().to_owned(), viewer).unwrap();
+                assert_eq!(receive(&mut receiver).await, [(local, playback.clone())]);
                 assert_eq!(sender.workspace_state(peer).unwrap().transport_epoch, 1);
                 sender.send(peer, &rejoin).unwrap();
                 assert_eq!(receive(&mut receiver).await, [(local, rejoin.clone())]);
                 sender.pause_changed(true);
                 assert_eq!(sender.send(peer, &rejoin), Err(PostError::Closed));
+                assert_eq!(sender.send(peer, &playback), Err(PostError::Closed));
                 assert_eq!(sender.send(peer, &metrics), Err(PostError::Closed));
                 assert_eq!(sender.send(peer, &switch), Err(PostError::Closed));
                 assert_eq!(sender.take_loss(Some(peer)), Some(LaneLoss::Rejected));
@@ -539,6 +580,10 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
                 sender.link_lost(fixture.link, peer, LinkLost::ConnectionLost);
                 assert_eq!(sender.take_loss(Some(peer)), Some(LaneLoss::Interrupted));
                 assert_eq!(sender.send_encoder(peer, request.id(), encoder), Err(PostError::Closed));
+                assert_eq!(
+                    sender.send_playback(peer, request.id().to_owned(), viewer),
+                    Err(PostError::Closed)
+                );
                 assert_eq!(sender.send(peer, &request), Err(PostError::Closed));
             }
             drop(sender);
@@ -557,6 +602,7 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
         assert_eq!(sender.send(fixture.peer, &close), Err(PostError::Closed));
         assert_eq!(sender.send(fixture.peer, &switch), Err(PostError::Closed));
         assert_eq!(sender.send(fixture.peer, &metrics), Err(PostError::Closed));
+        assert_eq!(sender.send(fixture.peer, &playback), Err(PostError::Closed));
         assert_eq!(sender.send(fixture.peer, &rejoin), Err(PostError::Closed));
         assert_eq!(sender.send(fixture.peer, &ack), Err(PostError::Closed));
         assert_eq!(sender.send(fixture.peer, &progress), Err(PostError::Closed));

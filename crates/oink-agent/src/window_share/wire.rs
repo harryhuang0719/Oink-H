@@ -310,6 +310,53 @@ mod tests {
     }
 
     #[test]
+    fn delivery_is_an_optional_strict_extension_of_the_playback_record() {
+        assert!(v1::registry::CAPABILITIES.contains(&DELIVERY_CAPABILITY));
+        assert!(!v1::registry::BASELINE.contains(&DELIVERY_CAPABILITY));
+        let legacy = serde_json::json!({
+            "kind": "playback", "id": "b".repeat(32),
+            "sample": {
+                "revision": 2, "presented_fps_x10": 585, "decode_us": 300,
+                "present_us": 3100, "receive_to_present_us": 6000, "dropped": 2, "overloaded": false
+            }
+        });
+        let mut action: Action = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&action).unwrap(), legacy);
+        let Action::Playback { sample, .. } = &mut action else {
+            unreachable!()
+        };
+        sample.delivery = Some(DeliverySample {
+            receive_us: Some(2100),
+            queue_us: Some(0),
+            queue_max_us: Some(0),
+            superseded: 2,
+            refresh_hz: None,
+        });
+        assert_eq!(decode(encode(&action).unwrap()).unwrap(), action);
+        for (key, value) in [
+            ("screen_id", 4.into()),
+            ("superseded", 3.into()),
+            ("superseded", (-1).into()),
+            ("superseded", serde_json::Value::Null),
+            ("queue_us", 1.into()),
+            ("queue_max_us", serde_json::Value::Null),
+            ("receive_us", 60_000_001.into()),
+            ("refresh_hz", 0.into()),
+        ] {
+            let mut obj = serde_json::to_value(&action).unwrap();
+            obj["sample"]["delivery"][key] = value;
+            let bytes = serde_json::to_vec(&obj).unwrap();
+            let record = dto::WindowShareRecord::from_raw([(1, RawValue::Bytes(bytes))].into()).unwrap();
+            assert!(decode(Message::WindowShareRecord(record)).is_err(), "{key}");
+        }
+        let Action::Playback { sample, .. } = &mut action else {
+            unreachable!()
+        };
+        sample.dropped = 1;
+        assert!(encode(&action).is_err());
+    }
+
+    #[test]
     fn capture_is_an_optional_strict_extension_of_the_encoder_record() {
         assert!(v1::registry::CAPABILITIES.contains(&CAPTURE_CADENCE_CAPABILITY));
         assert!(!v1::registry::BASELINE.contains(&CAPTURE_CADENCE_CAPABILITY));

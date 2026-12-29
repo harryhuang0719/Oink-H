@@ -2,7 +2,7 @@
 use crate::native_viewer::{self, NativeViewer};
 use oink_agent::api::{AgentApi, ApiError};
 use oink_foundation::window_share::{
-    DEFAULT_VIDEO_FPS, DisplayCommand, DisplayPerformance, DisplayResolution, PresentedPoint, ViewerSample, ViewerSize,
+    DisplayCommand, DisplayPerformance, DisplayResolution, MAX_VIDEO_FPS, PresentedPoint, ViewerSample, ViewerSize,
     WindowDirection, WindowRect, WindowSession, WindowState, WindowSurface,
 };
 use serde::{Deserialize, Serialize};
@@ -331,12 +331,22 @@ impl Entry {
 
     #[cfg(windows)]
     fn watches_monitor(&self) -> bool {
+        // Native delivery statistics need the real monitor clock even for a
+        // fixed 30 fps preset. Moving a window need not change its pixel size.
         self.active()
             && self.session.display
-            && self.bounds.is_some_and(|bounds| {
-                bounds.transport == DisplayResolution::Follow
-                    || (bounds.transport == DisplayResolution::Fixed1800p && self.enhanced())
-            })
+            && self
+                .bounds
+                .is_some_and(|bounds| bounds.transport == DisplayResolution::Follow || self.enhanced())
+    }
+
+    fn can_pin(&self, generation: u32, epoch: u32) -> bool {
+        self.owns_transport(generation, epoch)
+            && self.session.display
+            && self.session.direction == WindowDirection::Viewer
+            && self.controls.revealed
+            && self.controls.attachment != 0
+            && self.input_authorized()
     }
 
     fn performance_available(&self, generation: u32) -> bool {
@@ -513,6 +523,8 @@ impl PresentedRate {
 pub(crate) struct Attached {
     session: WindowSession,
     language: oink_agent::config::UiLanguage,
+    pinned: bool,
+    fullscreen: bool,
     /// Present when this window shows the stream natively and has answered the
     /// offer itself: the page must not open its own receiver.
     native: Option<native_viewer::Status>,
@@ -547,6 +559,7 @@ pub(crate) fn allows_command(command: &str) -> bool {
             | "viewer_bounds"
             | "viewer_stop"
             | "viewer_fullscreen"
+            | "viewer_pin"
             | "viewer_minimize"
             | "viewer_stats"
             | "viewer_performance"
@@ -687,7 +700,15 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
         crate::shell::open_viewer(app, label.clone());
     }
     let _ = app.emit_to(EventTarget::webview_window(label.clone()), "viewer-session", value);
+    let terminal = matches!(value.state, WindowState::Closed | WindowState::Failed);
     crate::app::on_main(app, move |app| {
+        // A closed session can leave a status page in the same HWND.
+        if terminal
+            && let Some(window) = app.get_webview_window(&label)
+            && let Err(error) = window.set_always_on_top(false)
+        {
+            tracing::warn!(%error, "could not unpin the ended viewer");
+        }
         refresh_surface(app, &label);
         // Start only for a previously native session on this very window.
         // An earlier page attach owns the start instead, or joins it below.
@@ -739,15 +760,11 @@ fn prime_resolution(
         return;
     }
     #[cfg(windows)]
-    let hz = if resolution == DisplayResolution::Fixed1800p {
-        native_parent(window).and_then(display_hz).unwrap_or(0)
-    } else {
-        0
-    };
+    let hz = native_parent(window).and_then(display_hz).unwrap_or(0);
     #[cfg(not(windows))]
     let hz = 0;
     // Follow needs the actual client area. Never send a stand-in fixed size.
-    let Some(size) = fixed_request(resolution, hz, true) else {
+    let Some(size) = resolution.fixed_request(hz, true) else {
         return;
     };
     {
@@ -836,6 +853,10 @@ pub(crate) async fn viewer_attach(
     } else {
         attach_native(&app, &window, generation, attachment, self::transport_epoch(&current)).await
     };
+    // A page reload reattaches to the existing native window. Read its state
+    // outside the registry lock; a replacement media epoch is not a new window.
+    let fullscreen = window.is_fullscreen().unwrap_or(false);
+    let pinned = !fullscreen && window.is_always_on_top().unwrap_or(false);
     let registry = app.state::<Viewers>();
     let mut entries = registry.entries.lock().unwrap();
     let entry = entries
@@ -853,6 +874,8 @@ pub(crate) async fn viewer_attach(
         return Ok(Attached {
             session: current,
             language,
+            pinned,
+            fullscreen,
             native: None,
             control_epoch: attachment,
             resolution_request: None,
@@ -874,6 +897,8 @@ pub(crate) async fn viewer_attach(
     Ok(Attached {
         session: current,
         language,
+        pinned,
+        fullscreen,
         native,
         control_epoch: entry.controls.epoch,
         resolution_request: entry.resolution_request(),
@@ -889,11 +914,19 @@ fn native_parent(_: &WebviewWindow) -> Option<isize> {
     None
 }
 
-/// EnumDisplaySettings uses 0/1 for a driver default. Leave the rate
-/// unspecified in that case and cap faster panels at the viewer's budget.
+/// Keep a driver's unknown/default distinct from a measured monitor. Only
+/// the video request is capped at 60, not the native presentation clock.
 #[cfg(any(windows, test))]
 fn monitor_hz(frequency: u32) -> u32 {
-    if frequency < 30 { 0 } else { frequency.min(60) }
+    if frequency < 30 { 0 } else { frequency }
+}
+
+fn presentation_hz(frequency: u32) -> u32 {
+    if (30..=MAX_VIDEO_FPS).contains(&frequency) {
+        frequency
+    } else {
+        0
+    }
 }
 
 #[cfg(windows)]
@@ -1440,6 +1473,42 @@ pub(crate) fn viewer_restore(app: AppHandle, window: WebviewWindow, session_id: 
     })
 }
 
+/// Local window chrome only. No caller-supplied HWND, peer or window label.
+/// Like minimize, this is synchronous on the UI thread. Do not hold the
+/// registry mutex while adjusting z-order: Windows may send window events.
+#[tauri::command]
+pub(crate) fn viewer_pin(
+    app: AppHandle,
+    window: WebviewWindow,
+    generation: u32,
+    transport_epoch: u32,
+    pinned: bool,
+) -> Result<bool, ApiError> {
+    if !app
+        .state::<Viewers>()
+        .entries
+        .lock()
+        .unwrap()
+        .get(window.label())
+        .is_some_and(|entry| entry.can_pin(generation, transport_epoch))
+    {
+        return Err(invalid("the viewer is no longer active"));
+    }
+    let failed = |error: tauri::Error| ApiError::Internal {
+        message: error.to_string(),
+    };
+    if window.is_fullscreen().map_err(failed)?
+        || window.is_minimized().map_err(failed)?
+        || !window.is_visible().map_err(failed)?
+    {
+        return Err(invalid("pinning requires a visible windowed viewer"));
+    }
+    #[cfg(windows)]
+    record_native_visibility(&window).map_err(failed)?;
+    window.set_always_on_top(pinned).map_err(failed)?;
+    window.is_always_on_top().map_err(failed)
+}
+
 /// Toggles native full screen without changing the selected transport.
 #[tauri::command]
 pub(crate) async fn viewer_fullscreen(
@@ -1458,9 +1527,21 @@ pub(crate) async fn viewer_fullscreen(
             if let Err(error) = record_native_visibility(&window) {
                 tracing::warn!(%error, "viewer visibility could not be recorded before full screen");
             }
-            window.set_fullscreen(fullscreen).map_err(|error| ApiError::Internal {
+            // A full-screen topmost viewer would obscure the Windows desktop.
+            // Pinning is opt-in per window, never a persistent global setting.
+            let failed = |error: tauri::Error| ApiError::Internal {
                 message: error.to_string(),
-            })?;
+            };
+            let unpin = fullscreen && window.is_always_on_top().map_err(failed)?;
+            if unpin {
+                window.set_always_on_top(false).map_err(failed)?;
+            }
+            if let Err(error) = window.set_fullscreen(fullscreen) {
+                if unpin && let Err(undo) = window.set_always_on_top(true) {
+                    tracing::warn!(%undo, "could not restore the viewer pin");
+                }
+                return Err(failed(error));
+            }
             #[cfg(windows)]
             {
                 let watch = fullscreen.then(|| watch_toolbar(&window)).flatten();
@@ -1799,16 +1880,6 @@ fn record_native_visibility(window: &WebviewWindow) -> tauri::Result<()> {
     Ok(())
 }
 
-/// The preset DTO remains 30 fps for older peers. Only negotiated 1800p
-/// requests the panel's budget even without a measurable (minimized) stage.
-fn fixed_request(transport: DisplayResolution, refresh_hz: u32, enhanced: bool) -> Option<ViewerSize> {
-    let mut size = transport.fixed_size()?;
-    if enhanced && transport == DisplayResolution::Fixed1800p {
-        size.refresh_hz = if refresh_hz == 0 { 60 } else { refresh_hz.min(60) };
-    }
-    Some(size)
-}
-
 /// The size this viewer asks the source to send. A fixed size is independent
 /// of the window size, its DPI and full screen; the picture is letterboxed.
 fn requested_size(
@@ -1818,8 +1889,12 @@ fn requested_size(
     refresh_hz: u32,
     enhanced: bool,
 ) -> Option<ViewerSize> {
-    fixed_request(bounds.transport, refresh_hz, enhanced)
-        .or_else(|| stage_size(bounds, scale, client).map(|size| ViewerSize { refresh_hz, ..size }))
+    bounds.transport.fixed_request(refresh_hz, enhanced).or_else(|| {
+        stage_size(bounds, scale, client).map(|size| ViewerSize {
+            refresh_hz: refresh_hz.min(60),
+            ..size
+        })
+    })
 }
 
 /// The stage in physical pixels: what the source's extended display should match.
@@ -1946,10 +2021,7 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
         let rect = measured.or(entry.last_rect);
         entry.last_rect = rect;
         let withdrawn = if let (Some(native), Some(bounds)) = (&entry.native, entry.bounds) {
-            native.set_refresh_hz(
-                fixed_request(bounds.transport, entry.refresh_hz, entry.enhanced())
-                    .map_or(entry.refresh_hz.max(DEFAULT_VIDEO_FPS), |size| size.refresh_hz),
-            );
+            native.set_refresh_hz(presentation_hz(entry.refresh_hz));
             // The picture window covers exactly the picture, in client pixels,
             // from before its first picture; it is visible only with one.
             let shown = visible && entry.active();
@@ -2004,7 +2076,7 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
                 } else {
                     // Don't resize a following desktop to a minimized HWND.
                     // A fixed selection, however, needs no window measurement.
-                    fixed_request(bounds.transport, entry.refresh_hz, entry.enhanced())
+                    bounds.transport.fixed_request(entry.refresh_hz, entry.enhanced())
                 }
             });
         let surface = rect.map(|content_rect| WindowSurface {
@@ -2203,7 +2275,8 @@ mod full_screen_windows_tests {
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{
-            GWL_STYLE, GetWindowLongW, IsWindowVisible, SW_SHOWNOACTIVATE, ShowWindow, WS_VISIBLE,
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, IsWindowVisible, SW_SHOWNOACTIVATE, ShowWindow, WS_EX_TOPMOST,
+            WS_VISIBLE,
         },
     };
 
@@ -2242,6 +2315,14 @@ mod full_screen_windows_tests {
             viewer.set_visible(true);
         }
         assert!(shown(&viewer));
+        for pinned in [true, false] {
+            viewer.set_always_on_top(pinned);
+            // SAFETY: the viewer owns this HWND for the whole test.
+            let style = unsafe { GetWindowLongW(hwnd(&viewer), GWL_EXSTYLE) } as u32;
+            assert_eq!(style & WS_EX_TOPMOST.0 != 0, pinned);
+            assert_eq!(viewer.is_always_on_top(), pinned);
+            assert!(shown(&viewer), "changing z-order must leave the viewer visible");
+        }
         viewer.set_fullscreen(Some(Fullscreen::Borderless(None)));
         assert!(shown(&viewer), "the viewer must stay visible in full screen");
         viewer.set_minimized(true);
@@ -2305,6 +2386,36 @@ mod tests {
         entry.generation = 3;
         entry.controls.revealed = true;
         entry
+    }
+
+    #[test]
+    fn pin_is_local_to_one_visible_attached_display_and_transport() {
+        let mut entry = viewer_entry();
+        entry.session.state = WindowState::Ready;
+        entry.session.workspace = Some(oink_foundation::window_share::DisplayWorkspace {
+            visible: true,
+            transport_epoch: 2,
+            ..Default::default()
+        });
+        entry.bounds = Some(bounds());
+        entry.reported = entry.display_report(true);
+        assert!(!entry.can_pin(3, 2));
+        entry.controls.attachment = 2;
+        assert!(entry.can_pin(3, 2));
+        assert!(!entry.can_pin(0, 2) && !entry.can_pin(4, 2) && !entry.can_pin(3, 1));
+        entry.reported = entry.display_report(false);
+        assert!(!entry.can_pin(3, 2));
+        entry.reported = entry.display_report(true);
+        entry.session.display = false;
+        assert!(!entry.can_pin(3, 2));
+        entry.session.display = true;
+        entry.interrupted = true;
+        assert!(!entry.can_pin(3, 2));
+        entry.interrupted = false;
+        entry.session.state = WindowState::Reconnecting;
+        assert!(!entry.can_pin(3, 2));
+        entry.session.state = WindowState::Closed;
+        assert!(!entry.can_pin(3, 2));
     }
 
     #[test]
@@ -2714,20 +2825,24 @@ mod tests {
         assert_eq!(toolbar_edge(false, 1., 44.), Some(false));
     }
     #[test]
-    fn only_follow_and_negotiated_1800p_adapt_to_the_monitor_up_to_sixty() {
+    fn negotiated_hidpi_and_follow_cap_video_without_falsifying_the_monitor_rate() {
         for hz in [0, 1, 29, 30, 59, 60, 75, 90, 120, 144, 165, 240, 360] {
             let request =
                 |transport| requested_size(stage(1600., 900., transport), 1.0, None, monitor_hz(hz), true).unwrap();
-            let mode = DisplayResolution::Fixed1800p;
-            let preset = mode.fixed_size().unwrap();
-            let enhanced = ViewerSize {
-                refresh_hz: if hz < 30 { 60 } else { hz.min(60) },
-                ..preset
-            };
-            assert_eq!(request(mode), enhanced);
-            assert_eq!(fixed_request(mode, monitor_hz(hz), true), Some(enhanced), "minimized");
-            assert_eq!(fixed_request(mode, monitor_hz(hz), false), Some(preset));
-            assert_eq!(request(DisplayResolution::Fixed1600p).refresh_hz, 30);
+            assert_eq!(
+                presentation_hz(monitor_hz(hz)),
+                if (30..=240).contains(&hz) { hz } else { 0 }
+            );
+            for mode in [DisplayResolution::Fixed1600p, DisplayResolution::Fixed1800p] {
+                let preset = mode.fixed_size().unwrap();
+                let enhanced = ViewerSize {
+                    refresh_hz: if hz < 30 { 60 } else { hz.min(60) },
+                    ..preset
+                };
+                assert_eq!(request(mode), enhanced);
+                assert_eq!(mode.fixed_request(monitor_hz(hz), true), Some(enhanced), "minimized");
+                assert_eq!(mode.fixed_request(monitor_hz(hz), false), Some(preset));
+            }
             assert_eq!(
                 request(DisplayResolution::Fixed1200p),
                 DisplayResolution::Fixed1200p.fixed_size().unwrap()
@@ -2876,6 +2991,7 @@ mod tests {
         assert!(!allows_command("window_display_presented"));
         assert!(allows_command("viewer_bounds"));
         assert!(allows_command("viewer_fullscreen"));
+        assert!(allows_command("viewer_pin"));
         assert!(allows_command("viewer_minimize"));
         assert!(!allows_command("viewer_restore"));
         assert!(allows_command("viewer_stats"));

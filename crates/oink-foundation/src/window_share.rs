@@ -33,6 +33,8 @@ pub const REJOIN_ACK_CAPABILITY: &str = "oink.display-rejoin-ack/1";
 pub const TIMING_DIAGNOSTICS_CAPABILITY: &str = "oink.display-timing-diagnostics/1";
 /// Optional source capture counters on adaptive display encoder reports.
 pub const CAPTURE_CADENCE_CAPABILITY: &str = "oink.display-capture-cadence/1";
+/// Optional native viewer delivery measurements on adaptive playback reports.
+pub const DELIVERY_CAPABILITY: &str = "oink.display-delivery/1";
 pub const DEFAULT_VIDEO_FPS: u32 = 30;
 pub const MAX_VIDEO_FPS: u32 = 240;
 pub const MAX_VIDEO_EDGE: u32 = 4096;
@@ -280,6 +282,20 @@ pub enum DisplayResolution {
 }
 
 impl DisplayResolution {
+    /// The legacy preset stays at 30 fps. The two HiDPI presets can instead
+    /// follow the viewer's monitor, both at warm start and on a live change.
+    pub fn fixed_request(self, refresh_hz: u32, enhanced: bool) -> Option<ViewerSize> {
+        let mut size = self.fixed_size()?;
+        if enhanced && size.scale == 2.0 {
+            size.refresh_hz = if refresh_hz == 0 {
+                60
+            } else {
+                refresh_hz.clamp(DEFAULT_VIDEO_FPS, 60)
+            };
+        }
+        Some(size)
+    }
+
     pub fn fixed_size(self) -> Option<ViewerSize> {
         let (width, height, scale) = match self {
             Self::Fixed800p => (1280, 800, 1.0),
@@ -421,6 +437,22 @@ impl EncoderSample {
     }
 }
 
+/// Native viewer observations from the same interval as the playback report.
+/// Durations cover successfully presented pictures only; zero is a measurement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliverySample {
+    /// Mean first to last video packet.
+    pub receive_us: Option<u32>,
+    /// Mean last video packet to decode start.
+    pub queue_us: Option<u32>,
+    pub queue_max_us: Option<u32>,
+    /// Decoded pictures replaced by a newer one, already included in `dropped`.
+    pub superseded: u32,
+    /// Observed viewer monitor mode, never the requested stream rate.
+    pub refresh_hz: Option<u32>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewerSample {
@@ -432,6 +464,8 @@ pub struct ViewerSample {
     pub receive_to_present_us: Option<u32>,
     pub dropped: u32,
     pub overloaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliverySample>,
 }
 
 impl ViewerSample {
@@ -443,6 +477,20 @@ impl ViewerSample {
                 .into_iter()
                 .flatten()
                 .all(|v| v <= 60_000_000)
+            && self.delivery.is_none_or(|delivery| {
+                // Only the means share the end-to-end denominator. A single
+                // frame's queue maximum may exceed the mean total delay.
+                let total = self.receive_to_present_us.unwrap_or(60_000_000);
+                self.presented_fps_x10 != 0
+                    && delivery.superseded <= self.dropped
+                    && delivery.refresh_hz.is_none_or(|hz| (30..=MAX_VIDEO_FPS).contains(&hz))
+                    && delivery.receive_us.is_none_or(|us| us <= total)
+                    && match (delivery.queue_us, delivery.queue_max_us) {
+                        (None, None) => true,
+                        (Some(mean), Some(max)) => mean <= total && mean <= max && max <= 60_000_000,
+                        _ => false,
+                    }
+            })
     }
 }
 
@@ -772,6 +820,82 @@ mod tests {
             assert_eq!(mode.pixels, (width, height));
             assert_eq!(mode.video_fps(hz), fps);
             assert!(width.div_ceil(16) * height.div_ceil(16) * fps <= 2_073_600);
+        }
+    }
+
+    #[test]
+    fn delivery_distinguishes_unavailable_and_zero_and_counts_replacements_once() {
+        let sample = ViewerSample {
+            revision: 1,
+            presented_fps_x10: 5,
+            receive_to_present_us: Some(4_000),
+            dropped: 2,
+            ..Default::default()
+        };
+        let delivery = DeliverySample {
+            receive_us: Some(0),
+            queue_us: Some(0),
+            queue_max_us: Some(0),
+            superseded: 2,
+            refresh_hz: Some(30),
+        };
+        let measured = |d| ViewerSample {
+            delivery: Some(d),
+            ..sample
+        };
+        assert!(measured(delivery).valid());
+        assert!(measured(DeliverySample::default()).valid());
+        assert!(
+            measured(DeliverySample {
+                queue_us: Some(4_000),
+                queue_max_us: Some(60_000_000),
+                refresh_hz: Some(240),
+                ..delivery
+            })
+            .valid()
+        );
+        assert!(
+            !ViewerSample {
+                presented_fps_x10: 0,
+                ..measured(delivery)
+            }
+            .valid()
+        );
+        for invalid in [
+            DeliverySample {
+                receive_us: Some(4_001),
+                ..delivery
+            },
+            DeliverySample {
+                queue_us: None,
+                ..delivery
+            },
+            DeliverySample {
+                queue_max_us: None,
+                ..delivery
+            },
+            DeliverySample {
+                queue_us: Some(1),
+                ..delivery
+            },
+            DeliverySample {
+                queue_max_us: Some(60_000_001),
+                ..delivery
+            },
+            DeliverySample {
+                superseded: 3,
+                ..delivery
+            },
+            DeliverySample {
+                refresh_hz: Some(29),
+                ..delivery
+            },
+            DeliverySample {
+                refresh_hz: Some(241),
+                ..delivery
+            },
+        ] {
+            assert!(!measured(invalid).valid(), "{invalid:?}");
         }
     }
 

@@ -419,6 +419,20 @@ impl Handle {
     }
 }
 
+// Only adjacent absolute positions from one physical route can supersede
+// each other. Keep the entire winning report, including its timing identity.
+// The caller also checks the destination and excludes returned Mac input.
+pub(crate) fn replaces_pointer(next: &WindowInput, previous: &WindowInput) -> bool {
+    matches!(next.event, WindowInputEvent::Pointer { .. })
+        && matches!(previous.event, WindowInputEvent::Pointer { .. })
+        && next.sequence > previous.sequence
+        && next.origin == previous.origin
+        && next.geometry_revision == previous.geometry_revision
+        && next.session_id == previous.session_id
+        && next.valid()
+        && previous.valid()
+}
+
 // A 1 kHz mouse can outpace serial drag event delivery on macOS. Keep only
 // the newest absolute position between posts, without delaying the first move.
 const DRAG_INTERVAL: Duration = Duration::from_millis(5);
@@ -427,6 +441,7 @@ struct Drag {
     origin: Boot,
     started: Instant,
     posted: Option<Instant>,
+    next: Option<Instant>,
     pending: Option<WindowInput>,
     received: u64,
     moves: u64,
@@ -434,18 +449,34 @@ struct Drag {
 }
 
 #[derive(Default)]
-struct DragPacer(Option<Drag>);
+struct DragPacer {
+    active: Option<Drag>,
+    source: bool,
+}
 
 impl DragPacer {
     fn deadline(&self) -> Option<Instant> {
-        let drag = self.0.as_ref()?;
+        let drag = self.active.as_ref()?;
         drag.pending.as_ref()?;
-        Some(drag.posted? + DRAG_INTERVAL)
+        drag.next
     }
 
     fn flush(&mut self, now: Instant) -> Option<WindowInput> {
-        let drag = self.0.as_mut()?;
+        let drag = self.active.as_mut()?;
         let point = drag.pending.take()?;
+        // The viewer has already paced the drag. Allow one early arrival on
+        // the Mac so a compressed network interval needn't wait for a second
+        // timer. Charge it against the next slot; neither idle time nor a
+        // forced flush before an edge can accumulate a burst of credits.
+        drag.next = Some(if self.source {
+            match drag.next {
+                None => now,
+                Some(due) if due <= now => (due + DRAG_INTERVAL).max(now),
+                Some(_) => now + DRAG_INTERVAL,
+            }
+        } else {
+            now + DRAG_INTERVAL
+        });
         if let Some(last) = drag.posted.replace(now) {
             drag.max_gap = drag.max_gap.max(now.duration_since(last));
         }
@@ -457,11 +488,11 @@ impl DragPacer {
     /// Non-motion events are ordering barriers, including the final button up.
     fn push(&mut self, peer: DeviceId, input: WindowInput, now: Instant) -> [Option<WindowInput>; 2] {
         if matches!(input.event, WindowInputEvent::Pointer { .. })
-            && let Some(drag) = self.0.as_mut().filter(|d| d.origin == input.origin)
+            && let Some(drag) = self.active.as_mut().filter(|d| d.origin == input.origin)
         {
             drag.received += 1;
             drag.pending = Some(input);
-            if drag.posted.is_some_and(|last| now.duration_since(last) < DRAG_INTERVAL) {
+            if drag.next.is_some_and(|due| now < due) {
                 return [None, None];
             }
             return [self.flush(now), None];
@@ -475,10 +506,11 @@ impl DragPacer {
         {
             self.finish(now);
             if pressed {
-                self.0 = Some(Drag {
+                self.active = Some(Drag {
                     origin: input.origin,
                     started: now,
                     posted: None,
+                    next: None,
                     pending: None,
                     received: 0,
                     moves: 0,
@@ -491,7 +523,7 @@ impl DragPacer {
 
     /// Closing, changing geometry or releasing the input route retires any tail.
     fn finish(&mut self, now: Instant) {
-        if let Some(drag) = self.0.take().filter(|drag| drag.moves > 0) {
+        if let Some(drag) = self.active.take().filter(|drag| drag.moves > 0) {
             tracing::info!(
                 received_moves = drag.received,
                 moves = drag.moves,
@@ -533,6 +565,10 @@ impl Session {
     fn new(view: WindowSession, viewer_initiated: bool) -> Self {
         Self {
             viewer_initiated,
+            drag: DragPacer {
+                source: view.direction == WindowDirection::Source,
+                active: None,
+            },
             view,
             source_scope: None,
             viewer_reported: false,
@@ -550,9 +586,38 @@ impl Session {
             preparing: None,
             input_active: false,
             last_input: 0,
-            drag: DragPacer::default(),
             opened: Instant::now(),
         }
+    }
+
+    /// Consume one run from the already-received, bounded batch. Never wait
+    /// for a successor or carry hover over to another turn of the owner.
+    fn next_viewer_input(
+        &mut self,
+        local: Boot,
+        batch: &mut std::vec::Drain<'_, (DeviceId, WindowInput)>,
+        now: Instant,
+    ) -> Option<(DeviceId, [Option<WindowInput>; 2])> {
+        let (peer, mut input) = batch.next()?;
+        let mut skipped = 0;
+        if input.origin == local && input.sequence > self.last_input {
+            while let Some((target, next)) = batch.as_slice().first()
+                && *target == peer
+                && replaces_pointer(next, &input)
+            {
+                input = batch.next().unwrap().1;
+                skipped += 1;
+            }
+        }
+        let before = self.last_input;
+        let events = self.viewer_input(local.device_id, peer, input, now);
+        if skipped > 0
+            && self.last_input > before
+            && let Some(drag) = self.drag.active.as_mut().filter(|drag| drag.origin == local)
+        {
+            drag.received += skipped;
+        }
+        Some((peer, events))
     }
 
     /// Pace local Windows drags before serialization. An old pointer must
@@ -1731,6 +1796,21 @@ impl Owner {
     }
 }
 
+const VIEWER_INPUT_BATCH: usize = 32;
+
+// Another select branch can win with input ready, or more reports can arrive
+// while we reconcile transport and geometry. Serve them in this turn too,
+// without waiting to fill a batch or extending its original work limit.
+fn take_ready_inputs(inputs: &mut mpsc::Receiver<(DeviceId, WindowInput)>, batch: &mut Vec<(DeviceId, WindowInput)>) {
+    if !inputs.is_empty() {
+        while batch.len() < VIEWER_INPUT_BATCH
+            && let Ok(item) = inputs.try_recv()
+        {
+            batch.push(item);
+        }
+    }
+}
+
 pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle, tokio::task::JoinHandle<()>)> {
     let group = node.link_config()?;
     let input = node.input_thread()?;
@@ -1764,7 +1844,7 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
     };
     let task = tokio::spawn(async move {
         // Drain already-queued reports in bounded batches, never wait to fill one.
-        let mut viewer_inputs = Vec::with_capacity(32);
+        let mut viewer_inputs = Vec::with_capacity(VIEWER_INPUT_BATCH);
         let mut bounds_check = tokio::time::interval(Duration::from_millis(200));
         bounds_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut timer = tokio::time::interval(Duration::from_secs(1));
@@ -1799,7 +1879,7 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
                     }
                 },
                 command=commands.recv()=>match command{Some(command)=>owner.command(command).await,None=>break},
-                count=inputs.recv_many(&mut viewer_inputs,32)=>{
+                count=inputs.recv_many(&mut viewer_inputs,VIEWER_INPUT_BATCH)=>{
                     if count == 0 {
                         owner.close(Some("Window input queue overflowed".into()),true).await;
                         let (tx,rx)=mpsc::channel(256);
@@ -1856,7 +1936,7 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
             // Input and a pending drag tail must not outrun the periodic
             // check. The native query reads a snapshot, never waits on AppKit.
             let check_bounds = check_bounds
-                || (watch_display && drag_at.is_some())
+                || (watch_display && drag_at.is_some_and(|due| due <= Instant::now()))
                 || actions.iter().any(|(_, action)| matches!(action, Action::Input { .. }));
             let input_ready = !check_bounds || owner.sync_display_bounds().await;
             for (peer, action) in actions {
@@ -1871,9 +1951,12 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
             }
             // Retire old geometry before posting the batch. Flush the final
             // position even when the user holds still with the button down.
-            for (peer, input) in viewer_inputs.drain(..) {
-                let Some(session) = owner.session.as_mut() else { break };
-                let events = session.viewer_input(owner.node.id(), peer, input, Instant::now());
+            take_ready_inputs(&mut inputs, &mut viewer_inputs);
+            let mut batch = viewer_inputs.drain(..);
+            while let Some(session) = owner.session.as_mut()
+                && let Some((peer, events)) =
+                    session.next_viewer_input(owner.node.inner.boot, &mut batch, Instant::now())
+            {
                 for event in events.into_iter().flatten() {
                     owner.post_viewer_input(peer, event).await;
                     if owner.session.is_none() {
@@ -1888,7 +1971,9 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
                 let peer = session.view.peer;
                 owner.post_viewer_input(peer, input).await;
             }
-            if watch_display && input_ready {
+            // A deadline crossed during unrelated work requires a fresh
+            // bounds check on the next turn, never an unchecked injection.
+            if watch_display && check_bounds && input_ready {
                 owner.flush_drag_due();
             }
             if sample && owner.recovery_deadline().is_none() {
@@ -2180,6 +2265,224 @@ mod tests {
         assert_eq!(source.source_display_key, None);
     }
 
+    fn point(sequence: u64) -> WindowInput {
+        drag_input(
+            sequence,
+            WindowInputEvent::Pointer {
+                u: (sequence % 64) as f64 / 64.,
+                v: (sequence % 32) as f64 / 32.,
+            },
+        )
+    }
+
+    fn queued_viewer(viewer: &mut Session, inputs: Vec<WindowInput>, now: Instant) -> Vec<WindowInput> {
+        let local = fixture().1.origin;
+        let peer = viewer.view.peer;
+        let mut queue: Vec<_> = inputs.into_iter().map(|input| (peer, input)).collect();
+        let mut batch = queue.drain(..);
+        let mut wire = Vec::new();
+        while let Some((target, events)) = viewer.next_viewer_input(local, &mut batch, now) {
+            assert_eq!(target, peer);
+            wire.extend(events.into_iter().flatten());
+        }
+        wire
+    }
+
+    #[test]
+    fn ready_input_behind_other_owner_work_uses_one_bounded_batch_and_no_timer() {
+        let mut viewer = viewer_session();
+        let peer = viewer.view.peer;
+        let local = fixture().1.origin;
+        let now = Instant::now();
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut batch = vec![(peer, point(1))];
+        for seq in 2..=32 {
+            tx.try_send((peer, point(seq))).unwrap();
+        }
+        tx.try_send((peer, left(33, true))).unwrap();
+        take_ready_inputs(&mut rx, &mut batch);
+        assert_eq!(batch.len(), VIEWER_INPUT_BATCH);
+        {
+            let mut received = batch.drain(..);
+            assert_eq!(
+                viewer.next_viewer_input(local, &mut received, now),
+                Some((peer, [None, Some(point(32))]))
+            );
+            assert!(viewer.next_viewer_input(local, &mut received, now).is_none());
+        }
+        take_ready_inputs(&mut rx, &mut batch);
+        assert_eq!(
+            viewer.next_viewer_input(local, &mut batch.drain(..), now),
+            Some((peer, [None, Some(left(33, true))]))
+        );
+        assert!(viewer.drag.deadline().is_none());
+    }
+
+    #[test]
+    fn queued_viewer_keeps_actual_last_position_at_each_edge_and_never_waits_for_hover() {
+        use oink_foundation::input::{KeyCode, ScrollPhase, SourceKind};
+        let mut viewer = viewer_session();
+        let now = Instant::now();
+        let wheel = drag_input(
+            17,
+            WindowInputEvent::Scroll {
+                source: SourceKind::Mouse,
+                dx: 0.,
+                dy: -3.,
+                unit: WindowScrollAmount::Lines,
+                phase: ScrollPhase::None,
+                wheel_steps: Some(oink_foundation::Point::new(0., -1.)),
+            },
+        );
+        let key = drag_input(
+            31,
+            WindowInputEvent::Key {
+                code: KeyCode::LEFT_CTRL,
+                pressed: true,
+            },
+        );
+        let mut inputs: Vec<_> = (1..=16).map(point).collect();
+        inputs.push(wheel.clone());
+        inputs.extend((18..=24).map(point));
+        inputs.push(left(25, true));
+        inputs.extend((26..=30).map(point));
+        inputs.extend([key.clone(), point(32)]);
+        assert_eq!(
+            queued_viewer(&mut viewer, inputs, now),
+            [point(16), wheel, point(24), left(25, true), point(30), key]
+        );
+        let drag = viewer.drag.active.as_ref().unwrap();
+        assert_eq!((drag.received, drag.moves), (6, 1));
+        let release = drag_input(36, WindowInputEvent::Release);
+        assert_eq!(
+            queued_viewer(
+                &mut viewer,
+                vec![point(33), point(34), left(35, false), release.clone(), point(37)],
+                now
+            ),
+            [point(34), left(35, false), release, point(37)]
+        );
+        assert_eq!(queued_viewer(&mut viewer, vec![point(38)], now), [point(38)]);
+        assert!(viewer.viewer_tail(now + DRAG_INTERVAL).is_none());
+    }
+
+    #[test]
+    fn queued_viewer_never_combines_scroll_gesture_or_momentum_samples() {
+        use oink_foundation::input::{Gesture, GesturePhase, ScrollPhase, SourceKind};
+        let mut viewer = viewer_session();
+        let now = Instant::now();
+        let scrolls = [
+            ScrollPhase::Began,
+            ScrollPhase::Changed,
+            ScrollPhase::Changed,
+            ScrollPhase::Ended,
+            ScrollPhase::MomentumBegan,
+            ScrollPhase::Momentum,
+            ScrollPhase::MomentumEnded,
+            ScrollPhase::Began,
+            ScrollPhase::Cancelled,
+        ]
+        .map(|phase| WindowInputEvent::Scroll {
+            source: SourceKind::Touchpad,
+            dx: 1.,
+            dy: -2.,
+            unit: WindowScrollAmount::Pixels,
+            phase,
+            wheel_steps: None,
+        });
+        let gestures = [GesturePhase::Began, GesturePhase::Changed, GesturePhase::Cancelled].map(|phase| {
+            WindowInputEvent::Gesture {
+                source: SourceKind::Touchpad,
+                gesture: Gesture::Magnify { phase, amount: 0.25 },
+            }
+        });
+        assert_eq!(
+            queued_viewer(&mut viewer, vec![left(1, true), point(2)], now),
+            [left(1, true), point(2)]
+        );
+        let mut inputs = Vec::new();
+        for event in scrolls.into_iter().chain(gestures) {
+            let seq = inputs.len() as u64 + 3;
+            inputs.extend([point(seq), drag_input(seq + 1, event)]);
+        }
+        inputs.push(left(27, false));
+        assert_eq!(queued_viewer(&mut viewer, inputs.clone(), now), inputs);
+        assert!(viewer.drag.deadline().is_none());
+    }
+
+    #[test]
+    fn queued_positions_cannot_replace_another_route_or_a_newer_sample() {
+        let mut viewer = viewer_session();
+        let now = Instant::now();
+        let local = fixture().1.origin;
+        let peer = viewer.view.peer;
+        let mut returned = point(2);
+        returned.origin.device_id = peer;
+        let mut second = returned.clone();
+        second.sequence = 3;
+        let mut old_boot = point(5);
+        old_boot.origin.nonce[0] ^= 1;
+        let expected = vec![point(1), returned, second, point(4), old_boot, point(6)];
+        assert_eq!(queued_viewer(&mut viewer, expected.clone(), now), expected);
+        let mut stale = point(9);
+        stale.geometry_revision -= 1;
+        let mut different = point(10);
+        different.session_id = "a".repeat(32);
+        let mut invalid = point(11);
+        invalid.event = WindowInputEvent::Pointer { u: 1.1, v: 0. };
+        assert!(!replaces_pointer(&invalid, &point(7)));
+        let mut queue = vec![
+            (peer, point(7)),
+            (local.device_id, point(8)),
+            (peer, point(8)),
+            (peer, stale),
+            (peer, different),
+            (peer, point(11)),
+            (peer, point(10)),
+        ];
+        let mut batch = queue.drain(..);
+        let mut wire = Vec::new();
+        while let Some((_, events)) = viewer.next_viewer_input(local, &mut batch, now) {
+            wire.extend(events.into_iter().flatten());
+        }
+        assert_eq!(wire, [point(7), point(8), point(11)]);
+    }
+
+    #[test]
+    fn source_absorbs_one_early_drag_arrival_not_a_second_pacing_delay_or_an_unbounded_burst() {
+        let view = fixture().0;
+        let peer = view.peer;
+        let mut source = Session::new(view, false);
+        let now = Instant::now();
+        let ms = |n| now + Duration::from_millis(n);
+        source.drag.push(peer, left(1, true), now);
+        // A 5 ms viewer cadence arrives with one millisecond of jitter.
+        for (seq, time) in [(2, 0), (3, 4), (4, 9), (5, 15)] {
+            assert_eq!(source.drag.push(peer, point(seq), ms(time)), [Some(point(seq)), None]);
+            assert!(source.drag.deadline().is_none());
+        }
+        // One credit, not a bank of credits after an idle interval.
+        assert_eq!(source.drag.push(peer, point(6), ms(100)), [Some(point(6)), None]);
+        assert_eq!(source.drag.push(peer, point(7), ms(101)), [Some(point(7)), None]);
+        for seq in 8..=40 {
+            assert_eq!(source.drag.push(peer, point(seq), ms(102)), [None, None]);
+        }
+        assert_eq!(source.drag.deadline(), Some(ms(105)));
+        assert_eq!(source.drag.flush(ms(105)), Some(point(40)));
+        let drag = source.drag.active.as_ref().unwrap();
+        assert_eq!(
+            (drag.received, drag.moves, drag.max_gap),
+            (39, 7, Duration::from_millis(85))
+        );
+        source.drag.push(peer, point(41), ms(106));
+        assert_eq!(
+            source.drag.push(peer, left(42, false), ms(106)),
+            [Some(point(41)), Some(left(42, false))]
+        );
+        assert!(source.drag.deadline().is_none());
+        assert_eq!(source.drag.push(peer, point(43), ms(106)), [None, Some(point(43))]);
+    }
+
     #[test]
     fn viewer_paces_a_kilohertz_mouse_before_sending_and_preserves_both_edges() {
         let mut viewer = viewer_session();
@@ -2281,7 +2584,7 @@ mod tests {
         assert_eq!(drag.deadline(), Some(ms(11)));
         assert_eq!(drag.flush(ms(11)), Some(drag_point(9)));
         assert_eq!(drag.deadline(), None);
-        let sample = drag.0.as_ref().unwrap();
+        let sample = drag.active.as_ref().unwrap();
         assert_eq!((sample.received, sample.moves, sample.max_gap), (8, 3, DRAG_INTERVAL));
     }
 

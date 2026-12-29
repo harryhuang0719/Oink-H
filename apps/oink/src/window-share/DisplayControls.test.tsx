@@ -196,6 +196,35 @@ it('separates fresh capture, encoding submissions, sent and displayed rates on t
   expect(query).toHaveBeenCalledExactlyOnceWith(session.id);
 });
 
+it('separates Windows arrival, queue and replacement without retaining an older revision', async () => {
+  vi.useFakeTimers();
+  const current = { ...incoming, workspace: capable };
+  const delivery = { refresh_hz: 144, receive_us: 7340, queue_us: 0, queue_max_us: 12, superseded: 4 };
+  const query = vi.spyOn(viewer, 'performance').mockResolvedValue({ ...sample, viewer: { ...sample.viewer!, delivery, dropped: 7 } });
+  const { rerender } = render(<DisplayMonitor session={current} viewer/>);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '扩展屏性能' })); });
+  const summary = screen.getByText('Windows 接收详情');
+  expect(summary.textContent).toContain('未呈现 7 帧');
+  fireEvent.click(summary);
+  for (const [label, value] of [
+    ['显示器刷新率', '144 Hz'], ['收齐一帧（平均）', '7.3 ms'], ['排队（平均）', '0.0 ms'],
+    ['排队（最长）', '0.012 ms'], ['解码后被替换', '4'], ['解码前丢弃', '3'],
+  ]) expect(screen.getByText(label).nextElementSibling?.textContent).toBe(value);
+  await act(async () => { rerender(<DisplayMonitor session={{ ...current, geometry: { ...current.geometry, revision: 2 } }} viewer/>); });
+  expect(screen.queryByText('144 Hz')).toBeNull();
+  expect(summary.textContent).toContain('—');
+  query.mockResolvedValueOnce({ ...sample, viewer: { ...sample.viewer!, revision: 2, dropped: 0,
+    delivery: { ...delivery, refresh_hz: null, superseded: 0 } } }).mockResolvedValue({ ...sample, viewer: { ...sample.viewer!, revision: 2 } });
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(summary.textContent).toContain('未呈现 0 帧');
+  expect(screen.getByText('显示器刷新率').nextElementSibling?.textContent).toBe('—');
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(screen.queryByText('显示器刷新率')).toBeNull();
+  expect(summary.textContent).toContain('—');
+  fireEvent.keyDown(summary, { key: 'Escape' });
+  expect(summary.closest('details')?.open).toBe(false);
+});
+
 it('keeps the Follow disclosure open without carrying data across stale, idle and missing samples', async () => {
   vi.useFakeTimers();
   const current = { ...incoming, workspace: { ...capable, resolution: 'follow' as const } };
@@ -435,6 +464,7 @@ it.each([false, true])('samples only an expanded, visible, enhanced device sessi
   vi.mocked(windowShare.sessions).mockResolvedValue([current]);
   render(<Cards windows={windows}/>);
   const toggle = await screen.findByRole('button', { name: '扩展屏性能' });
+  expect(screen.getByRole('option', { name: '2560 × 1600 · HiDPI · ≤ 60 fps' })).toBeTruthy();
   expect(screen.getByRole('option', { name: '2880 × 1800 · HiDPI · ≤ 60 fps' })).toBeTruthy();
   if (windows) expect(screen.queryByRole('button', { name: '移动前台窗口' })).toBeNull();
   expect(query).not.toHaveBeenCalled();
