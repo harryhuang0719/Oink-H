@@ -356,6 +356,79 @@ pub enum WindowTransfer {
     Returned,
 }
 
+/// Local Mac window commands, never a DisplayCommand or a W0 capability.
+/// Only the Mac derives the target rectangle from the live visible frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowTile {
+    Left,
+    Right,
+    Fill,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowSnap {
+    /// The application constrained the requested size or position.
+    pub adjusted: bool,
+}
+
+pub const MAX_WINDOW_SCENES: usize = 8;
+pub const MAX_SCENE_WINDOWS: usize = 32;
+
+/// Validate the stored, trimmed form. Names appear as single-line labels,
+/// never as path components, application selectors or shortcut targets.
+pub fn valid_scene_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32 * 4
+        && name.trim() == name
+        && name.chars().count() <= 32
+        && !name.chars().any(|c| {
+            c.is_control()
+                || matches!(c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        && name
+            .chars()
+            .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WindowSceneAction {
+    List,
+    Save { name: String },
+    Update { id: String },
+    Rename { id: String, name: String },
+    Apply { id: String },
+    Delete { id: String },
+    Undo,
+}
+
+/// Only user-chosen labels and counts are exposed to the local UI. The
+/// actual app/window keys and native display coordinates stay in the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowScene {
+    pub id: String,
+    pub name: String,
+    pub windows: u32,
+    pub screens: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowSceneReport {
+    pub available: bool,
+    pub scenes: Vec<WindowScene>,
+    pub can_undo: bool,
+    pub applied: u32,
+    /// Subset of applied windows whose exact requested frame did not fit.
+    pub adjusted: u32,
+    pub skipped: u32,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayPace {
@@ -716,6 +789,25 @@ impl WindowInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn window_scene_names_allow_localized_labels_but_not_hidden_controls_or_truncation() {
+        for name in ["研究 / 会议", "Research 2", &"财".repeat(32)] {
+            assert!(valid_scene_name(name));
+        }
+        for name in [
+            "",
+            " ",
+            "\u{200b}",
+            "Before\nAfter",
+            "foo\u{202e}bar",
+            "a\u{2067}b",
+            " 未裁剪",
+            &"财".repeat(33),
+        ] {
+            assert!(!valid_scene_name(name));
+        }
+    }
+
     #[test]
     fn desktop_presets_keep_native_pixels_and_choose_readable_hidpi_points() {
         use DisplayResolution::*;

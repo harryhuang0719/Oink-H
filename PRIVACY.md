@@ -22,6 +22,8 @@ With 0.9.4 on both ends, the native Windows viewer can report monitor refresh, a
 
 Only the person at the Mac can move a foreground window with the local button, menu or shortcut. For Mac-initiated sessions, Oink-H keeps a small local history of window numbers, process identities and positions, not titles or documents. A later local start to the same paired device may move eligible open windows back onto the shared display automatically. To prevent this, move those windows back to the Mac before stopping. A Windows-initiated request does not read or replace that history.
 
+In 0.9.5, **Work scenes** are separate from automatic window return. Only an explicit local save or update records a scene name, window numbers, process IDs and launch times, display identifiers and window geometry on this Mac. No titles, paths, screenshots or document contents are saved. Scenes are scoped to the original pairing, never sent to the viewer and never applied automatically. You can delete them from the scene menu. Undo keeps the last switch in memory for the current session. Moving a window onto a live extension makes it visible on the paired PC.
+
 ## Original Oink reporting and services notice
 
 Crash and performance reporting is **off by default**. If you opt in, Oink sends

@@ -774,6 +774,9 @@ pub(crate) fn default_hotkeys() -> Vec<Hotkey> {
                 | HotkeyAction::MovePointerNext
                 | HotkeyAction::ToggleDisplayDesktop
                 | HotkeyAction::MoveActiveWindow
+                | HotkeyAction::SnapWindowLeft
+                | HotkeyAction::SnapWindowRight
+                | HotkeyAction::SnapWindowFill
         ),
     };
     vec![
@@ -788,6 +791,9 @@ pub(crate) fn default_hotkeys() -> Vec<Hotkey> {
         k(HotkeyAction::ToggleMicrophoneMute, &["Ctrl", "Alt", "M"]),
         k(HotkeyAction::ToggleDisplayDesktop, &[]),
         k(HotkeyAction::MoveActiveWindow, &[]),
+        k(HotkeyAction::SnapWindowLeft, &[]),
+        k(HotkeyAction::SnapWindowRight, &[]),
+        k(HotkeyAction::SnapWindowFill, &[]),
         k(HotkeyAction::MovePointerNext, &["Ctrl", "Alt", "N"]),
     ]
 }
@@ -961,6 +967,30 @@ impl AgentApi for Node {
             .get()
             .ok_or_else(|| unavailable("Window sharing is not running"))?
             .move_active(session_id)
+    }
+    #[cfg(target_os = "macos")]
+    fn window_snap_active(
+        &self,
+        session_id: String,
+        tile: oink_foundation::window_share::WindowTile,
+    ) -> ApiResult<oink_foundation::window_share::WindowSnap> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .snap_active(session_id, tile)
+    }
+    #[cfg(target_os = "macos")]
+    fn window_scenes(
+        &self,
+        session_id: String,
+        action: oink_foundation::window_share::WindowSceneAction,
+    ) -> ApiResult<oink_foundation::window_share::WindowSceneReport> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .scenes(session_id, action)
     }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         Ok(self.inner.window_share.get().map(|h| h.sessions()).unwrap_or_default())

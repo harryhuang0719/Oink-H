@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { VisuallyHidden, animate } from 'oink-ui';
 import type { Platform } from '../window/DesktopWindow';
-export type ShortcutId = 'openWindow' | 'keyboardRelease' | 'remoteWindowsLock' | 'microphoneMute' | 'displayDesktop' | 'moveActiveWindow' | 'recall' | 'pointerNext' | 'lock' | 'lockEscape' | 'pauseSelf' | 'pauseAll' | 'game' | `move:${string}`;
+export type ShortcutId = 'openWindow' | 'keyboardRelease' | 'remoteWindowsLock' | 'microphoneMute' | 'displayDesktop' | 'moveActiveWindow' | 'snapWindowLeft' | 'snapWindowRight' | 'snapWindowFill' | 'recall' | 'pointerNext' | 'lock' | 'lockEscape' | 'pauseSelf' | 'pauseAll' | 'game' | `move:${string}`;
 export interface ShortcutPref {
     on: boolean;
     keys: string;
@@ -27,6 +27,18 @@ export const SHORTCUTS: Array<{
     { id: 'moveActiveWindow', only: 'mac',
       get label() { return tr('在扩展屏和 Mac 之间移动当前窗口'); },
       get desc() { return tr('扩展屏显示时，按快捷键或鼠标侧键移入当前窗口，再按一次移回 Mac'); },
+      get keywords() { return tr('扩展屏 桌面 切换 Windows Mac'); } },
+    { id: 'snapWindowLeft', only: 'mac',
+      get label() { return tr('前台窗口移到扩展屏左半边'); },
+      get desc() { return tr('仅在扩展屏显示时生效，可设置快捷键或鼠标侧键'); },
+      get keywords() { return tr('扩展屏 桌面 切换 Windows Mac'); } },
+    { id: 'snapWindowRight', only: 'mac',
+      get label() { return tr('前台窗口移到扩展屏右半边'); },
+      get desc() { return tr('仅在扩展屏显示时生效，可设置快捷键或鼠标侧键'); },
+      get keywords() { return tr('扩展屏 桌面 切换 Windows Mac'); } },
+    { id: 'snapWindowFill', only: 'mac',
+      get label() { return tr('前台窗口铺满扩展屏'); },
+      get desc() { return tr('填满扩展屏的可用区域，不进入全屏模式'); },
       get keywords() { return tr('扩展屏 桌面 切换 Windows Mac'); } },
     { id: 'keyboardRelease',
       get label() { return tr('解除本机键盘和鼠标禁用'); },
@@ -75,6 +87,9 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutId, ShortcutPref> = {
     openWindow: { on: false, keys: 'Control+Alt+A' },
     displayDesktop: { on: false, keys: '' },
     moveActiveWindow: { on: false, keys: '' },
+    snapWindowLeft: { on: false, keys: '' },
+    snapWindowRight: { on: false, keys: '' },
+    snapWindowFill: { on: false, keys: '' },
     keyboardRelease: { on: true, keys: '' },
     remoteWindowsLock: { on: true, keys: 'Meta+Shift+L' },
     microphoneMute: { on: false, keys: 'Control+Alt+M' },
@@ -86,7 +101,13 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutId, ShortcutPref> = {
     pauseAll: { on: true, keys: 'Control+Alt+Shift+P' },
     game: { on: true, keys: 'Control+Alt+G' },
 };
-const actions = {open_window:'openWindow',toggle_display_desktop:'displayDesktop',move_active_window:'moveActiveWindow',lock_remote_windows:'remoteWindowsLock',toggle_microphone_mute:'microphoneMute',return_pointer_home:'recall',move_pointer_next:'pointerNext',lock_focus:'lock',lock_escape:'lockEscape',toggle_sharing:'pauseSelf',pause_all:'pauseAll',toggle_game_mode:'game'} as const;
+const actions = {
+    open_window:'openWindow', toggle_display_desktop:'displayDesktop', move_active_window:'moveActiveWindow',
+    snap_window_left:'snapWindowLeft', snap_window_right:'snapWindowRight', snap_window_fill:'snapWindowFill',
+    lock_remote_windows:'remoteWindowsLock', toggle_microphone_mute:'microphoneMute', return_pointer_home:'recall',
+    move_pointer_next:'pointerNext', lock_focus:'lock', lock_escape:'lockEscape', toggle_sharing:'pauseSelf',
+    pause_all:'pauseAll', toggle_game_mode:'game',
+} as const;
 export function shortcutId(h: import('../api/types').Hotkey): ShortcutId | undefined {
     return h.action === 'move_pointer_to' && h.device ? `move:${h.device}` : actions[h.action as keyof typeof actions];
 }

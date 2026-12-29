@@ -19,7 +19,7 @@ const harness = vi.hoisted(() => ({
   notifications: vi.fn(async () => {}),
   restore: vi.fn(async () => {}),
   share: { peers: vi.fn(), sources: vi.fn(), start: vi.fn(), request: vi.fn(), sessions: vi.fn(), stop: vi.fn(),
-    access: vi.fn(), setAccess: vi.fn() },
+    access: vi.fn(), setAccess: vi.fn(), snapActive: vi.fn(), moveActive: vi.fn(), scenes: vi.fn() },
 }));
 vi.mock('../api/store', () => ({ agent: {
   onEvent: (listener: (event: unknown) => void) => {
@@ -165,6 +165,38 @@ it('cannot revive a stopped extension from an older snapshot', async () => {
   expect(result.current.live.sessions).toHaveLength(0);
   unmount();
   expect(harness.listeners.size).toBe(0);
+});
+
+it('rejects captured local commands after a hide, a stop or a workspace teardown even if the session ID repeats', async () => {
+  const workspace = { visible: true, resolution: 'fixed_1200p' as const, docked_to: null, transport_epoch: 1 };
+  const base = session();
+  const current = { ...base, workspace, geometry: { ...base.geometry, rtp_timestamp: 42 } };
+  harness.share.sessions.mockResolvedValue([current]);
+  const { result, rerender, unmount } = renderHook((enabled: boolean) => useDisplayWorkspace(enabled, 'mac', cards(mac)), { initialProps: true });
+  await waitFor(() => expect(result.current.sourceId).toBe(current.id));
+  const beforeResize = result.current;
+  emit({ ...current, geometry: { ...current.geometry, revision: 2 } });
+  await act(async () => beforeResize.snapActive(current.id, 'right'));
+  const stale = result.current;
+  emit({ ...current, workspace: { ...workspace, visible: false } });
+  emit(current);
+  await act(async () => {
+    stale.snapActive(current.id, 'fill');
+    stale.moveActive(current.id);
+    await stale.scenes(current.id, { kind: 'undo' });
+    result.current.snapActive('wrong', 'left');
+    result.current.stop(win);
+  });
+  expect(result.current.sourceId).toBeUndefined();
+  const closed = result.current;
+  rerender(false);
+  rerender(true);
+  unmount();
+  closed.moveActive(current.id);
+  await closed.scenes(current.id, { kind: 'save', name: 'Work' });
+  expect(harness.share.snapActive).not.toHaveBeenCalled();
+  expect(harness.share.moveActive).not.toHaveBeenCalled();
+  expect(harness.share.scenes).not.toHaveBeenCalled();
 });
 
 it('sends the owner grant scope and displays only the acknowledged state', async () => {

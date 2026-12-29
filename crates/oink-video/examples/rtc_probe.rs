@@ -1,6 +1,6 @@
 //! Browser interoperability probe using an encoded fixture or a live extended display.
-//! `--display-only --move --left --warm --shuttle` also verifies the new
-//! single-window move and return on our own disposable child application.
+//! `--display-only --move --left --warm --shuttle` also verifies transfer,
+//! tiling, restore and scene placement on the same disposable child window.
 //! Usage: cargo run -p oink-video --features test-support --example rtc_probe -- file.h264
 //! `rtc_probe --display-only` exercises creation and removal without capture,
 //! a network listener, screen permissions or any application window moves.
@@ -72,6 +72,8 @@ mod probe {
         Sender,
         capture::{self, EncodedFrame},
     };
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -80,9 +82,7 @@ mod probe {
 
     const MAX_FIXTURE_BYTES: u64 = 32 * 1024 * 1024;
 
-    fn with_fixture(trial: impl FnOnce(i32) -> Result<()>) -> Result<()> {
-        use std::io::{BufRead, BufReader};
-        use std::process::{Command, Stdio};
+    fn with_fixture(trial: impl FnOnce(&mut Child) -> Result<()>) -> Result<()> {
         unsafe extern "C" {
             fn oink_shuttle_fixture_allowed() -> bool;
             fn oink_shuttle_fixture_focus(child: i32) -> bool;
@@ -113,7 +113,7 @@ mod probe {
                 line.trim() == "ready",
                 "the test window could not obtain foreground focus"
             );
-            trial(pid)
+            trial(&mut child)
         })();
         drop(child.stdin.take());
         let status = child.wait()?;
@@ -123,19 +123,16 @@ mod probe {
     }
 
     pub fn check_focus() -> Result<()> {
-        with_fixture(|pid| {
-            ensure!(
-                oink_video::window_tools::focused()?.key.pid == pid,
-                "focus left the test process"
-            );
+        with_fixture(|child| {
+            oink_video::window_tools::focused_fixture(child)?;
             println!("Verified the foreground test window by PID; no display or window moved");
             Ok(())
         })
     }
 
     fn round_trip(display: u32, bounds: WindowRect) -> Result<()> {
-        with_fixture(|pid| {
-            let (home, sent, returned) = oink_video::window_tools::shuttle_probe(display, bounds, pid)?;
+        with_fixture(|child| {
+            let (home, sent, returned) = oink_video::window_tools::shuttle_probe(display, bounds, child)?;
             let on_display = |r: WindowRect| {
                 (bounds.x..bounds.x + bounds.width).contains(&(r.x + r.width / 2.0))
                     && (bounds.y..bounds.y + bounds.height).contains(&(r.y + r.height / 2.0))
@@ -144,7 +141,7 @@ mod probe {
                 !on_display(home) && on_display(sent) && returned == home,
                 "window transfer did not preserve the exact frame: {home:?} -> {sent:?} -> {returned:?}"
             );
-            println!("PID-bound AppKit window sent and returned to its exact initial frame: {home:?}");
+            println!("PID-bound AppKit transfer, left/right/fill, exact restore and scene placement passed: {home:?}");
             Ok(())
         })
     }
@@ -325,6 +322,9 @@ mod probe {
             println!("reconfigured {id} to {preset:?}: {}×{}, {hz} Hz", points.0, points.1);
             if warm && preset == Fixed1800p {
                 verify_retina(hz)?;
+                if shuttle {
+                    round_trip(id, bounds)?;
+                }
             }
             if warm && matches!(preset, Fixed1600p | Follow) {
                 ensure!(
@@ -339,9 +339,6 @@ mod probe {
             } else {
                 Edge::Right
             })?;
-        }
-        if shuttle {
-            round_trip(id, display.bounds().context("missing shuttle destination")?)?;
         }
         drop(display);
         #[link(name = "CoreGraphics", kind = "framework")]

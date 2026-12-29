@@ -70,6 +70,27 @@ export interface DisplayWorkspace {
   docked_to: string | null;
 }
 export type WindowTransfer = 'sent' | 'returned';
+export type WindowTile = 'left' | 'right' | 'fill';
+export type WindowSceneAction =
+  | { kind: 'list' | 'undo' }
+  | { kind: 'save'; name: string }
+  | { kind: 'rename'; id: string; name: string }
+  | { kind: 'apply' | 'update' | 'delete'; id: string };
+export interface WindowScene {
+  id: string;
+  name: string;
+  windows: number;
+  screens: number;
+}
+export interface WindowSceneReport {
+  available: boolean;
+  scenes: WindowScene[];
+  can_undo: boolean;
+  /** Includes windows whose size was adjusted. */
+  applied: number;
+  adjusted: number;
+  skipped: number;
+}
 export type DisplayPace = 'steady' | 'idle' | 'network' | 'viewer' | 'encoder';
 /** Shares the encoder sample's time window and geometry revision. */
 export interface CaptureSample {

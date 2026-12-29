@@ -948,6 +948,10 @@ pub enum HotkeyAction {
     ToggleDisplayDesktop,
     /// Send the focused Mac window to an existing display, or bring it back.
     MoveActiveWindow,
+    /// Local, opt-in positioning on a visible extension, never macOS full screen.
+    SnapWindowLeft,
+    SnapWindowRight,
+    SnapWindowFill,
     /// Jump to the device identified by Hotkey.device.
     MovePointerTo,
     /// Load the group layout identified by Hotkey.profile. Local binding only.
@@ -972,6 +976,9 @@ impl HotkeyAction {
         HotkeyAction::ToggleMicrophoneMute,
         HotkeyAction::ToggleDisplayDesktop,
         HotkeyAction::MoveActiveWindow,
+        HotkeyAction::SnapWindowLeft,
+        HotkeyAction::SnapWindowRight,
+        HotkeyAction::SnapWindowFill,
         HotkeyAction::MovePointerTo,
         HotkeyAction::SwitchLayout,
         HotkeyAction::LockEscape,
@@ -991,6 +998,9 @@ impl HotkeyAction {
             HotkeyAction::ToggleMicrophoneMute => "toggle_microphone_mute",
             HotkeyAction::ToggleDisplayDesktop => "toggle_display_desktop",
             HotkeyAction::MoveActiveWindow => "move_active_window",
+            HotkeyAction::SnapWindowLeft => "snap_window_left",
+            HotkeyAction::SnapWindowRight => "snap_window_right",
+            HotkeyAction::SnapWindowFill => "snap_window_fill",
             HotkeyAction::MovePointerTo => "move_pointer_to",
             HotkeyAction::SwitchLayout => "switch_layout",
             HotkeyAction::LockEscape => "lock_escape",
@@ -1972,6 +1982,24 @@ pub trait AgentApi: Send + Sync {
             message: "Moving windows requires a Mac source".into(),
         })
     }
+    fn window_snap_active(
+        &self,
+        _session_id: String,
+        _tile: oink_foundation::window_share::WindowTile,
+    ) -> ApiResult<oink_foundation::window_share::WindowSnap> {
+        Err(ApiError::Unsupported {
+            message: "Tiling requires a Mac source".into(),
+        })
+    }
+    fn window_scenes(
+        &self,
+        _session_id: String,
+        _action: oink_foundation::window_share::WindowSceneAction,
+    ) -> ApiResult<oink_foundation::window_share::WindowSceneReport> {
+        Err(ApiError::Unsupported {
+            message: "Scenes require a Mac source".into(),
+        })
+    }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         Ok(Vec::new())
     }
@@ -2404,6 +2432,14 @@ pub enum Request {
     WindowMoveActive {
         session_id: String,
     },
+    WindowSnapActive {
+        session_id: String,
+        tile: oink_foundation::window_share::WindowTile,
+    },
+    WindowScenes {
+        session_id: String,
+        action: oink_foundation::window_share::WindowSceneAction,
+    },
     WindowShareSessions,
     WindowShareResumeAnswer {
         session_id: String,
@@ -2778,6 +2814,8 @@ pub enum Reply {
     WindowShareSessions(Vec<oink_foundation::window_share::WindowSession>),
     DisplayPerformance(oink_foundation::window_share::DisplayPerformance),
     WindowTransfer(oink_foundation::window_share::WindowTransfer),
+    WindowSnap(oink_foundation::window_share::WindowSnap),
+    WindowScenes(oink_foundation::window_share::WindowSceneReport),
     AutoUnlockStatus(crate::auto_unlock::Status),
     LayoutProfile(serde_json::Value),
     ConnectionQuality(ConnectionQuality),
@@ -2859,6 +2897,8 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
             .map(Reply::DisplayPerformance),
         R::WindowDisplayPlayback { session_id, sample } => unit(api.window_display_playback(session_id, sample)),
         R::WindowMoveActive { session_id } => api.window_move_active(session_id).map(Reply::WindowTransfer),
+        R::WindowSnapActive { session_id, tile } => api.window_snap_active(session_id, tile).map(Reply::WindowSnap),
+        R::WindowScenes { session_id, action } => api.window_scenes(session_id, action).map(Reply::WindowScenes),
         R::WindowShareSessions => api.window_share_sessions().map(Reply::WindowShareSessions),
         R::WindowShareAnswer { session_id, sdp } => unit(api.window_share_answer(session_id, sdp)),
         R::WindowShareResumeAnswer { session_id, epoch, sdp } => {
@@ -3118,6 +3158,38 @@ pub fn parse_address(input: &str, default_port: u16) -> ApiResult<std::net::Sock
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn window_scene_ipc_refuses_caller_selected_windows_or_coordinates() {
+        use serde_json::{from_value, json};
+        let id = "7".repeat(32);
+        for (method, params) in [
+            ("window_snap_active", json!({"session_id":id,"tile":"left","pid":1})),
+            ("window_snap_active", json!({"session_id":id,"tile":"fullscreen"})),
+            (
+                "window_scenes",
+                json!({"session_id":id,"action":{"kind":"apply","id":id,"x":51}}),
+            ),
+            (
+                "window_scenes",
+                json!({"session_id":id,"action":{"kind":"save","name":"My desk","windows":[42]}}),
+            ),
+            (
+                "window_scenes",
+                json!({"session_id":id,"action":{"kind":"delete","name":"Office"}}),
+            ),
+        ] {
+            assert!(from_value::<Request>(json!({"method":method,"params":params})).is_err());
+        }
+        let request = from_value::<Request>(json!({"method":"window_scenes", "params":{
+            "session_id":id,"action":{"kind":"rename","id":"a".repeat(32),"name":"研究"}
+        }}))
+        .unwrap();
+        assert!(
+            matches!(request, Request::WindowScenes { session_id, action: oink_foundation::window_share::WindowSceneAction::Rename { id: target, name } }
+            if session_id==id && target=="a".repeat(32) && name=="研究")
+        );
+    }
+
     #[test]
     fn backend_startup_detail_survives_both_ipc_hops() {
         let error = ApiError::Unavailable {

@@ -488,6 +488,20 @@ impl AgentApi for RemoteApi {
     fn window_move_active(&self, session_id: String) -> ApiResult<oink_foundation::window_share::WindowTransfer> {
         self.call(Request::WindowMoveActive { session_id })
     }
+    fn window_snap_active(
+        &self,
+        session_id: String,
+        tile: oink_foundation::window_share::WindowTile,
+    ) -> ApiResult<oink_foundation::window_share::WindowSnap> {
+        self.call(Request::WindowSnapActive { session_id, tile })
+    }
+    fn window_scenes(
+        &self,
+        session_id: String,
+        action: oink_foundation::window_share::WindowSceneAction,
+    ) -> ApiResult<oink_foundation::window_share::WindowSceneReport> {
+        self.call(Request::WindowScenes { session_id, action })
+    }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         self.call(Request::WindowShareSessions)
     }

@@ -13,6 +13,8 @@ import './devices.css';
 import { useCardLatency } from './useCardLatency';
 import { displayAction, resolutionOptions, type DisplayControls } from '../window-share/extendScreen';
 import { DisplayMonitor } from '../window-share/DisplayMonitor';
+import { WindowTiles } from '../window-share/WindowTiles';
+import { WorkScenes } from '../window-share/WorkScenes';
 import type { ViewerTransport } from '../window-share/types';
 import { applyPlacement, placementFor, slotAt, stepPlacement, type Placement } from './reorder';
 type Tone = 'accent' | 'muted' | 'good' | 'bad' | 'warn';
@@ -299,7 +301,7 @@ export interface DeviceListProps {
 // native file drop (installer packages) owns OS drags, and HTML drags would
 // also start from the row's own buttons and icons.
 const DRAG_THRESHOLD = 5;
-const NOT_DRAGGABLE = 'button:not(.dev__hit), [role="slider"], input, select, a, .display-metrics';
+const NOT_DRAGGABLE = 'button:not(.dev__hit), [role="slider"], input, select, a, .display-metrics, .work-scenes, .dev__tiles';
 function useReorder(online: Device[], enabled: boolean, onReorder: DeviceListProps['onReorder']) {
     const [pending, setPending] = useState<{ base: string; ids: string[] } | null>(null);
     const [drag, setDrag] = useState<{ id: string; slot: number } | null>(null);
@@ -485,6 +487,8 @@ export function DeviceItem({ d, display, now, selected, collapsed, exitName = nu
             {action.move.label}
           </button>
         </Tooltip>}
+        {action.move && <WindowTiles disabled={action.move.disabled} snap={action.move.snap}/>}
+        {action.move && <WorkScenes key={action.move.generation} busy={action.move.disabled} request={action.move.scenes}/>}
         {action.session && <DisplayMonitor session={action.session} preview={display?.preview}/>}
         {grant && display && (!action.reconnecting || grant.allowed) && <span className="dev__grant-display">
           <Switch aria-label={tr('允许这台设备发起扩展屏并回传键鼠')} checked={grant.allowed}

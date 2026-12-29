@@ -12,6 +12,7 @@ beforeAll(() => {
 });
 afterEach(() => { cleanup(); setLanguage('en'); });
 
+const tools = { moving: false, snapActive: vi.fn(), scenes: vi.fn() };
 const remote: Device = {
   id: 'remote', name: 'Remote', os: 'win', group: 'online', ip: '', port: 0, latency: 3, lastSeen: null,
   cursor: 'remote', screen: 'shared', screenSharing: true, mouse: 'shared', keyboard: 'shared', clipboard: 'shared', canDisableMouse: true,
@@ -51,7 +52,7 @@ it.each([false, true])('can revoke an existing offline viewer grant but cannot a
   const setAccess = vi.fn();
   menu({ target: 'device:remote', devices: [{ ...remote, group: 'offline' }],
     display: { role: 'source', active: new Set(), status: new Map(), pending: null, paused: false, live: { sessions: [] }, control: vi.fn(),
-      needsRecording: false, grants: [grant], saving: null, setAccess, start: vi.fn(), restore: vi.fn(), stop: vi.fn(), moveActive: vi.fn() } });
+      needsRecording: false, grants: [grant], saving: null, setAccess, start: vi.fn(), restore: vi.fn(), stop: vi.fn(), moveActive: vi.fn(), ...tools } });
   await screen.findByRole('menu');
   const item = screen.queryByRole('menuitemcheckbox', { name: '允许这台设备发起扩展屏并回传键鼠' });
   if (allowed) {
@@ -67,22 +68,31 @@ it.each([false, true])('can revoke an existing offline viewer grant but cannot a
 const rect = { x: 0, y: 0, width: 2560, height: 1600 };
 const live = {
   id: 'open', peer: remote.id, display: true, state: 'ready', source_display_key: 'desktop',
-  geometry: { revision: 1, rect, width: rect.width, height: rect.height }, offer_sdp: null, error: null,
+  geometry: { revision: 1, rect, width: rect.width, height: rect.height, rtp_timestamp: 1 }, offer_sdp: null, error: null,
   source_window: { id: 1, pid: 0, app_name: 'Mac', title: '', rect },
 } as const;
 
-it('moves the active window only from a local Mac, without asking the peer to perform a display command', async () => {
+it.each([
+  ['移动前台窗口', null], ['将前台窗口移到扩展屏左半边', 'left'],
+  ['将前台窗口移到扩展屏右半边', 'right'], ['让前台窗口填满扩展屏可用区域', 'fill'],
+] as const)('performs %s only from the local Mac without a viewer command', async (name, tile) => {
   setLanguage('zh-Hans');
-  const moveActive = vi.fn(), control = vi.fn();
+  const moveActive = vi.fn(), snapActive = vi.fn(), control = vi.fn();
   menu({ target: 'device:remote', display: {
     role: 'source', active: new Set([remote.id]), status: new Map(), pending: null, paused: false,
     needsRecording: false, grants: [], saving: null, setAccess: vi.fn(), start: vi.fn(), restore: vi.fn(), stop: vi.fn(),
-    moveActive, control, live: { sessions: [{
+    ...tools, sourceId: live.id, moveActive, snapActive, control, live: { sessions: [{
       ...live, direction: 'source', workspace: { visible: true, resolution: 'fixed_1600p', docked_to: null },
     }] },
   } });
-  fireEvent.click(await screen.findByRole('menuitem', { name: '移动前台窗口' }));
-  expect(moveActive).toHaveBeenCalledExactlyOnceWith(live.id);
+  fireEvent.click(await screen.findByRole('menuitem', { name }));
+  if (tile) {
+    expect(snapActive).toHaveBeenCalledExactlyOnceWith(live.id, tile);
+    expect(moveActive).not.toHaveBeenCalled();
+  } else {
+    expect(moveActive).toHaveBeenCalledExactlyOnceWith(live.id);
+    expect(snapActive).not.toHaveBeenCalled();
+  }
   expect(control).not.toHaveBeenCalled();
 });
 
@@ -92,7 +102,7 @@ it('offers the confirmed mode and sends a new resolution to the live viewer from
   menu({ target: 'device:remote', devices: [{ ...remote, os: 'mac' }], display: {
     role: 'viewer', active: new Set([remote.id]), status: new Map(), pending: null, paused: false,
     needsRecording: false, grants: [], saving: null, setAccess: vi.fn(), start: vi.fn(), restore: vi.fn(), stop: vi.fn(),
-    control, moveActive: vi.fn(), live: { sessions: [{
+    ...tools, control, moveActive: vi.fn(), live: { sessions: [{
       ...live, direction: 'viewer',
       workspace: { visible: false, resolution: 'fixed_1600p', docked_to: null, enhanced: true },
     }] },

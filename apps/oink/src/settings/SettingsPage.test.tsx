@@ -296,33 +296,46 @@ it.each(['mac', 'win'] as const)('finds the display switch without reserving a k
   expect(within(row).getByRole('button').getAttribute('aria-disabled')).toBe('true');
   fireEvent.click(toggle);
   expect(update).toHaveBeenCalledWith('shortcuts', expect.objectContaining({displayDesktop:{on:true,keys:''}}));
-  const move = container.querySelector<HTMLElement>('[data-item="sc-moveActiveWindow"]');
-  if (platform === 'win') {
-    expect(move).toBeNull();
-  } else {
-    expect(within(move!).getByRole('button').getAttribute('aria-disabled')).toBe('true');
-    fireEvent.click(within(move!).getByRole('switch', {checked:false}));
-    expect(update).toHaveBeenCalledWith('shortcuts', expect.objectContaining({moveActiveWindow:{on:true,keys:''}}));
+  for (const [id, label] of [
+    ['moveActiveWindow','在扩展屏和 Mac 之间移动当前窗口'],
+    ['snapWindowLeft','前台窗口移到扩展屏左半边'],
+    ['snapWindowRight','前台窗口移到扩展屏右半边'],
+    ['snapWindowFill','前台窗口铺满扩展屏'],
+  ]) {
+    const item = container.querySelector<HTMLElement>(`[data-item="sc-${id}"]`);
+    if (platform === 'win') {
+      expect(item).toBeNull();
+    } else {
+      const recorder = within(item!).getByRole('button', {name:tr('{0}的快捷键', label)});
+      expect(recorder.getAttribute('aria-disabled')).toBe('true');
+      fireEvent.click(within(item!).getByRole('switch', {checked:false}));
+      expect(update).toHaveBeenCalledWith('shortcuts', expect.objectContaining({[id]:{on:true,keys:''}}));
+    }
   }
 });
 
-it('rejects occupied move-window chords and clears the recorded side button with Backspace', () => {
+it.each([
+  ['move_active_window','moveActiveWindow'],
+  ['snap_window_left','snapWindowLeft'],
+  ['snap_window_right','snapWindowRight'],
+  ['snap_window_fill','snapWindowFill'],
+] as const)('rejects occupied %s chords and clears the recorded side button with Backspace', (action, id) => {
   setLanguage('zh-Hans');
   vi.spyOn(transport, 'onEvent').mockResolvedValue(vi.fn());
   vi.spyOn(transport, 'call').mockResolvedValue(null);
   const set = vi.fn();
-  const shortcuts = {...DEFAULT_PREFS.shortcuts, moveActiveWindow:{on:true, keys:'Mouse5'}};
+  const shortcuts = {...DEFAULT_PREFS.shortcuts, [id]:{on:true, keys:'Mouse5'}};
   const input = agent.get().input;
   agent.adopt('input', {
     keyboard_release_keys:['Ctrl','Alt','Shift','U'],
     hotkeys:[
-      {action:'move_active_window',keys:['Mouse5'],enabled:true},
+      {action,keys:['Mouse5'],enabled:true},
       {action:'toggle_display_desktop',keys:['Shift','Ctrl','D'],enabled:false},
     ],
   } as unknown as InputSettings);
   try {
     const {container} = render(view('mac', '扩展屏', {...prefs, set, prefs:{...DEFAULT_PREFS, shortcuts}}));
-    const row = container.querySelector<HTMLElement>('[data-item="sc-moveActiveWindow"]')!;
+    const row = container.querySelector<HTMLElement>(`[data-item="sc-${id}"]`)!;
     const recorder = within(row).getByRole('button');
     for (const [key, name] of [['D','切换 Windows 桌面和扩展屏'], ['U','解除本机键盘和鼠标禁用']]) {
       fireEvent.click(recorder);
@@ -332,7 +345,7 @@ it('rejects occupied move-window chords and clears the recorded side button with
     }
     fireEvent.click(recorder);
     fireEvent.keyDown(recorder, {key:'Backspace',code:'Backspace'});
-    expect(set).toHaveBeenCalledWith('shortcuts', expect.objectContaining({moveActiveWindow:{on:true,keys:''}}));
+    expect(set).toHaveBeenCalledWith('shortcuts', expect.objectContaining({[id]:{on:true,keys:''}}));
   } finally {
     cleanup();
     agent.adopt('input', input);

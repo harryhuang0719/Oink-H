@@ -364,7 +364,7 @@ impl AgentConfig {
     pub fn save(&mut self) -> anyhow::Result<()> {
         let result = (|| {
             let mut candidate = self.projected_candidate(&self.settings)?;
-            candidate.persist()?;
+            candidate.persist(None)?;
             Ok::<_, anyhow::Error>(candidate)
         })();
         match result {
@@ -419,9 +419,7 @@ impl AgentConfig {
         let mut settings = self.settings.clone();
         update(&mut settings);
         let mut candidate = self.projected_candidate(&settings)?;
-        let local = projection::local(&candidate.settings);
-        read::explicit_json(&mut candidate.envelope["local"], patch, &local);
-        candidate.persist()?;
+        candidate.persist(Some(patch))?;
         *self = candidate;
         Ok(())
     }
@@ -463,7 +461,7 @@ impl AgentConfig {
         if option == oink_protocol::v1::dto::LocalOption::DeviceName {
             candidate.settings.custom_device_name = candidate.settings.device_name.clone();
         }
-        candidate.persist().map_err(|_| ControlFailure::PersistenceFailed)?;
+        candidate.persist(None).map_err(|_| ControlFailure::PersistenceFailed)?;
         *self = candidate;
         Ok(item)
     }
@@ -474,24 +472,32 @@ impl AgentConfig {
         let mut candidate = self.clone();
         let result = update(&mut candidate.owner)?;
         projection::apply(&candidate.owner, &mut candidate.settings)?;
-        candidate.persist()?;
+        candidate.persist(None)?;
         *self = candidate;
         Ok(result)
     }
-    fn persist(&mut self) -> anyhow::Result<()> {
+    fn persist(&mut self, explicit: Option<&serde_json::Value>) -> anyhow::Result<()> {
         let _activity = oink_foundation::maintenance::process()
             .enter(oink_foundation::maintenance::ActivityKind::Configuration)
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
-        self.persist_admitted()
+        self.persist_local_admitted(explicit)
     }
-    // Called only under a configuration admission lease (including the lease
-    // retained by a deferred edit while update admission is closed).
+    // Deferred owner edits retain their admission lease and have no local patch.
     fn persist_admitted(&mut self) -> anyhow::Result<()> {
+        self.persist_local_admitted(None)
+    }
+    fn persist_local_admitted(&mut self, explicit: Option<&serde_json::Value>) -> anyhow::Result<()> {
         use base64::Engine;
         let before = projection::local(&self.baseline);
         let after = projection::local(&self.settings);
         let local = self.envelope.get_mut("local").ok_or(store::StoreError::Invalid)?;
         read::patch_json(local, &before, &after);
+        // Compare against the original raw settings first. Otherwise a newly
+        // assigned action looks like an unknown old hotkey and is appended twice.
+        // Explicit choices equal to a default still need to be recorded.
+        if let Some(patch) = explicit {
+            read::explicit_json(local, patch, &after);
+        }
         self.envelope["device_options_cbor"] = base64::engine::general_purpose::STANDARD
             .encode(self.owner.encode()?)
             .into();
@@ -1301,6 +1307,9 @@ mod tests {
                         | crate::api::HotkeyAction::MovePointerNext
                         | crate::api::HotkeyAction::ToggleDisplayDesktop
                         | crate::api::HotkeyAction::MoveActiveWindow
+                        | crate::api::HotkeyAction::SnapWindowLeft
+                        | crate::api::HotkeyAction::SnapWindowRight
+                        | crate::api::HotkeyAction::SnapWindowFill
                 )
         }));
         assert!(s.show_status_icon);
@@ -1673,6 +1682,57 @@ mod tests {
             loaded = AgentConfig::load_from(dir.path()).unwrap();
             assert_eq!(loaded.settings.hotkeys.as_ref(), Some(&keys));
         }
+    }
+
+    #[test]
+    fn tile_shortcuts_upgrade_without_changing_custom_transfer_or_layout_bindings() {
+        use crate::api::{Hotkey, HotkeyAction};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AgentConfig::load_from(dir.path()).unwrap();
+        let old: Vec<Hotkey> = serde_json::from_value(serde_json::json!([
+            {"action":"move_active_window","keys":["Mouse5"],"enabled":true},
+            {"action":"switch_layout","profile":"desk","keys":["Ctrl","Shift","D"],"enabled":true}
+        ]))
+        .unwrap();
+        config
+            .update_local(&serde_json::json!({"hotkeys":&old}), |s| s.hotkeys = Some(old.clone()))
+            .unwrap();
+        let mut loaded = AgentConfig::load_from(dir.path()).unwrap();
+        let slots = Default::default();
+        let mut projected = crate::hotkeys::effective(loaded.settings.hotkeys.clone(), &slots);
+        assert_eq!(stored(dir.path())["local"]["hotkeys"], serde_json::json!(&old));
+        let previous = projected.clone();
+        for (action, keys) in [
+            (HotkeyAction::SnapWindowLeft, &["Mouse4"][..]),
+            (HotkeyAction::SnapWindowRight, &["Alt", "Mouse5"]),
+            (HotkeyAction::SnapWindowFill, &["Ctrl", "Shift", "F"]),
+        ] {
+            let entry = projected.iter_mut().find(|h| h.action == action).unwrap();
+            assert!(!entry.enabled && entry.keys.is_empty());
+            entry.enabled = true;
+            entry.keys = keys.iter().map(|s| s.to_string()).collect();
+        }
+        crate::hotkeys::validate_edits(&projected, &previous).unwrap();
+        let saved = crate::hotkeys::save_overrides(&projected, loaded.settings.hotkeys.clone(), &slots);
+        loaded
+            .update_local(&serde_json::json!({"hotkeys":&saved}), |s| {
+                s.hotkeys = Some(saved.clone())
+            })
+            .unwrap();
+        assert_eq!(stored(dir.path())["local"]["hotkeys"], serde_json::json!(&saved));
+        let reloaded = AgentConfig::load_from(dir.path()).unwrap();
+        assert_eq!(reloaded.settings.hotkeys.as_ref(), Some(&saved));
+        assert!(old.iter().all(|h| saved.contains(h)));
+        let older_client = crate::hotkeys::save_overrides(&old, reloaded.settings.hotkeys, &slots);
+        assert!(
+            projected
+                .iter()
+                .filter(|h| matches!(
+                    h.action,
+                    HotkeyAction::SnapWindowLeft | HotkeyAction::SnapWindowRight | HotkeyAction::SnapWindowFill
+                ))
+                .all(|h| older_client.contains(h))
+        );
     }
 
     #[test]

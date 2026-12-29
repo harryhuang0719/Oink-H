@@ -10,6 +10,7 @@ import { viewer, windowShare, type DisplayAccess } from './api';
 import { needsScreenRecording, shareErrorText } from './errors';
 import type { ExtendScreenStatus } from './extendScreen';
 import type { DisplayCommand, WindowSession } from './types';
+import { usableSource, useWindowTools } from './useWindowTools';
 
 // Choose the direction by platform at the boundary. The rest of the workspace
 // follows source/viewer roles and the actual session supplied by the backend.
@@ -69,7 +70,14 @@ function explainNotifications() {
   });
 }
 
-function forProjection(session: WindowSession, prior?: DisplaySession): DisplaySession {
+type LiveSession = DisplaySession & { withdrawn?: true };
+
+function forProjection(session: WindowSession, prior?: LiveSession): LiveSession {
+  // The agent removes the whole workspace on revocation, unlike a normal
+  // rejoin which retains it. Never turn its old key into a window command.
+  if (prior?.workspace && !session.workspace) {
+    return { ...session, source_display_key: null, withdrawn: true };
+  }
   if (!prior || !isReconnecting(session) || session.source_display_key
       || prior.peer !== session.peer || prior.direction !== session.direction) return session;
   const retainedDisplayKey = prior.source_display_key ?? prior.retainedDisplayKey;
@@ -78,12 +86,12 @@ function forProjection(session: WindowSession, prior?: DisplaySession): DisplayS
 
 export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', devices: readonly Device[],
   permissions: readonly PermissionItem[] = []) {
-  const [live, setLive] = useState<ReadonlyMap<string, DisplaySession>>(new Map());
+  const [live, setLive] = useState<ReadonlyMap<string, LiveSession>>(new Map());
   const [status, setStatus] = useState<ReadonlyMap<string, ExtendScreenStatus>>(new Map());
   const [grants, setGrants] = useState<DisplayAccess[]>([]);
   const [pending, setPending] = useState<string | null>(null);
   const [saving, setSaving] = useState<string | null>(null);
-  const [moving, setMoving] = useState(false);
+  const [stopping, setStopping] = useState<string | null>(null);
   const revision = useRef(0);
   const saveInFlight = useRef(false);
   const starting = useRef(false);
@@ -101,7 +109,11 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     p.kind === 'screen_recording' && ['NotGranted', 'NotDetermined', 'Denied'].includes(p.state));
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      // While unsubscribed, the session could end or reconnect with the same ID.
+      setLive(previous => previous.size ? new Map() : previous);
+      return;
+    }
     let active = true;
     // Subscribe before reading the initial snapshot. An ended session must not
     // be resurrected by a response sent before its close event.
@@ -115,7 +127,8 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
       setLive(previous => {
         const prior = previous.get(session.id);
         const live = isLiveDisplay(session);
-        if (live && (prior?.workspace?.transport_epoch ?? 0) > (session.workspace?.transport_epoch ?? 0)) return previous;
+        if (live && (prior?.withdrawn || (session.workspace
+          && (prior?.workspace?.transport_epoch ?? 0) > (session.workspace.transport_epoch ?? 0)))) return previous;
         const next = new Map(previous);
         if (live) next.set(session.id, forProjection(session, prior));
         else next.delete(session.id);
@@ -138,7 +151,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
           if (!changed.has(session.id)) next.set(session.id, forProjection(session, current));
           // A loss event can beat the initial ready snapshot. Borrow only its
           // verified key, never the older state, SDP or visibility.
-          else if (current && isReconnecting(current) && !current.retainedDisplayKey
+          else if (current && !current.withdrawn && isReconnecting(current) && !current.retainedDisplayKey
               && (session.workspace?.transport_epoch ?? 0) <= (current.workspace?.transport_epoch ?? 0)) {
             next.set(session.id, forProjection(current, session));
           }
@@ -150,6 +163,9 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   }, [enabled, localDeviceId]);
 
   const sessions = useMemo(() => [...live.values()], [live]);
+  const source = enabled && role === 'source' && !paused && local?.os === 'mac' ? sessions.find(s =>
+    s.id !== stopping && status.get(s.peer) !== 'unsupported' && usableSource(s, candidates.find(d => d.id === s.peer))) : undefined;
+  const tools = useWindowTools(source);
   const reconnecting = sessions.find(s => isReconnecting(s, devices.find(d => d.id === s.peer)));
   const sharing = sessions.some(s => s.direction === 'source' && (s.state === 'ready' || isReconnecting(s)));
   useEffect(() => { if (sharing) explainNotifications(); }, [sharing]);
@@ -236,25 +252,13 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     void windowShare.control(sessionId, command).catch(error =>
       toast.danger({ title: tr('操作失败'), description: describe(error) }));
   };
-  const moveActive = (sessionId: string) => {
-    const session = live.get(sessionId);
-    if (!enabled || moving || role !== 'source' || session?.direction !== 'source' || session === reconnecting
-        || !session.display || !session.source_display_key?.trim() || session.state !== 'ready' || !session.workspace?.visible) return;
-    setMoving(true);
-    void windowShare.moveActive(sessionId).then(result => {
-      toast.success({
-        title: result === 'sent' ? tr('窗口已移到扩展屏') : tr('窗口已移回 Mac'),
-        description: result === 'sent' ? tr('下次从这台 Mac 开启扩展屏时，只恢复仍打开且位置未变的窗口。') : undefined,
-      });
-    }).catch(error => {
-      const title = tr('无法移动窗口');
-      const description = describe(error);
-      toast.danger({ title, description: description === title ? undefined : description });
-    }).finally(() => setMoving(false));
-  };
   const stop = (id: string) => {
-    void Promise.all(sessions.filter(s => s.peer === id).map(s => windowShare.stop(s.id)))
-      .catch(error => toast.danger({ title: tr('无法停止扩展屏'), description: describe(error) }));
+    const closing = sessions.filter(s => s.peer === id);
+    if (source?.peer === id) setStopping(source.id);
+    void Promise.all(closing.map(s => windowShare.stop(s.id))).catch(error => {
+      if (source?.peer === id) setStopping(current => current === source.id ? null : current);
+      toast.danger({ title: tr('无法停止扩展屏'), description: describe(error) });
+    });
   };
   const restore = (id: string) => {
     const session = sessions.find(s => s.direction === 'viewer' && s.peer === id && s.state === 'ready');
@@ -263,5 +267,5 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   };
   const active = useMemo(() => new Set(sessions.map(s => s.peer)), [sessions]);
   return { role, status, active, start, stop, restore, control, grants, saving, setAccess, pending, needsRecording, paused, reconnecting,
-    moveActive, moving, live: { localDeviceId, sessions } } as const;
+    ...tools, sourceId: source?.id, live: { localDeviceId, sessions } } as const;
 }

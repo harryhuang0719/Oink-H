@@ -40,7 +40,7 @@ jobs:
         run: |
           cargo test --locked -p oink-routing --lib -- router::crossing_resistance_tests \
             router::dnd::connection_tests router::trigger_tests router::fresh_join_tests::fresh_join_first_drag \
-            router::corner_tests router::target_cursor_sync_tests
+            router::corner_tests router::target_cursor_sync_tests router::mouse_hotkey_tests
       - name: Check Explorer file selection, lazy reads and byte delivery
         shell: bash
         run: |
@@ -58,7 +58,8 @@ jobs:
             pointer_shortcut_command_reaches_hidden_target_over_the_input_wire \
             inbound_replacement_does_not_replace_outbound_and_late_close_is_ignored \
             source_press_discard_cannot_advance_virtual_motion_even_if_readback_times_out \
-            native_controls:: connection_quality:: wake_ member_candidates_merge
+            native_controls:: connection_quality:: wake_ member_candidates_merge \
+            tile_shortcuts_upgrade window_actions_only_claim window_scene_ipc
           cargo test --locked -p oink-input --lib -- jitter:: cursor_reconciliation::
           cargo test --locked -p oink-network --test link_transport simultaneous_dials_and_all_direct_modes_have_complementary_roles
       - name: Check display negotiation, WebRTC receiver, native viewer and input withdrawal

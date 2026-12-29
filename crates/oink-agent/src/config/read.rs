@@ -202,9 +202,8 @@ pub(crate) fn patch_json(raw: &mut Value, before: &Value, after: &Value) {
                 if before.get(key) == Some(value) {
                     continue;
                 }
-                // A chord is one value. Explicit edits are already present in
-                // raw when persist replays this patch; retaining primitive key
-                // names individually would append the replacement key twice.
+                // A chord is one value. Merging individual primitive key names
+                // could append a replaced key to the new chord.
                 if key == "keys" && after.contains_key("action") {
                     raw.insert(key.clone(), value.clone());
                     continue;

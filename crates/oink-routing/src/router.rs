@@ -1036,6 +1036,16 @@ impl Router {
     /// 设置本机的全局快捷键（启动时与设置变化时调用，立即生效）。已经按下的快捷键不受影响：
     /// 它的抬起照常吞掉。
     pub fn set_hotkeys(&mut self, bindings: Vec<HotkeyBinding>) {
+        // Withdrawing a display or changing a chord cancels its pending
+        // placement; the consumed DOWN still owns the matching UP.
+        self.mouse_release_actions.retain(|button, action| {
+            !mouse_hotkeys::placement(action)
+                || self.hotkeys.bindings().iter().any(|old| {
+                    old.action == *action
+                        && Some(old.chord.key) == crate::hotkey::mouse_key(*button)
+                        && bindings.contains(old)
+                })
+        });
         self.hotkeys = Hotkeys::new(bindings);
         self.publish_lock_escape();
     }
@@ -1207,6 +1217,8 @@ impl Router {
     /// 其他设备（session admission），它们把本机当作离线。
     pub fn set_paused(&mut self, paused: bool) {
         if paused {
+            self.mouse_release_actions
+                .retain(|_, action| !mouse_hotkeys::placement(action));
             self.clear_window_share();
             self.local_click_cancel();
         }

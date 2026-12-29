@@ -3,7 +3,10 @@
 //! This mutex belongs solely to the blocking management workers: neither the
 //! owner nor the pointer path acquires it, even to cancel an operation.
 
+mod scenes;
+
 use super::{ApiResult, Node, WindowRect, WindowTransfer, lock, state_error, unavailable};
+use oink_foundation::window_share::{WindowSnap, WindowTile};
 use oink_video::window_tools::{self, Desktop, Screen, Window, WindowKey};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -32,8 +35,10 @@ struct State {
     started: bool,
     finished: bool,
     // A snapshot before any manual drags, amended by explicit sends and
-    // returns. Nothing about other windows is ever persisted.
+    // returns. Only its extension slots enter the automatic one-shot cache.
     homes: Vec<(WindowKey, Home)>,
+    // Never persisted or shared with another display session.
+    undo: Vec<scenes::Undo>,
 }
 
 impl State {
@@ -44,6 +49,21 @@ impl State {
             self.homes.remove(0);
         }
         self.homes.push((key, home));
+    }
+
+    // Record a crossing before AX writes: a failed verification can still
+    // leave the window on the extension. Re-tiling there is not a new send.
+    fn prepare_send(
+        &mut self,
+        desktop: &Desktop,
+        window: Window,
+        origin: Option<Home>,
+    ) -> Result<(), window_tools::Error> {
+        if !desktop.extension.holds(window.frame) {
+            let home = Home::on_mac(desktop, window.frame).ok_or(window_tools::Error::Display)?;
+            self.remember(window.key, origin.unwrap_or(home));
+        }
+        Ok(())
     }
 
     fn destination(&self, desktop: &Desktop, window: Window) -> WindowRect {
@@ -153,15 +173,31 @@ impl Windows {
             }
             Ok(WindowTransfer::Returned)
         } else {
-            let home = Home::on_mac(&desktop, window.frame).ok_or_else(|| failure(window_tools::Error::Display))?;
-            // Save first: AX may have moved the window even if the subsequent
-            // verification timed out or the source lease was revoked.
-            state.remember(window.key, home);
+            state.prepare_send(&desktop, window, None).map_err(failure)?;
             desktop
                 .place(window, desktop.extension.centered(window.frame), true, active)
                 .map_err(failure)?;
             Ok(WindowTransfer::Sent)
         }
+    }
+
+    pub(super) fn snap(&self, rect: WindowRect, tile: WindowTile, active: impl Fn() -> bool) -> ApiResult<WindowSnap> {
+        let mut state = lock(&self.state);
+        if state.finished || !active() {
+            return Err(state_error(window_tools::Error::Cancelled.to_string()));
+        }
+        let failure = |error: window_tools::Error| unavailable(error.to_string());
+        let desktop = Desktop::read(self.display, rect).map_err(failure)?;
+        let window = window_tools::focused().map_err(failure)?;
+        let target = desktop.extension.tile(tile);
+        if !active() {
+            return Err(state_error(window_tools::Error::Cancelled.to_string()));
+        }
+        state.prepare_send(&desktop, window, None).map_err(failure)?;
+        let actual = desktop.arrange(window, target, true, active).map_err(failure)?;
+        Ok(WindowSnap {
+            adjusted: actual != target,
+        })
     }
 
     pub(super) fn restore(&self, rect: WindowRect, active: impl Fn() -> bool) {
@@ -266,6 +302,41 @@ fn valid_scope(scope: &str) -> bool {
     scope.len() == 64 && scope.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn valid_key(key: WindowKey) -> bool {
+    key.number != 0 && key.pid > 0 && key.launched != 0
+}
+
+// Both stores are private, bounded, local files. Only the disposable
+// one-shot cache may treat malformed contents as empty.
+fn read_private(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let owner = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || meta.uid() != owner
+        || meta.nlink() != 1
+        || meta.mode() & 0o077 != 0
+        || meta.len() > limit as u64
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(data))
+}
+
 impl Memory {
     fn for_session(dir: &Path, scope: String, local: bool) -> Option<Self> {
         (local && valid_scope(&scope)).then(|| Self {
@@ -275,26 +346,12 @@ impl Memory {
     }
 
     fn read(&self) -> io::Result<Vec<Workspace>> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        let data = match read_private(&self.path, MAX_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let meta = file.metadata()?;
-        // SAFETY: geteuid has no preconditions.
-        let owner = unsafe { libc::geteuid() };
-        if !meta.is_file() || meta.uid() != owner || meta.mode() & 0o077 != 0 || meta.len() > MAX_BYTES as u64 {
-            return Ok(Vec::new());
-        }
-        let mut data = Vec::with_capacity(meta.len() as usize);
-        file.take(MAX_BYTES as u64 + 1).read_to_end(&mut data)?;
-        if data.len() > MAX_BYTES {
-            return Ok(Vec::new());
-        }
         let Ok(rows) = serde_json::from_slice::<Vec<Workspace>>(&data) else {
             return Ok(Vec::new());
         };
@@ -304,9 +361,7 @@ impl Memory {
                     || rows[..i].iter().any(|other| other.scope == row.scope)
                     || row.slots.len() > MAX_WINDOWS
                     || row.slots.iter().enumerate().any(|(j, slot)| {
-                        slot.key.number == 0
-                            || slot.key.pid <= 0
-                            || slot.key.launched == 0
+                        !valid_key(slot.key)
                             || slot.home.screen == 0
                             || !slot.home.frame.valid()
                             || !slot.home.bounds.valid()
@@ -349,11 +404,11 @@ impl Memory {
 mod tests {
     use super::*;
 
-    fn rect(x: f64, y: f64, width: f64, height: f64) -> WindowRect {
+    pub(super) fn rect(x: f64, y: f64, width: f64, height: f64) -> WindowRect {
         WindowRect { x, y, width, height }
     }
 
-    fn screen(id: u32, bounds: WindowRect) -> Screen {
+    pub(super) fn screen(id: u32, bounds: WindowRect) -> Screen {
         Screen {
             id,
             bounds,
@@ -365,7 +420,7 @@ mod tests {
         }
     }
 
-    fn desktop() -> Desktop {
+    pub(super) fn desktop() -> Desktop {
         Desktop {
             extension: screen(99, rect(-1600., -200., 1600., 1000.)),
             mac: vec![
@@ -490,9 +545,8 @@ mod tests {
             display: 0,
             memory: Some(cache()),
             state: Mutex::new(State {
-                started: false,
                 finished: true,
-                homes: Vec::new(),
+                ..State::default()
             }),
         };
         cache().replace(vec![slot()]).unwrap();
@@ -501,6 +555,11 @@ mod tests {
         assert!(
             windows
                 .toggle(rect, || panic!("retired session queried a new lease"))
+                .is_err()
+        );
+        assert!(
+            windows
+                .snap(rect, WindowTile::Left, || panic!("retired lease"))
                 .is_err()
         );
         windows.finish(rect);

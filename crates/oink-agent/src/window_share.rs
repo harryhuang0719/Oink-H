@@ -205,9 +205,9 @@ enum Command {
         reply: Reply<()>,
     },
     #[cfg(target_os = "macos")]
-    MoveActive {
-        id: String,
-        reply: Reply<WindowTransfer>,
+    LocalWindow {
+        ticket: shuttle::Ticket,
+        job: shuttle::Job,
     },
     Answer {
         id: String,
@@ -282,20 +282,14 @@ impl Handle {
         rx.recv_timeout(Duration::from_secs(30))
             .map_err(|_| unavailable("Window sharing timed out"))?
     }
+    #[cfg(not(target_os = "macos"))]
     pub fn move_active(&self, id: String) -> ApiResult<WindowTransfer> {
         if !valid_session_id(&id) {
             return Err(invalid("Invalid display session"));
         }
-        #[cfg(target_os = "macos")]
-        {
-            self.request(|reply| Command::MoveActive { id, reply })
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Err(ApiError::Unsupported {
-                message: "Moving windows requires a Mac source".into(),
-            })
-        }
+        Err(ApiError::Unsupported {
+            message: "Moving windows requires a Mac source".into(),
+        })
     }
     /// Peers that can show this Mac's extended display.
     pub fn display_peers(&self) -> Vec<DeviceId> {
@@ -1080,7 +1074,7 @@ impl Owner {
                 let _ = reply.send(self.playback(id, sample));
             }
             #[cfg(target_os = "macos")]
-            Command::MoveActive { id, reply } => self.move_active(&id, reply),
+            Command::LocalWindow { ticket, job } => self.local_window(ticket, job),
             Command::Start { peer, dock, reply } => {
                 let result = self.begin(peer, None, dock).await;
                 let started = result.is_ok();

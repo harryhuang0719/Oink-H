@@ -2998,6 +2998,8 @@ mod tests {
         assert!(allows_command("viewer_performance"));
         assert!(!allows_command("window_display_performance"));
         assert!(!allows_command("window_display_playback"));
+        assert!(!allows_command("window_snap_active"));
+        assert!(!allows_command("window_scenes"));
         assert!(!allows_command("api_call"));
         assert!(!allows_command("shell_quit"));
         assert!(!allows_command("shell_uninstall"));

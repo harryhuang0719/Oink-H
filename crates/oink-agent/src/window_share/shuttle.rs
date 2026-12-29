@@ -4,6 +4,88 @@ use super::*;
 use oink_network::link::{LinkId, LinkPath, LinkState};
 use windows::Windows;
 
+/// Capture the visible generation at local admission, not after the queue.
+/// A click must not move the next foreground window after a long stall.
+pub(super) struct Ticket {
+    id: String,
+    generation: (u64, u64),
+    start_by: Instant,
+}
+
+pub(super) enum Job {
+    Move(Reply<WindowTransfer>),
+    Snap(WindowTile, Reply<WindowSnap>),
+    Scenes(WindowSceneAction, Reply<WindowSceneReport>),
+}
+
+impl Job {
+    fn reject(self, error: ApiError) {
+        match self {
+            Self::Move(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Snap(_, reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Scenes(_, reply) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+}
+
+fn checked_scene(mut action: WindowSceneAction) -> ApiResult<WindowSceneAction> {
+    use WindowSceneAction::*;
+    match &action {
+        Update { id } | Rename { id, .. } | Delete { id } | Apply { id } if !valid_session_id(id) => {
+            return Err(invalid("window_scene_missing"));
+        }
+        _ => {}
+    }
+    if let Save { name } | Rename { name, .. } = &mut action {
+        if name.chars().any(char::is_control) || !valid_scene_name(name.trim()) {
+            return Err(invalid("window_scene_name"));
+        }
+        if name.trim().len() != name.len() {
+            *name = name.trim().to_owned();
+        }
+    }
+    Ok(action)
+}
+
+impl Handle {
+    fn window_request<T>(&self, id: String, make: impl FnOnce(Reply<T>) -> Job) -> ApiResult<T> {
+        if !valid_session_id(&id) {
+            return Err(invalid("Invalid display session"));
+        }
+        let generation = lock(&self.snapshot)
+            .window_generation(&id)
+            .ok_or_else(|| state_error("No visible Mac desktop"))?;
+        let ticket = Ticket {
+            id,
+            generation,
+            start_by: Instant::now() + Duration::from_secs(2),
+        };
+        self.request(|reply| Command::LocalWindow {
+            ticket,
+            job: make(reply),
+        })
+    }
+
+    pub fn move_active(&self, id: String) -> ApiResult<WindowTransfer> {
+        self.window_request(id, Job::Move)
+    }
+
+    pub fn snap_active(&self, id: String, tile: WindowTile) -> ApiResult<WindowSnap> {
+        self.window_request(id, |reply| Job::Snap(tile, reply))
+    }
+
+    pub fn scenes(&self, id: String, action: WindowSceneAction) -> ApiResult<WindowSceneReport> {
+        let action = checked_scene(action)?;
+        self.window_request(id, |reply| Job::Scenes(action, reply))
+    }
+}
+
 pub(super) struct LocalWindows {
     tools: Arc<Windows>,
     worker: Option<tokio::task::JoinHandle<()>>,
@@ -47,6 +129,7 @@ struct Lease {
     id: String,
     peer: DeviceId,
     link: LinkId,
+    roster: [u8; 32],
     revision: u64,
     epoch: u64,
     key: String,
@@ -62,10 +145,11 @@ impl Lease {
         };
         published
             && !request::source_paused(&self.node)
+            && !request::peer_paused(&self.node, self.peer)
             && self
                 .node
                 .link_config()
-                .is_ok_and(|g| g.display_member_current(self.peer))
+                .is_ok_and(|g| g.applied().roster_digest == self.roster && g.display_member_current(self.peer))
             && self.node.links().is_ok_and(|links| {
                 links.links().by_peer(self.peer).is_some_and(|link| {
                     link.link == self.link && link.state == LinkState::Ready && link.path == LinkPath::Direct
@@ -89,12 +173,17 @@ impl Owner {
         {
             return None;
         }
+        let roster = self.node.link_config().ok()?.applied().roster_digest;
+        if session.source_scope.as_ref()? != &self.node.display_session_scope(view.peer)? {
+            return None;
+        }
         Some(Lease {
             node: self.node.clone(),
             snapshot: self.handle.snapshot.clone(),
             id: view.id.clone(),
             peer: view.peer,
             link: self.node.links().ok()?.links().by_peer(view.peer)?.link,
+            roster,
             revision: view.geometry.revision,
             epoch: lock(&self.handle.snapshot).window_epoch,
             key: view.source_display_key.clone()?,
@@ -102,9 +191,49 @@ impl Owner {
         })
     }
 
-    pub(super) fn move_active(&mut self, id: &str, reply: Reply<WindowTransfer>) {
-        let Some(lease) = self.window_lease(id) else {
-            let _ = reply.send(Err(state_error("The extended Mac desktop is no longer available")));
+    pub(super) fn local_window(&mut self, ticket: Ticket, job: Job) {
+        if Instant::now() > ticket.start_by
+            || lock(&self.handle.snapshot).window_generation(&ticket.id) != Some(ticket.generation)
+        {
+            job.reject(state_error("The window request expired"));
+            return;
+        }
+        let Some(session) = self.session.as_ref().filter(|s| s.view.id == ticket.id) else {
+            job.reject(state_error("No matching display session"));
+            return;
+        };
+        if session.viewer_initiated && matches!(job, Job::Scenes(..)) {
+            // Do not reveal whether any saved workspaces exist to a remotely
+            // started session. A local snap is still an explicit user action.
+            if let Job::Scenes(WindowSceneAction::List, reply) = job {
+                let _ = reply.send(Ok(WindowSceneReport::default()));
+            } else {
+                job.reject(unavailable("window_scene_local_only"));
+            }
+            return;
+        }
+        let needs_desktop = matches!(
+            job,
+            Job::Scenes(
+                WindowSceneAction::Save { .. }
+                    | WindowSceneAction::Update { .. }
+                    | WindowSceneAction::Apply { .. }
+                    | WindowSceneAction::Undo,
+                _
+            )
+        );
+        if self.resize_deadline.is_some()
+            || session.resizing
+            || session
+                .local_windows
+                .as_ref()
+                .is_some_and(|windows| windows.busy() || (needs_desktop && !windows.restored))
+        {
+            job.reject(unavailable("window_scene_busy"));
+            return;
+        }
+        let Some(lease) = self.window_lease(&ticket.id) else {
+            job.reject(state_error("The extended Mac desktop is no longer available"));
             return;
         };
         let session = self.session.as_mut().expect("live lease");
@@ -112,7 +241,22 @@ impl Owner {
         let tools = Arc::clone(&windows.tools);
         let rect = session.view.geometry.rect;
         windows.worker = Some(tokio::task::spawn_blocking(move || {
-            let _ = reply.send(tools.toggle(rect, || lease.active()));
+            if Instant::now() > ticket.start_by || !lease.active() {
+                job.reject(state_error("The window request expired"));
+                return;
+            }
+            let active = || lease.active();
+            match job {
+                Job::Move(reply) => {
+                    let _ = reply.send(tools.toggle(rect, active));
+                }
+                Job::Snap(tile, reply) => {
+                    let _ = reply.send(tools.snap(rect, tile, active));
+                }
+                Job::Scenes(action, reply) => {
+                    let _ = reply.send(tools.scenes(rect, action, active));
+                }
+            }
         }));
     }
 
@@ -145,6 +289,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn window_scene_commands_require_exact_ids_and_valid_user_labels_before_admission() {
+        use WindowSceneAction::*;
+        let id = "5".repeat(32);
+        assert_eq!(
+            checked_scene(Save {
+                name: "  研究  ".into()
+            })
+            .unwrap(),
+            Save { name: "研究".into() }
+        );
+        assert_eq!(
+            checked_scene(Rename {
+                id: id.clone(),
+                name: " Meeting ".into()
+            })
+            .unwrap(),
+            Rename {
+                id,
+                name: "Meeting".into()
+            }
+        );
+        for action in [
+            Save {
+                name: "\tResearch".into(),
+            },
+            Save { name: " ".into() },
+            Save {
+                name: "a\u{202e}b".into(),
+            },
+            Apply { id: "../state".into() },
+            Delete { id: "A".repeat(32) },
+            Rename {
+                id: "7".repeat(31),
+                name: "hi".into(),
+            },
+            Update { id: "".into() },
+        ] {
+            assert!(matches!(checked_scene(action), Err(ApiError::InvalidArgument { .. })));
+        }
+    }
+
+    #[test]
     fn local_move_loses_authority_on_hide_resize_scope_change_or_stop() {
         let peer = DeviceId([4; 32]);
         let key = "7330608A-B103-4CCA-B6F9-47E5F9F153BC";
@@ -161,19 +347,22 @@ mod tests {
         assert!(allowed(&snapshot));
         assert!(!snapshot.window_authorized(&view.id, DeviceId([3; 32]), 1, key));
         assert!(!snapshot.window_authorized(&view.id, peer, 1, "external"));
-        let queued = snapshot.window_epoch;
+        let queued = snapshot.window_generation(&view.id).unwrap();
         view.workspace.as_mut().unwrap().visible = false;
         snapshot.publish(&view, false);
         assert!(!allowed(&snapshot));
         view.workspace.as_mut().unwrap().visible = true;
         snapshot.publish(&view, false);
         assert_ne!(
-            queued, snapshot.window_epoch,
+            Some(queued),
+            snapshot.window_generation(&view.id),
             "an older job stays revoked on fast return"
         );
         assert!(allowed(&snapshot));
+        let before_resize = snapshot.window_generation(&view.id).unwrap();
         view.geometry.revision = 2;
         snapshot.publish(&view, false);
+        assert_ne!(snapshot.window_generation(&view.id), Some(before_resize));
         assert!(!allowed(&snapshot));
         view.direction = WindowDirection::Viewer;
         snapshot.publish(&view, false);
@@ -182,5 +371,6 @@ mod tests {
         snapshot.publish(&view, false);
         assert!(snapshot.stop(&view.id).unwrap());
         assert!(!snapshot.window_authorized(&view.id, peer, 2, key));
+        assert!(snapshot.window_generation(&view.id).is_none());
     }
 }

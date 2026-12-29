@@ -166,9 +166,21 @@ impl Snapshot {
         self.request_revoked
     }
 
+    /// A request waiting behind other owner work may not attach to a newer
+    /// coordinate space, even when the session ID is retained during rejoin.
+    #[cfg(target_os = "macos")]
+    pub(super) fn window_generation(&self, id: &str) -> Option<(u64, u64)> {
+        let view = self.latest.as_ref()?;
+        let key = view.source_display_key.as_deref()?;
+        self.window_authorized(id, view.peer, view.geometry.revision, key)
+            .then_some((self.window_epoch, view.geometry.revision))
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn window_authorized(&self, id: &str, peer: DeviceId, revision: u64, key: &str) -> bool {
         !self.revoked
+            && !self.transport_blocked
+            && valid_source_display_key(key)
             && self.latest.as_ref().is_some_and(|view| {
                 view.id == id
                     && view.peer == peer

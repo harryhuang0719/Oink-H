@@ -1,5 +1,17 @@
 use super::*;
 
+// macOS refuses AX placement while a physical button is down. Carry the
+// exact session target to the matching UP, never a freshly resolved target.
+pub(super) fn placement(action: &str) -> bool {
+    matches!(
+        action.split_once(':'),
+        Some((
+            "move_active_window" | "snap_window_left" | "snap_window_right" | "snap_window_fill",
+            _
+        ))
+    )
+}
+
 impl Router {
     /// A short UI lease prevents a disconnected recorder from intercepting future
     /// clicks forever. Cancellation is scoped so an old recorder cannot stop a new one.
@@ -27,7 +39,7 @@ impl Router {
                 if let Some(action) = self.mouse_release_actions.remove(&button) {
                     if action == "pause_all" {
                         self.trigger_emergency();
-                    } else {
+                    } else if !placement(&action) || (event.physical && !self.paused && !self.fully_paused) {
                         self.out.push(Output::Status(StatusEvent::Hotkey { action }));
                     }
                 }
@@ -80,6 +92,9 @@ impl Router {
                     .map(|b| b.action.as_str())
             })?
             .to_owned();
+        if placement(&action) && (!event.physical || self.paused) {
+            return None;
+        }
         if action == "lock_remote_windows" && self.windows_lock_target().is_none() {
             return None;
         }
@@ -88,7 +103,7 @@ impl Router {
         if action == "lock_escape" {
             self.lock_escape_keys.insert(code);
             self.publish_lock_escape();
-        } else if action == "pause_all" || action == "toggle_sharing" {
+        } else if action == "pause_all" || action == "toggle_sharing" || placement(&action) {
             // Pause withdraws every native tap/hook. Dispatch only after consuming
             // this UP, otherwise native browser navigation can see an orphan UP.
             // Physical Escape emergency handling still withdraws immediately.

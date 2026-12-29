@@ -306,7 +306,15 @@ mod tests {
             })
             .is_err()
         );
-        assert!(serde_json::from_value::<Action>(serde_json::json!({"kind":"window_move_active","id":id})).is_err());
+        for kind in ["window_move_active", "window_snap_active", "window_scenes"] {
+            assert!(serde_json::from_value::<Action>(serde_json::json!({"kind":kind,"id":id})).is_err());
+        }
+        for command in [
+            serde_json::json!({"kind":"snap","tile":"left"}),
+            serde_json::json!({"kind":"apply","id":id}),
+        ] {
+            assert!(serde_json::from_value::<DisplayCommand>(command).is_err());
+        }
     }
 
     #[test]

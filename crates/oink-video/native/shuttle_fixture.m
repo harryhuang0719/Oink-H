@@ -1,5 +1,5 @@
-// Built only for the test-support example. The child owns a single empty
-// window. Its parent must pin the child's PID before any AX request.
+// Only the test-support example uses this one disposable blank window.
+// The parent pins the child's PID before making any AX request.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #include <stdio.h>
@@ -33,7 +33,9 @@ int oink_shuttle_fixture_run(void) {
         // screen. Put the test subject on the physical primary explicitly.
         NSScreen *primary = NSScreen.screens.firstObject;
         if (!primary) return 1;
-        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(160, 240, 480, 280)
+        NSRect area = primary.visibleFrame;
+        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(
+            NSMinX(area) + 32, NSMinY(area) + 32, MIN(480, area.size.width - 64), MIN(280, area.size.height - 96))
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable |
                       NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskClosable
             backing:NSBackingStoreBuffered defer:NO screen:primary];
@@ -69,7 +71,7 @@ int oink_shuttle_fixture_run(void) {
             (void)getchar(); // Parent closes the pipe on success or error.
             dispatch_async(dispatch_get_main_queue(), ^{ [app terminate:nil]; });
         });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             [app terminate:nil];
         });
         [app run];

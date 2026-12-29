@@ -1,7 +1,7 @@
 import { call } from '../api/client';
 import { transport } from '../api/transport';
 import type { PresentedRate } from './presented';
-import type { DisplayCommand, DisplayPerformance, NativeStatus, ViewerBounds, ViewerTransport, WindowSession, WindowTransfer } from './types';
+import type { DisplayCommand, DisplayPerformance, NativeStatus, ViewerBounds, ViewerTransport, WindowSceneAction, WindowSceneReport, WindowSession, WindowTile, WindowTransfer } from './types';
 
 export interface DisplayAccess { peer: string; scope: string; allowed: boolean }
 export interface ResolutionRequest {
@@ -26,6 +26,8 @@ export const windowShare = {
     call<null>('window_display_control', { session_id: sessionId, command }),
   performance: (sessionId: string) => call<DisplayPerformance>('window_display_performance', { session_id: sessionId }),
   moveActive: (sessionId: string) => call<WindowTransfer>('window_move_active', { session_id: sessionId }),
+  snapActive: (sessionId: string, tile: WindowTile) => call<{ adjusted: boolean }>('window_snap_active', { session_id: sessionId, tile }),
+  scenes: (sessionId: string, action: WindowSceneAction) => call<WindowSceneReport>('window_scenes', { session_id: sessionId, action }),
   sessions: () => call<WindowSession[]>('window_share_sessions'),
   stop: (sessionId: string) => call<null>('window_share_stop', { session_id: sessionId }),
 };

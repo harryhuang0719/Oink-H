@@ -126,6 +126,62 @@ fn mouse_hotkeys_do_not_take_unmatched_or_already_delivered_releases() {
 }
 
 #[test]
+fn window_placement_fires_on_release_once_and_cannot_follow_a_replaced_or_paused_session() {
+    for (name, key, b) in [
+        ("move_active_window", "Mouse3", MouseButton::Middle),
+        ("snap_window_left", "Mouse4", MouseButton::Back),
+        ("snap_window_right", "Mouse5", MouseButton::Forward),
+        ("snap_window_fill", "Mouse4", MouseButton::Back),
+    ] {
+        let binding = HotkeyBinding {
+            chord: crate::Chord::parse(&[key]).unwrap(),
+            action: format!("{name}:{}", "a".repeat(32)),
+        };
+        let mut r = router(false);
+        for change in ["unchanged", "replaced", "withdrawn", "paused"] {
+            r.set_hotkeys(vec![binding.clone()]);
+            r.drain_outputs();
+            assert_eq!(button(&mut r, b, true), Disposition::Swallow);
+            assert!(
+                !r.drain_outputs()
+                    .iter()
+                    .any(|o| matches!(o, Output::Status(StatusEvent::Hotkey { .. })))
+            );
+            match change {
+                "replaced" => r.set_hotkeys(vec![HotkeyBinding {
+                    chord: binding.chord,
+                    action: format!("{name}:{}", "b".repeat(32)),
+                }]),
+                "withdrawn" => {
+                    r.set_hotkeys(Vec::new());
+                    r.set_hotkeys(vec![binding.clone()]);
+                }
+                "paused" => {
+                    r.set_paused(true);
+                    r.set_paused(false);
+                }
+                _ => r.set_hotkeys(vec![binding.clone()]),
+            }
+            assert_eq!(button(&mut r, b, false), Disposition::Swallow);
+            let actions: Vec<_> = r
+                .drain_outputs()
+                .into_iter()
+                .filter_map(|o| match o {
+                    Output::Status(StatusEvent::Hotkey { action }) => Some(action),
+                    _ => None,
+                })
+                .collect();
+            if change == "unchanged" {
+                assert_eq!(actions, std::slice::from_ref(&binding.action));
+            } else {
+                assert!(actions.is_empty(), "{change}");
+            }
+            assert_eq!(button(&mut r, b, false), Disposition::Pass);
+        }
+    }
+}
+
+#[test]
 fn mouse_pause_actions_wait_for_consumed_release_but_escape_remains_immediate() {
     for action in ["toggle_sharing", "pause_all"] {
         let mut r = router(false);

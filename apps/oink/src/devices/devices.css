@@ -63,6 +63,24 @@
   flex: 1 1 auto; justify-content: center; color: var(--ok-text); background: var(--ok-well);
 }
 .dev__display > .dev__move-window:disabled { cursor: progress; }
+.dev__tiles {
+  flex: 0 0 100%; min-width: 0; display: flex; pointer-events: auto; cursor: default;
+  border-radius: calc(7px * var(--ok-rk)); background: var(--ok-well);
+}
+.dev__tiles button {
+  display: flex; flex: 1 1 auto; min-width: 0; min-height: 29px; padding: 4px; gap: 4px;
+  align-items: center; justify-content: center; position: relative; border: 0; border-radius: inherit;
+  font: 550 12px/1.35 var(--ok-font); color: var(--ok-text); background: none; cursor: pointer;
+  overflow-wrap: anywhere; transition: background-color var(--ok-dur-2) var(--ok-ease-out);
+}
+.dev__tiles button + button::before {
+  content: ''; position: absolute; inset: 6px auto 6px 0; width: 1px; background: var(--ok-line-2);
+}
+.dev__tiles svg { flex: none; }
+.dev__tiles:lang(pt) button { flex-direction: column; gap: 2px; }
+.dev__tiles button:not(:disabled):hover { color: var(--ok-accent-text); background: var(--ok-accent-soft); }
+.dev__tiles button:not(:disabled):active { background: color-mix(in srgb, currentColor 15%, transparent); }
+.dev__tiles button:disabled { color: var(--ok-text-2); cursor: progress; }
 .dev__resolution {
   box-sizing: border-box; width: 100%; min-width: 0; min-height: 28px; padding: 3px 5px;
   font: 500 11.5px/1.35 var(--ok-font); font-variant-numeric: tabular-nums;

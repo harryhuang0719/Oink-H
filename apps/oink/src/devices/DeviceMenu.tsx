@@ -13,6 +13,7 @@ import type { ShareKind, ShareValue } from './data';
 import type { IncomingRequest, Peer } from '../pairing/data';
 import { displayAction, resolutionOptions, type DisplayControls } from '../window-share/extendScreen';
 import type { ViewerTransport } from '../window-share/types';
+import { WindowMenuItems } from '../window-share/WindowTiles';
 type Ctx = {
     kind: 'device' | 'screen' | 'request' | 'nearby';
     id: string;
@@ -207,7 +208,7 @@ export function SideContextMenu({ devices, screens = [], onHideScreen, onScreens
             ? display.grants.find(row => row.peer === d.id && (row.allowed || (!ro && display.status.get(d.id) === 'supported'))) : undefined;
         const displayItems = <>
           {action?.switchDesktop && <MenuItem icon={glyph('screen')} onSelect={action.switchDesktop.run}>{action.switchDesktop.label}</MenuItem>}
-          {action?.move && <MenuItem icon={glyph('screen')} disabled={action.move.disabled} onSelect={action.move.run}>{action.move.label}</MenuItem>}
+          {action?.move && <WindowMenuItems move={action.move}/>}
           {action?.resolution && <MenuSub icon={glyph('screen')} label={tr('传输分辨率')}>
             <MenuRadioGroup aria-label={tr('传输分辨率')} value={action.resolution.value}
               onChange={value => action.resolution?.change(value as ViewerTransport)}>

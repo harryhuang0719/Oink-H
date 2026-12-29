@@ -53,7 +53,8 @@ int32_t oink_shuttle_screens(uint32_t display, OinkRect expected, ShuttleScreen 
                 size_t i = id == display ? 0 : result.n++;
                 result.items[i] = (ShuttleScreen){ id, shuttle_frame(bounds), shuttle_frame(visible) };
             }
-        }) || !result.items[0].id || result.n < 2 || result.n > capacity) return ShuttleDisplay;
+        }) || result.items[0].id != display || result.n < 2 || result.n > capacity
+            || !CGRectEqualToRect(shuttle_rect(result.items[0].bounds), shuttle_rect(expected))) return ShuttleDisplay;
         memcpy(out, result.items, result.n * sizeof(*out));
         return (int32_t)result.n;
     }
@@ -112,24 +113,25 @@ size_t oink_shuttle_scan(OinkRect display, bool onDisplay, ShuttleWindow *out, s
 static BOOL shuttle_ordinary(AXUIElementRef window);
 static AXUIElementRef shuttle_copy_window(ShuttleKey key, CFAbsoluteTime deadline);
 
-int32_t oink_shuttle_focus(int32_t allowedPID, ShuttleWindow *out) {
+static int32_t shuttle_focus(int32_t allowedPID, BOOL allowPanel, ShuttleWindow *out) {
     @autoreleasepool {
         OinkGetWindow getWindow = window_id_function();
         if ([NSThread isMainThread] || !getWindow) return ShuttleUnsupported;
         if (!AXIsProcessTrusted()) return ShuttlePermission;
         NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-        if (!front || (allowedPID && front.processIdentifier != allowedPID)) return ShuttleUnavailable;
+        if (!front) return ShuttleUnavailable;
         if (shuttle_own(front)) {
             // Invoking the Operate menu can make the Oink panel key. The
             // frontmost ordinary app behind it is the recent candidate. Never
             // fall through to a background window when a different app is key.
-            if (allowedPID) return ShuttleUnavailable;
+            if (!allowPanel) return ShuttleUnavailable;
             CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.3;
             pid_t recent = 0;
             for (NSDictionary *record in shuttle_records()) {
                 if (CFAbsoluteTimeGetCurrent() >= deadline) break;
                 if (!shuttle_record(record, out)) continue;
                 if (!recent) recent = out->key.pid;
+                if (allowedPID && recent != allowedPID) return ShuttleUnavailable;
                 if (recent != out->key.pid) continue;
                 AXUIElementRef window = shuttle_copy_window(out->key, deadline);
                 if (!window) continue;
@@ -142,22 +144,32 @@ int32_t oink_shuttle_focus(int32_t allowedPID, ShuttleWindow *out) {
             return recent ? ShuttleUnsupported : ShuttleUnavailable;
         }
         pid_t pid = front.processIdentifier;
-        if (pid <= 0 || front.activationPolicy != NSApplicationActivationPolicyRegular) return ShuttleUnavailable;
+        if (pid <= 0 || (allowedPID && pid != allowedPID)
+            || front.activationPolicy != NSApplicationActivationPolicyRegular) return ShuttleUnavailable;
         AXUIElementRef app = AXUIElementCreateApplication(pid);
-        AXUIElementSetMessagingTimeout(app, ShuttleTimeout);
+        if (AXUIElementSetMessagingTimeout(app, ShuttleTimeout) != kAXErrorSuccess) {
+            CFRelease(app);
+            return ShuttleUnavailable;
+        }
         CFTypeRef value = NULL;
         AXError status = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &value);
         CGWindowID number = 0;
         if (status == kAXErrorSuccess && value && CFGetTypeID(value) == AXUIElementGetTypeID()) {
             AXUIElementRef window = (AXUIElementRef)value;
-            AXUIElementSetMessagingTimeout(window, ShuttleTimeout);
-            if (getWindow(window, &number) != kAXErrorSuccess) number = 0;
+            pid_t owner = 0;
+            if (AXUIElementSetMessagingTimeout(window, ShuttleTimeout) != kAXErrorSuccess
+                || AXUIElementGetPid(window, &owner) != kAXErrorSuccess || owner != pid
+                || getWindow(window, &number) != kAXErrorSuccess) number = 0;
         }
         if (value) CFRelease(value);
         CFRelease(app);
         if (!number || !shuttle_record(window_record(number), out) || out->key.pid != pid) return ShuttleUnavailable;
         return 0;
     }
+}
+
+int32_t oink_shuttle_focus(int32_t allowedPID, ShuttleWindow *out) {
+    return shuttle_focus(allowedPID, !allowedPID, out);
 }
 
 static BOOL shuttle_clear(AXUIElementRef window, CFStringRef name, BOOL optional) {
@@ -178,21 +190,26 @@ static BOOL shuttle_ordinary(AXUIElementRef window) {
         && shuttle_clear(window, CFSTR("AXFullScreen"), YES) && shuttle_clear(window, kAXModalAttribute, YES);
 }
 
+static BOOL shuttle_bound(AXUIElementRef window, ShuttleKey key) {
+    pid_t pid = 0;
+    CGWindowID number = 0;
+    OinkGetWindow getWindow = window_id_function();
+    return getWindow && AXUIElementGetPid(window, &pid) == kAXErrorSuccess && pid == key.pid
+        && getWindow(window, &number) == kAXErrorSuccess && number == key.number;
+}
+
 // No title or geometry fallback if the exact AX/CG binding disappeared.
 static AXUIElementRef shuttle_copy_window(ShuttleKey key, CFAbsoluteTime deadline) {
-    OinkGetWindow getWindow = window_id_function();
-    if (!getWindow) return NULL;
     AXUIElementRef app = AXUIElementCreateApplication(key.pid);
-    AXUIElementSetMessagingTimeout(app, ShuttleTimeout);
-    CFArrayRef windows = copy_ax_windows(app);
+    CFArrayRef windows = AXUIElementSetMessagingTimeout(app, ShuttleTimeout) == kAXErrorSuccess
+        ? copy_ax_windows(app) : NULL;
     CFRelease(app);
     AXUIElementRef match = NULL;
     for (id candidate in (__bridge NSArray *)windows) {
         if (CFAbsoluteTimeGetCurrent() >= deadline) break;
+        if (CFGetTypeID((__bridge CFTypeRef)candidate) != AXUIElementGetTypeID()) continue;
         AXUIElementRef window = (__bridge AXUIElementRef)candidate;
-        AXUIElementSetMessagingTimeout(window, ShuttleTimeout);
-        CGWindowID number = 0;
-        if (getWindow(window, &number) == kAXErrorSuccess && number == key.number) {
+        if (AXUIElementSetMessagingTimeout(window, ShuttleTimeout) == kAXErrorSuccess && shuttle_bound(window, key)) {
             match = (AXUIElementRef)CFRetain(window);
             break;
         }
@@ -201,86 +218,194 @@ static AXUIElementRef shuttle_copy_window(ShuttleKey key, CFAbsoluteTime deadlin
     return match;
 }
 
-static BOOL shuttle_current(ShuttleKey key, CGRect frame) {
+static BOOL shuttle_current(ShuttleKey key, const CGRect *frame) {
     ShuttleWindow live;
     return shuttle_record(window_record(key.number), &live) && shuttle_same(key, live.key)
-        && CGRectEqualToRect(frame, shuttle_rect(live.frame));
+        && (!frame || CGRectEqualToRect(*frame, shuttle_rect(live.frame)));
 }
 
-// Verify BOTH displays after the potentially slow AX reads. A stale source
-// rectangle cannot turn a physical display or another slot into a target.
-static BOOL shuttle_arranged(const ShuttleMove *move) {
-    BOOL sending = move->to.id == move->display;
-    ShuttleScreen extension = sending ? move->to : move->from;
-    ShuttleScreen physical = sending ? move->from : move->to;
-    if (extension.id != move->display || physical.id == extension.id) return NO;
+static BOOL shuttle_screen_equal(ShuttleScreen a, ShuttleScreen b) {
+    return a.id == b.id && CGRectEqualToRect(shuttle_rect(a.bounds), shuttle_rect(b.bounds))
+        && CGRectEqualToRect(shuttle_rect(a.visible), shuttle_rect(b.visible));
+}
+
+// Even a Mac-to-Mac scene placement depends on the original, exclusive
+// extension. Check all three snapshots against one fresh AppKit layout.
+static BOOL shuttle_arranged(ShuttleScreen extension, ShuttleScreen from, ShuttleScreen to) {
     ShuttleScreen screens[32];
-    int32_t n = oink_shuttle_screens(move->display, extension.bounds, screens, 32);
-    for (int32_t i = 1; i < n; i++) {
-        if (screens[i].id == physical.id && CGRectEqualToRect(shuttle_rect(screens[i].bounds), shuttle_rect(physical.bounds))) return YES;
+    int32_t n = oink_shuttle_screens(extension.id, extension.bounds, screens, 32);
+    if (n < 2 || !shuttle_screen_equal(extension, screens[0])) return NO;
+    BOOL source = NO, destination = NO;
+    for (int32_t i = 0; i < n; i++) {
+        if (shuttle_screen_equal(from, screens[i])) source = YES;
+        if (shuttle_screen_equal(to, screens[i])) destination = YES;
     }
-    return NO;
+    return source && destination;
 }
 
-static int32_t shuttle_apply(const ShuttleMove *move, AXUIElementRef window, ShuttleActive active,
-                             const void *context, CFAbsoluteTime deadline, OinkRect *actual) {
-    CGRect before = CGRectZero, target = shuttle_rect(move->target);
-    if (!valid_rect(target) || !oink_vdisplay_window_on(move->target, move->to.bounds)
-        || !oink_vdisplay_window_on(move->window.frame, move->from.bounds)) return ShuttleDisplay;
-    if (!shuttle_ordinary(window) || !ax_movable_frame(window, &before)) return ShuttleUnsupported;
-    if (!CGRectEqualToRect(before, shuttle_rect(move->window.frame))) return ShuttleUnavailable;
-    if (!shuttle_arranged(move)) return ShuttleDisplay;
+static int32_t shuttle_open(ShuttleWindow subject, CFAbsoluteTime deadline, AXUIElementRef *out) {
+    if ([NSThread isMainThread] || !window_id_function()) return ShuttleUnsupported;
+    if (!AXIsProcessTrusted()) return ShuttlePermission;
+    CGRect frame = shuttle_rect(subject.frame);
+    if (NSEvent.pressedMouseButtons || !shuttle_current(subject.key, &frame)) return ShuttleUnavailable;
+    *out = shuttle_copy_window(subject.key, deadline);
+    return *out ? 0 : ShuttleUnavailable;
+}
+
+// Read only. An eligibility result is never a capability to move this window.
+int32_t oink_shuttle_eligible(ShuttleWindow subject, ShuttleScreen from, ShuttleScreen extension) {
+    @autoreleasepool {
+        if (!oink_vdisplay_window_on(subject.frame, from.bounds)) return ShuttleDisplay;
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.3;
+        AXUIElementRef window = NULL;
+        int32_t status = shuttle_open(subject, deadline, &window);
+        if (status) return status;
+        CGRect frame = CGRectZero;
+        BOOL movable = CFAbsoluteTimeGetCurrent() < deadline && shuttle_ordinary(window)
+            && CFAbsoluteTimeGetCurrent() < deadline && ax_movable_frame(window, &frame);
+        CFRelease(window);
+        if (!movable) return ShuttleUnsupported;
+        if (!CGRectEqualToRect(frame, shuttle_rect(subject.frame)) || CFAbsoluteTimeGetCurrent() >= deadline)
+            return ShuttleUnavailable;
+        if (!shuttle_arranged(extension, from, from)) return ShuttleDisplay;
+        if (!shuttle_current(subject.key, &frame) || NSEvent.pressedMouseButtons || CFAbsoluteTimeGetCurrent() >= deadline)
+            return ShuttleUnavailable;
+        return 0;
+    }
+}
+
+typedef struct {
+    const ShuttleMove *move;
+    ShuttleScreen extension;
+    AXUIElementRef window;
+    ShuttleActive active;
+    const void *context;
+    CFAbsoluteTime deadline;
+    bool arrange;
+} ShuttleJob;
+
+// Synchronous worker only. While a move is in flight the CG frame may lag
+// AX; both must agree exactly before the first write and at settlement.
+static int32_t shuttle_ready(const ShuttleJob *job, BOOL exact, CGRect *frame) {
+    const ShuttleMove *move = job->move;
+    if (!job->active(job->context) || NSEvent.pressedMouseButtons) return ShuttleCancelled;
+    if (CFAbsoluteTimeGetCurrent() >= job->deadline) return ShuttleFailed;
+    if (!shuttle_bound(job->window, move->window.key)) return ShuttleUnavailable;
+    if (!shuttle_ordinary(job->window) || !ax_movable_frame(job->window, frame)) return ShuttleUnsupported;
     if (move->focused) {
         ShuttleWindow focused;
-        if (oink_shuttle_focus(0, &focused) != 0 || !shuttle_same(move->window.key, focused.key)) return ShuttleUnavailable;
+        if (shuttle_focus(move->window.key.pid, YES, &focused) != 0
+            || !shuttle_same(move->window.key, focused.key)) return ShuttleUnavailable;
     }
-    if (!shuttle_current(move->window.key, before) || CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft)) return ShuttleUnavailable;
-    if (CFAbsoluteTimeGetCurrent() >= deadline) return ShuttleFailed;
-    if (!active(context)) return ShuttleCancelled;
-    // Move before resizing, since applications clamp against the screen they
-    // currently occupy. Recheck the lease between synchronous AX writes.
-    if (ax_set_point(window, target.origin) != kAXErrorSuccess) return ShuttleFailed;
-    if (!CGSizeEqualToSize(before.size, target.size)) {
-        if (CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft) || !active(context)) return ShuttleCancelled;
-        AXError resized = ax_set_size(window, target.size);
-        if (resized == kAXErrorSuccess) {
-            if (CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft) || !active(context)) return ShuttleCancelled;
-            (void)ax_set_point(window, target.origin);
+    if (!shuttle_arranged(job->extension, move->from, move->to)) return ShuttleDisplay;
+    if (!shuttle_current(move->window.key, exact ? frame : NULL)) return ShuttleUnavailable;
+    if (CFAbsoluteTimeGetCurrent() >= job->deadline) return ShuttleFailed;
+    if (NSEvent.pressedMouseButtons || !job->active(job->context)) return ShuttleCancelled;
+    return 0;
+}
+
+// Don't position a wide window halfway onto an adjacent display while
+// shrinking it, or leave a minimum-width app hanging over the right edge.
+// A transfer, unlike an arrangement, preserves a partially off-screen home.
+static CGPoint shuttle_origin(const ShuttleJob *job, CGSize size) {
+    CGRect frame = shuttle_rect(job->move->target);
+    if (!job->arrange) return frame.origin;
+    frame.size = size;
+    OinkRect area = job->move->to.visible;
+    return shuttle_rect(oink_vdisplay_return_frame(shuttle_frame(frame), area, area)).origin;
+}
+
+static int32_t shuttle_apply(const ShuttleJob *job, OinkRect *actual) {
+    const ShuttleMove *move = job->move;
+    CGRect frame = CGRectZero, target = shuttle_rect(move->target);
+    int32_t status = shuttle_ready(job, YES, &frame);
+    if (status) return status;
+    if (!CGRectEqualToRect(frame, shuttle_rect(move->window.frame))) return ShuttleUnavailable;
+    BOOL resizing = !CGSizeEqualToSize(frame.size, target.size);
+    CGPoint origin = shuttle_origin(job, frame.size);
+    if (!CGPointEqualToPoint(frame.origin, origin)) {
+        if (ax_set_point(job->window, origin) != kAXErrorSuccess) return ShuttleFailed;
+        if (resizing) {
+            status = shuttle_ready(job, NO, &frame);
+            if (status) return status;
         }
     }
-    // Some apps round or clamp an accepted size. Only publish the actual
-    // resting frame after AX and WindowServer agree on two successive reads.
+    if (resizing) {
+        // Moving to a smaller screen may itself have changed the size.
+        if (!CGSizeEqualToSize(frame.size, target.size)) {
+            AXError resized = ax_set_size(job->window, target.size);
+            if (job->arrange && resized != kAXErrorSuccess && resized != kAXErrorAttributeUnsupported)
+                return ShuttleFailed;
+            status = shuttle_ready(job, NO, &frame);
+            if (status) return status;
+        }
+        origin = shuttle_origin(job, frame.size);
+        if (!CGPointEqualToPoint(frame.origin, origin) && ax_set_point(job->window, origin) != kAXErrorSuccess)
+            return ShuttleFailed;
+    }
+
+    BOOL mayReanchor = job->arrange && resizing;
     CGRect previous = CGRectNull;
-    for (int i = 0; i < 10 && CFAbsoluteTimeGetCurrent() < deadline; i++) {
+    for (int i = 0; i < 10 && CFAbsoluteTimeGetCurrent() < job->deadline; i++) {
         [NSThread sleepForTimeInterval:0.02];
-        if (CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft) || !active(context)) return ShuttleCancelled;
-        CGRect frame = CGRectZero;
-        if (!ax_rect(window, &frame)) return ShuttleFailed;
-        if (!oink_vdisplay_window_on(shuttle_frame(frame), move->to.bounds) || !shuttle_current(move->window.key, frame)) {
+        if (NSEvent.pressedMouseButtons || !job->active(job->context)) return ShuttleCancelled;
+        if (!ax_rect(job->window, &frame)) return ShuttleFailed;
+        if (!oink_vdisplay_window_on(shuttle_frame(frame), move->to.bounds) || !shuttle_current(move->window.key, &frame)) {
             previous = CGRectNull;
             continue;
         }
         if (CGRectEqualToRect(previous, frame)) {
-            if (!shuttle_arranged(move)) return ShuttleDisplay;
-            *actual = shuttle_frame(frame);
-            return 0;
+            status = shuttle_ready(job, YES, &frame);
+            if (status) return status;
+            if (CGRectEqualToRect(previous, frame)) {
+                // An asynchronous resize may have settled after the last AX
+                // write, e.g. fill -> right. Only correct our own old origin,
+                // once, when the measured size now requires a different one.
+                if (mayReanchor && CGPointEqualToPoint(frame.origin, origin)) {
+                    CGPoint fitted = shuttle_origin(job, frame.size);
+                    if (!CGPointEqualToPoint(fitted, origin)) {
+                        if (ax_set_point(job->window, fitted) != kAXErrorSuccess) return ShuttleFailed;
+                        mayReanchor = NO;
+                        previous = CGRectNull;
+                        continue;
+                    }
+                }
+                *actual = shuttle_frame(frame);
+                return 0;
+            }
+            previous = CGRectNull;
+            continue;
         }
         previous = frame;
     }
     return ShuttleFailed;
 }
 
-int32_t oink_shuttle_place(const ShuttleMove *move, ShuttleActive active, const void *context, OinkRect *actual) {
+static int32_t shuttle_move(const ShuttleMove *move, ShuttleScreen extension, bool arrange,
+                            ShuttleActive active, const void *context, OinkRect *actual) {
     @autoreleasepool {
-        if ([NSThread isMainThread] || !window_id_function()) return ShuttleUnsupported;
-        if (!AXIsProcessTrusted()) return ShuttlePermission;
         if (!active(context)) return ShuttleCancelled;
-        if (!shuttle_current(move->window.key, shuttle_rect(move->window.frame))) return ShuttleUnavailable;
-        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.8;
-        AXUIElementRef window = shuttle_copy_window(move->window.key, deadline);
-        if (!window) return ShuttleUnavailable;
-        int32_t result = shuttle_apply(move, window, active, context, deadline, actual);
-        CFRelease(window);
-        return result;
+        if (extension.id != move->display || !valid_rect(shuttle_rect(move->target))
+            || !oink_vdisplay_window_on(move->target, move->to.bounds)
+            || !oink_vdisplay_window_on(move->window.frame, move->from.bounds)) return ShuttleDisplay;
+        ShuttleJob job = { move, extension, NULL, active, context, CFAbsoluteTimeGetCurrent() + 0.8, arrange };
+        int32_t status = shuttle_open(move->window, job.deadline, &job.window);
+        if (status) return status;
+        status = shuttle_apply(&job, actual);
+        CFRelease(job.window);
+        return status;
     }
+}
+
+int32_t oink_shuttle_place(const ShuttleMove *move, ShuttleActive active, const void *context, OinkRect *actual) {
+    BOOL sending = move->to.id == move->display;
+    if (sending == (move->from.id == move->display)) return ShuttleDisplay;
+    return shuttle_move(move, sending ? move->to : move->from, false, active, context, actual);
+}
+
+int32_t oink_shuttle_arrange(const ShuttleMove *move, ShuttleScreen extension, ShuttleActive active,
+                              const void *context, OinkRect *actual) {
+    if ((move->focused && move->to.id != extension.id)
+        || !CGRectContainsRect(shuttle_rect(move->to.visible), shuttle_rect(move->target))) return ShuttleDisplay;
+    return shuttle_move(move, extension, true, active, context, actual);
 }

@@ -2,9 +2,13 @@
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-use crate::{api::EventFrequency, config::UiLanguage, device_cards::*};
+use crate::{
+    api::{EventFrequency, HotkeyAction},
+    config::UiLanguage,
+    device_cards::*,
+};
 use oink_foundation::window_share::{
-    DisplayCommand, WindowDirection, WindowSession, WindowState, valid_session_id, valid_source_display_key,
+    DisplayCommand, WindowDirection, WindowSession, WindowState, WindowTile, valid_session_id, valid_source_display_key,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +67,7 @@ impl DisplaySwitch {
             can_move: cfg!(target_os = "macos")
                 && visible
                 && session.direction == WindowDirection::Source
+                && session.geometry.rtp_timestamp.is_some()
                 && session
                     .source_display_key
                     .as_deref()
@@ -74,6 +79,38 @@ impl DisplaySwitch {
 fn display_action(visible: bool) -> &'static str {
     if visible { "display-windows" } else { "display-return" }
 }
+
+/// A physical shortcut and its ephemeral menu item always refer to the same
+/// operation. Only the existing reversible transfer has no explicit tile.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowAction {
+    pub(crate) hotkey: HotkeyAction,
+    id: &'static str,
+    tile: Option<WindowTile>,
+}
+
+pub(crate) const WINDOW_ACTIONS: [WindowAction; 4] = [
+    WindowAction {
+        hotkey: HotkeyAction::MoveActiveWindow,
+        id: "move-window",
+        tile: None,
+    },
+    WindowAction {
+        hotkey: HotkeyAction::SnapWindowLeft,
+        id: "snap-window-left",
+        tile: Some(WindowTile::Left),
+    },
+    WindowAction {
+        hotkey: HotkeyAction::SnapWindowRight,
+        id: "snap-window-right",
+        tile: Some(WindowTile::Right),
+    },
+    WindowAction {
+        hotkey: HotkeyAction::SnapWindowFill,
+        id: "snap-window-fill",
+        tile: Some(WindowTile::Fill),
+    },
+];
 
 impl Model {
     pub fn with_display(mut self, language: UiLanguage, display: Option<&DisplaySwitch>) -> Self {
@@ -87,7 +124,8 @@ impl Model {
             };
             self.tasks.insert(0, item(display_action(display.visible)));
             if display.can_move {
-                self.tasks.insert(1, item("move-window"));
+                self.tasks
+                    .splice(1..1, WINDOW_ACTIONS.iter().map(|action| item(action.id)));
             }
         }
         self
@@ -121,26 +159,40 @@ pub(crate) fn switch_display(
 
 /// A tracked menu or queued key press can outlive its workspace. Never resolve
 /// an old command against the replacement session or reveal a hidden viewer.
-pub(crate) fn move_active_window(api: &dyn crate::api::AgentApi, session_id: &str) -> crate::api::ApiResult<()> {
-    let display = api
-        .window_share_sessions()?
-        .first()
-        .filter(|session| session.id == session_id)
-        .and_then(DisplaySwitch::from_session)
-        .filter(|display| display.can_move)
-        .ok_or_else(|| crate::api::ApiError::Unavailable {
-            message: "No visible extended display for this window".into(),
-        })?;
-    let result = api.window_move_active(display.session_id);
-    // Keep focus on the frontmost app. No window title, peer notification,
-    // helper activation or fallback to another app.
-    #[cfg(target_os = "macos")]
-    if result.is_err()
-        && let Err(error) = notify_move_failed(api)
-    {
-        tracing::warn!(?error, "window move notice unavailable");
+fn window_target(session: &WindowSession, session_id: &str) -> Option<DisplaySwitch> {
+    if session.id != session_id {
+        return None;
     }
-    result.map(|_| ())
+    DisplaySwitch::from_session(session).filter(|display| display.can_move)
+}
+
+impl WindowAction {
+    pub(crate) fn for_hotkey(action: HotkeyAction) -> Option<Self> {
+        WINDOW_ACTIONS.iter().find(|a| a.hotkey == action).copied()
+    }
+
+    pub(crate) fn apply(self, api: &dyn crate::api::AgentApi, session_id: &str) -> crate::api::ApiResult<()> {
+        let display = api
+            .window_share_sessions()?
+            .first()
+            .and_then(|session| window_target(session, session_id))
+            .ok_or_else(|| crate::api::ApiError::Unavailable {
+                message: "No visible extended display for this window".into(),
+            })?;
+        let result = match self.tile {
+            None => api.window_move_active(display.session_id).map(|_| ()),
+            Some(tile) => api.window_snap_active(display.session_id, tile).map(|_| ()),
+        };
+        // Keep focus on the frontmost app. No window title, peer notification,
+        // helper activation or fallback to another app.
+        #[cfg(target_os = "macos")]
+        if result.is_err()
+            && let Err(error) = notify_move_failed(api)
+        {
+            tracing::warn!(?error, "window move notice unavailable");
+        }
+        result
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -335,6 +387,30 @@ fn label(language: UiLanguage, id: &str) -> &'static str {
             "디스플레이 간에 현재 윈도우 이동",
             "在延伸螢幕和 Mac 之間移動目前視窗",
             "Mover a janela ativa entre telas",
+        ],
+        "snap-window-left" => [
+            "Move active window to left half of extended display",
+            "前台窗口移到扩展屏左半边",
+            "現在のウインドウを拡張ディスプレイの左半分に移動",
+            "현재 윈도우를 확장 디스플레이 왼쪽 절반으로 이동",
+            "將前景視窗移到延伸螢幕左半部",
+            "Mover a janela ativa para a metade esquerda da tela estendida",
+        ],
+        "snap-window-right" => [
+            "Move active window to right half of extended display",
+            "前台窗口移到扩展屏右半边",
+            "現在のウインドウを拡張ディスプレイの右半分に移動",
+            "현재 윈도우를 확장 디스플레이 오른쪽 절반으로 이동",
+            "將前景視窗移到延伸螢幕右半部",
+            "Mover a janela ativa para a metade direita da tela estendida",
+        ],
+        "snap-window-fill" => [
+            "Fill extended display with active window",
+            "前台窗口铺满扩展屏",
+            "現在のウインドウで拡張ディスプレイを埋める",
+            "현재 윈도우로 확장 디스플레이 채우기",
+            "讓前景視窗填滿延伸螢幕",
+            "Preencher a tela estendida com a janela ativa",
         ],
         "move-failed" => [
             "Couldn't move the active window",
@@ -704,8 +780,10 @@ pub fn dispatch(api: &dyn crate::api::AgentApi, id: &str) -> crate::api::ApiResu
         switch_display(api, session_id, Some(action))?;
         return Ok(None);
     }
-    if let Some(session_id) = id.strip_prefix("move-window:") {
-        move_active_window(api, session_id)?;
+    if let Some((name, session_id)) = id.split_once(':')
+        && let Some(action) = WINDOW_ACTIONS.iter().find(|action| action.id == name)
+    {
+        action.apply(api, session_id)?;
         return Ok(None);
     }
     if let Some(rate) = rate_command(id) {
@@ -946,6 +1024,10 @@ mod tests {
             session.id = "a".repeat(32);
         }
         session.source_display_key = Some("12345678-90AB-CDEF-0123-456789ABCDEF".into());
+        session.workspace.as_mut().unwrap().visible = true;
+        session.direction = WindowDirection::Source;
+        assert!(!DisplaySwitch::from_session(&session).unwrap().can_move);
+        session.geometry.rtp_timestamp = Some(0);
         for (direction, visible, eligible) in [
             (WindowDirection::Source, true, cfg!(target_os = "macos")),
             (WindowDirection::Source, false, false),
@@ -958,12 +1040,22 @@ mod tests {
                 session.workspace.as_mut().unwrap().enhanced = enhanced;
                 let display = DisplaySwitch::from_session(&session).unwrap();
                 let menu = Model::default().with_display(UiLanguage::English, Some(&display));
-                let command = menu.tasks.iter().find(|task| task.id == "move-window");
-                assert_eq!(command.is_some(), eligible);
-                if let Some(task) = command {
-                    assert_eq!(task.command(), format!("move-window:{}", session.id));
-                    assert!(launch_command([ARGUMENT.into(), task.command().into()]).is_none());
-                    assert!(shell_command(task.command()).is_none());
+                assert_eq!(window_target(&session, &session.id).is_some(), eligible);
+                assert!(window_target(&session, &"b".repeat(32)).is_none());
+                for id in [
+                    "move-window",
+                    "snap-window-left",
+                    "snap-window-right",
+                    "snap-window-fill",
+                ] {
+                    let command = menu.tasks.iter().find(|task| task.id == id);
+                    assert_eq!(command.is_some(), eligible);
+                    assert!(launch_command([ARGUMENT.into(), id.into()]).is_none());
+                    if let Some(task) = command {
+                        assert_eq!(task.command(), format!("{id}:{}", session.id));
+                        assert!(launch_command([ARGUMENT.into(), task.command().into()]).is_none());
+                        assert!(shell_command(task.command()).is_none());
+                    }
                 }
             }
         }
@@ -1104,8 +1196,11 @@ mod tests {
 
     #[test]
     fn every_menu_label_is_translated_in_every_language() {
-        const IDS: [&str; 40] = [
+        const IDS: [&str; 43] = [
             "move-window",
+            "snap-window-left",
+            "snap-window-right",
+            "snap-window-fill",
             "move-failed",
             "move-hint",
             "display-windows",
@@ -1225,9 +1320,11 @@ mod dispatch_tests {
         assert!(dispatch(&node, &format!("display-return:{stale}")).is_err());
         assert!(dispatch(&node, &format!("display-windows:{stale}")).is_err());
         node.on_hotkey(&format!("toggle_display_desktop:{stale}"));
-        assert!(dispatch(&node, &format!("move-window:{stale}")).is_err());
-        node.on_hotkey(&format!("move_active_window:{stale}"));
-        node.on_hotkey("move_active_window");
+        for action in WINDOW_ACTIONS {
+            assert!(dispatch(&node, &format!("{}:{stale}", action.id)).is_err());
+            node.on_hotkey(&format!("{}:{stale}", action.hotkey.as_str()));
+            node.on_hotkey(action.hotkey.as_str());
+        }
         assert!(node.window_share_sessions().unwrap().is_empty());
         node.shutdown().await;
     }

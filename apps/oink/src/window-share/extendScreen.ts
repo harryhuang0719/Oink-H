@@ -2,7 +2,8 @@ import { isReconnecting, type DisplaySession } from '../arrange/extensions';
 import type { Device } from '../devices/types';
 import { tr } from '../i18n';
 import type { DisplayAccess } from './api';
-import type { DisplayCommand, ViewerTransport } from './types';
+import type { DisplayCommand, ViewerTransport, WindowSceneAction, WindowTile } from './types';
+import { sourceGeneration, usableSource, type WindowTools } from './useWindowTools';
 
 export const fixedResolutions = {
   fixed_800p: { width: 1280, height: 800, scale: 1 },
@@ -36,7 +37,7 @@ export function dockHint() {
 }
 
 export type ExtendScreenStatus = 'checking' | 'supported' | 'unsupported' | 'unavailable';
-export interface DisplayControls {
+export interface DisplayControls extends WindowTools {
   role: 'source' | 'viewer';
   status: ReadonlyMap<string, ExtendScreenStatus>;
   active: ReadonlySet<string>;
@@ -45,8 +46,7 @@ export interface DisplayControls {
   paused: boolean;
   live: { localDeviceId?: string; sessions: readonly DisplaySession[] };
   preview?: boolean;
-  moving?: boolean;
-  moveActive(sessionId: string): void;
+  sourceId?: string;
   start(id: string, separate?: boolean): void;
   control(sessionId: string, command: DisplayCommand): void;
   stop(id: string): void;
@@ -75,9 +75,11 @@ export function displayAction(device: Device, display?: DisplayControls) {
       enhanced: workspace.enhanced,
       change: (value: ViewerTransport) => display.control(session.id, { kind: 'resolution', resolution: value }),
     } : undefined;
-    const move = !viewer && session?.source_display_key?.trim() && workspace?.visible && device.group === 'online' ? {
-      label: tr('移动前台窗口'), disabled: !!display.moving,
+    const move = !viewer && session && session.id === display.sourceId && !display.paused && usableSource(session, device) ? {
+      label: tr('移动前台窗口'), disabled: display.moving, generation: sourceGeneration(session),
       run: () => display.moveActive(session.id),
+      snap: (tile: WindowTile) => display.snapActive(session.id, tile),
+      scenes: (action: WindowSceneAction) => display.scenes(session.id, action),
     } : undefined;
     return {
       label: tr('停止扩展屏'), disabled: false, stop: true, run: () => display.stop(id),

@@ -9,7 +9,7 @@ use oink_routing::{Chord, HotkeyBinding};
 use std::collections::BTreeMap;
 
 use crate::api::{AgentApi, ApiEvent, Hotkey, HotkeyAction};
-use crate::native_controls::DisplaySwitch;
+use crate::native_controls::{DisplaySwitch, WINDOW_ACTIONS, WindowAction};
 use crate::node::Node;
 
 /// Missing configuration uses defaults; saved overrides retain their exact list.
@@ -50,22 +50,22 @@ fn action_name(h: &Hotkey) -> String {
 pub(crate) fn effective(saved: Option<Vec<Hotkey>>, slots: &BTreeMap<DeviceId, Option<u8>>) -> Vec<Hotkey> {
     let mut saved = configured(saved);
     // New actions are visible at runtime without changing the saved override list.
+    let mut templates = None;
     for action in [
         HotkeyAction::OpenWindow,
         HotkeyAction::LockEscape,
         HotkeyAction::ToggleMicrophoneMute,
         HotkeyAction::ToggleDisplayDesktop,
-        HotkeyAction::MoveActiveWindow,
         HotkeyAction::LockRemoteWindows,
         HotkeyAction::MovePointerNext,
-    ] {
+    ]
+    .into_iter()
+    .chain(WINDOW_ACTIONS.iter().map(|a| a.hotkey))
+    {
         if !saved.iter().any(|h| h.action == action) {
-            saved.push(
-                crate::agent_api::default_hotkeys()
-                    .into_iter()
-                    .find(|h| h.action == action)
-                    .unwrap(),
-            );
+            let entries = templates.get_or_insert_with(crate::agent_api::default_hotkeys);
+            let index = entries.iter().position(|h| h.action == action).unwrap();
+            saved.push(entries.swap_remove(index));
         }
     }
     let mut list: Vec<_> = saved
@@ -123,11 +123,21 @@ pub(crate) fn save_overrides(
         }
     };
     for hotkey in incoming.iter().filter(|h| h.action != HotkeyAction::MovePointerTo) {
+        if WindowAction::for_hotkey(hotkey.action).is_some()
+            && !hotkey.enabled
+            && hotkey.keys.is_empty()
+            && !saved.iter().any(|old| old.action == hotkey.action)
+        {
+            continue;
+        }
         push(hotkey);
     }
+    // A platform-filtered or older settings client may not list all actions.
+    // Window bindings are cleared explicitly with empty keys, never by omission.
     for hotkey in saved.iter().filter(|h| {
-        h.action == HotkeyAction::MovePointerTo
-            && !incoming.iter().any(|i| i.action == h.action && i.device == h.device)
+        omitted_display_action(incoming, h)
+            || (matches!(h.action, HotkeyAction::MovePointerTo | HotkeyAction::LockRemoteWindows)
+                && !incoming.iter().any(|i| i.action == h.action && i.device == h.device))
     }) {
         push(hotkey);
     }
@@ -138,6 +148,18 @@ pub(crate) fn save_overrides(
         push(hotkey);
     }
     out
+}
+
+fn duplicate_action(list: &[Hotkey], action: HotkeyAction) -> bool {
+    list.iter().filter(|h| h.action == action).nth(1).is_some()
+}
+
+fn display_action(action: HotkeyAction) -> bool {
+    action == HotkeyAction::ToggleDisplayDesktop || WindowAction::for_hotkey(action).is_some()
+}
+
+fn omitted_display_action(incoming: &[Hotkey], saved: &Hotkey) -> bool {
+    display_action(saved.action) && !incoming.iter().any(|h| h.action == saved.action)
 }
 
 /// 保存前检查：启用的快捷键键名有效、互不相同。
@@ -156,11 +178,17 @@ pub(crate) fn validate(list: &[Hotkey]) -> Result<(), String> {
         oink_routing::hotkey::single_key(&h.keys).map_err(|e| e.to_string())?;
     }
     let mut seen = Vec::new();
-    for h in list
-        .iter()
-        .filter(|h| h.enabled && !h.keys.is_empty() && h.action != HotkeyAction::LockEscape)
-    {
+    for h in list.iter().filter(|h| {
+        !h.keys.is_empty()
+            && h.action != HotkeyAction::LockEscape
+            && (h.enabled || WindowAction::for_hotkey(h.action).is_some())
+    }) {
         let chord = Chord::parse(&h.keys).map_err(|e| format!("快捷键 {}：{e}", h.keys.join("+")))?;
+        if WindowAction::for_hotkey(h.action).is_some()
+            && Chord::parse(&oink_routing::KEYBOARD_RELEASE_KEYS) == Ok(chord)
+        {
+            return Err("hotkey_conflict:keyboard_release".into());
+        }
         if h.action == HotkeyAction::LockRemoteWindows
             && chord.key == oink_foundation::input::KeyCode::keyboard(0x0f)
             && chord.mods == oink_routing::Mods::META
@@ -179,6 +207,11 @@ pub(crate) fn validate(list: &[Hotkey]) -> Result<(), String> {
 /// an unrelated shortcut edit or a preference patch. Disabled assignments also
 /// reserve their chord, matching the recorder's conflict checks.
 pub(crate) fn validate_edits(list: &[Hotkey], previous: &[Hotkey]) -> Result<(), String> {
+    for action in WINDOW_ACTIONS {
+        if duplicate_action(list, action.hotkey) && !duplicate_action(previous, action.hotkey) {
+            return Err(format!("hotkey_conflict:{}", action.hotkey.as_str()));
+        }
+    }
     for h in list.iter().filter(|h| !previous.contains(h)) {
         validate(std::slice::from_ref(h))?;
         if h.keys.is_empty() {
@@ -187,12 +220,9 @@ pub(crate) fn validate_edits(list: &[Hotkey], previous: &[Hotkey]) -> Result<(),
         let Ok(chord) = Chord::parse(&h.keys) else {
             continue;
         };
-        if h.action == HotkeyAction::MoveActiveWindow && Chord::parse(&oink_routing::KEYBOARD_RELEASE_KEYS) == Ok(chord)
-        {
-            return Err("hotkey_conflict:keyboard_release".into());
-        }
         if let Some(other) = list
             .iter()
+            .chain(previous.iter().filter(|old| omitted_display_action(list, old)))
             .find(|other| *other != h && Chord::parse(&other.keys).ok() == Some(chord))
         {
             return Err(format!("hotkey_conflict:{}", action_name(other)));
@@ -228,12 +258,16 @@ fn bindings(list: &[Hotkey], display: Option<&DisplaySwitch>) -> Vec<HotkeyBindi
             }
             Ok(chord) => {
                 let action = match h.action {
-                    HotkeyAction::ToggleDisplayDesktop | HotkeyAction::MoveActiveWindow => {
+                    action if display_action(action) => {
                         // Leave the entire chord (including a bare side button)
                         // to the foreground app whenever there is no live target.
                         let Some(display) = display else { continue };
-                        if h.action == HotkeyAction::MoveActiveWindow
-                            && (!display.can_move || Chord::parse(&oink_routing::KEYBOARD_RELEASE_KEYS) == Ok(chord))
+                        if action != HotkeyAction::ToggleDisplayDesktop
+                            && (!display.can_move
+                                || h.device.is_some()
+                                || h.profile.is_some()
+                                || duplicate_action(list, action)
+                                || Chord::parse(&oink_routing::KEYBOARD_RELEASE_KEYS) == Ok(chord))
                         {
                             continue;
                         }
@@ -335,13 +369,10 @@ impl Node {
     }
 
     fn display_hotkey_session(&self, list: &[Hotkey]) -> Option<DisplaySwitch> {
-        if !list.iter().any(|h| {
-            matches!(
-                h.action,
-                HotkeyAction::ToggleDisplayDesktop | HotkeyAction::MoveActiveWindow
-            ) && h.enabled
-                && !h.keys.is_empty()
-        }) {
+        if !list
+            .iter()
+            .any(|h| h.enabled && !h.keys.is_empty() && display_action(h.action))
+        {
             return None;
         }
         self.inner
@@ -462,8 +493,13 @@ impl Node {
                 Some(HotkeyAction::ToggleDisplayDesktop) => {
                     crate::native_controls::switch_display(self, session_id, None)
                 }
-                Some(HotkeyAction::MoveActiveWindow) => crate::native_controls::move_active_window(self, session_id),
-                _ => return,
+                Some(action) => {
+                    let Some(window) = WindowAction::for_hotkey(action) else {
+                        return;
+                    };
+                    window.apply(self, session_id)
+                }
+                None => return,
             };
             if let Err(error) = result {
                 tracing::warn!(?error, name, "display hotkey unavailable");
@@ -480,6 +516,9 @@ impl Node {
             | HotkeyAction::SwitchLayout
             | HotkeyAction::ToggleDisplayDesktop
             | HotkeyAction::MoveActiveWindow
+            | HotkeyAction::SnapWindowLeft
+            | HotkeyAction::SnapWindowRight
+            | HotkeyAction::SnapWindowFill
             | HotkeyAction::LockEscape => Ok(()),
             HotkeyAction::LockRemoteWindows => Ok(()), // Router captured and dispatched the exact target.
             HotkeyAction::MovePointerNext => {
@@ -779,8 +818,18 @@ mod tests {
     }
 
     #[test]
-    fn window_move_only_claims_its_chord_for_the_visible_source_and_rebinds_on_replacement() {
-        let action = HotkeyAction::MoveActiveWindow;
+    fn window_actions_only_claim_chords_for_the_visible_source_and_rebind_on_replacement() {
+        for action in [
+            HotkeyAction::MoveActiveWindow,
+            HotkeyAction::SnapWindowLeft,
+            HotkeyAction::SnapWindowRight,
+            HotkeyAction::SnapWindowFill,
+        ] {
+            check_window_binding(action);
+        }
+    }
+
+    fn check_window_binding(action: HotkeyAction) {
         let toggle = hk(HotkeyAction::ToggleDisplayDesktop, &["Mouse3"], true);
         for saved in [None, Some(vec![toggle.clone()])] {
             let list = effective(saved, &BTreeMap::new());
@@ -815,18 +864,18 @@ mod tests {
                 (None, None),
                 (
                     Some(&source),
-                    Some("move_active_window:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                    Some(format!("{}:{}", action.as_str(), source.session_id)),
                 ),
                 (Some(&hidden), None),
                 (Some(&viewer), None),
                 (
                     Some(&replacement),
-                    Some("move_active_window:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                    Some(format!("{}:{}", action.as_str(), replacement.session_id)),
                 ),
                 (None, None),
             ] {
                 let router = oink_routing::Hotkeys::new(bindings(&list, display));
-                assert_eq!(router.matching(chord.key, chord.mods), expected);
+                assert_eq!(router.matching(chord.key, chord.mods), expected.as_deref());
                 assert_eq!(router.matching(switch.key, switch.mods).is_some(), display.is_some());
             }
             assert!(bindings(&[hk(action, keys, false)], Some(&source)).is_empty());
@@ -842,6 +891,22 @@ mod tests {
             "hotkey_conflict:keyboard_release"
         );
         assert!(bindings(&[reserved], Some(&source)).is_empty());
+        for enabled in [false, true] {
+            let emergency = hk(action, &["Shift", "Ctrl", "Alt", "Escape"], enabled);
+            assert!(validate_edits(std::slice::from_ref(&emergency), &[]).is_err());
+            assert!(bindings(&[emergency], Some(&source)).is_empty());
+        }
+        let saved = hk(action, &["Mouse4"], true);
+        let older_client = [hk(HotkeyAction::OpenWindow, &["Mouse4"], true)];
+        assert_eq!(
+            validate_edits(&older_client, std::slice::from_ref(&saved)).unwrap_err(),
+            format!("hotkey_conflict:{}", action.as_str())
+        );
+        for duplicate in [saved.clone(), hk(action, &["Mouse5"], true)] {
+            let list = [saved.clone(), duplicate];
+            assert!(validate_edits(&list, std::slice::from_ref(&saved)).is_err());
+            assert!(bindings(&list, Some(&source)).is_empty());
+        }
     }
 
     #[test]
@@ -929,6 +994,9 @@ mod tests {
                         HotkeyAction::ToggleMicrophoneMute
                             | HotkeyAction::ToggleDisplayDesktop
                             | HotkeyAction::MoveActiveWindow
+                            | HotkeyAction::SnapWindowLeft
+                            | HotkeyAction::SnapWindowRight
+                            | HotkeyAction::SnapWindowFill
                             | HotkeyAction::OpenWindow
                             | HotkeyAction::MovePointerNext
                     )

@@ -227,6 +227,9 @@ it.each([
   ['toggle_display_desktop','displayDesktop','Control+Shift+D'],
   ['move_active_window','moveActiveWindow','Mouse5'],
   ['move_active_window','moveActiveWindow','Control+Shift+W'],
+  ['snap_window_left','snapWindowLeft','Mouse4'],
+  ['snap_window_right','snapWindowRight','Alt+Mouse5'],
+  ['snap_window_fill','snapWindowFill','Control+Shift+F'],
 ] as const)('saves and clears %s (%s, %s) without changing other bindings', async (action, id, keys) => {
   const display = {action,keys:[],enabled:false};
   const other = {action:'switch_layout',profile:'home',keys:['Ctrl','Alt','D'],enabled:true};

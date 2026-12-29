@@ -10,7 +10,7 @@ import { setLanguage } from '../i18n';
 import { viewer, windowShare } from './api';
 import { DisplayMonitor } from './DisplayMonitor';
 import { DisplayPreview } from './DisplayPreview';
-import type { DisplayPerformance, TimingDiagnostics, WindowSession } from './types';
+import type { DisplayPerformance, TimingDiagnostics, WindowSceneReport, WindowSession } from './types';
 import { useDisplayWorkspace } from './useDisplayWorkspace';
 
 const mac: Device = {
@@ -25,16 +25,17 @@ const rect = { x: 0, y: 1080, width: 1920, height: 1200 };
 const session: WindowSession = {
   id: '1'.repeat(32), direction: 'source', state: 'ready', peer: win.id, display: true, source_display_key: 'extra',
   source_window: { id: 1, pid: 0, app_name: mac.name, title: 'Desktop', rect },
-  geometry: { revision: 1, rect, width: 1920, height: 1200 }, offer_sdp: null, error: null,
+  geometry: { revision: 1, rect, width: 1920, height: 1200, rtp_timestamp: 0 }, offer_sdp: null, error: null,
 };
 const incoming: WindowSession = { ...session, peer: mac.id, direction: 'viewer' };
-function Cards({ windows = false, denied = false, offline = false }) {
+function Cards({ windows = false, denied = false, offline = false, paused = '', collapsed = false }) {
   const group = offline ? 'offline' : 'online';
-  const devices: Device[] = windows ? [{ ...mac, group }, { ...win, group: 'self' }] : [mac, { ...win, group }, old];
+  const devices: Device[] = windows ? [{ ...mac, group }, { ...win, group: 'self' }]
+    : [{ ...mac, paused: paused === 'mac' }, { ...win, group, paused: paused === 'win' }, old];
   const display = useDisplayWorkspace(true, windows ? 'win' : 'mac', devices,
     [{ kind: 'screen_recording', state: denied ? 'NotGranted' : 'Granted', required: false }]);
   return <OinkProvider><DeviceList devices={devices} display={display} selectedId={windows ? mac.id : win.id}
-    onSelect={vi.fn()} collapsed={false}/></OinkProvider>;
+    onSelect={vi.fn()} collapsed={collapsed}/></OinkProvider>;
 }
 beforeEach(() => {
   setLanguage('zh-Hans');
@@ -431,9 +432,13 @@ it('keeps the existing card locked until the replacement transport is ready', as
   expect(windowShare.control).not.toHaveBeenCalled();
 });
 
-it.each([false, true])('keeps a single docked preview slot and never touches IPC (reconnect=%s)', async reconnect => {
+function previewViewport() {
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} });
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 600));
+}
+
+it.each([false, true])('keeps a single docked preview slot and never touches IPC (reconnect=%s)', async reconnect => {
+  previewViewport();
   const query = new URLSearchParams(`fixture=display&active&dock${reconnect ? '&reconnect' : ''}`);
   const metrics = vi.spyOn(windowShare, 'performance');
   const { container } = render(<DisplayPreview query={query}/>);
@@ -507,6 +512,186 @@ it('moves only a bound visible Mac display, with actionable permission errors an
   expect(success).toHaveBeenLastCalledWith(expect.objectContaining({ title: '窗口已移回 Mac' }));
   expect(windowShare.control).not.toHaveBeenCalled();
   expect(windowShare.setAccess).not.toHaveBeenCalled();
+});
+
+const scene = { id: 'a'.repeat(32), name: 'Office', windows: 7, screens: 4 };
+const saved: WindowSceneReport = { available: true, scenes: [scene], can_undo: false, applied: 0, adjusted: 0, skipped: 0 };
+const button = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement;
+const sceneToggle = '工作场景';
+const left = '将前台窗口移到扩展屏左半边';
+const send = async (name: string) => act(async () => { fireEvent.click(button(name)); });
+
+it('never exposes Mac actions on a viewer, unbound, old, hidden, paused, offline or collapsed card', async () => {
+  vi.mocked(windowShare.sessions).mockResolvedValue([{ ...session, workspace: capable }]);
+  const list = vi.spyOn(windowShare, 'scenes');
+  const { rerender, unmount } = render(<Cards/>);
+  await screen.findByRole('button', { name: left });
+  function absent() {
+    for (const name of [left, '移动前台窗口', sceneToggle]) expect(screen.queryByRole('button', { name })).toBeNull();
+  }
+  for (const props of [{ paused: 'mac' }, { paused: 'win' }, { collapsed: true }, { offline: true }]) {
+    rerender(<Cards {...props}/>);
+    absent();
+  }
+  rerender(<Cards/>);
+  const current = { ...session, workspace: capable };
+  for (const update of [{ source_display_key: '  ' }, { workspace: { ...capable, visible: false } },
+    { geometry: { ...session.geometry, rtp_timestamp: null } },
+    { state: 'reconnecting' as const, source_display_key: null }, { workspace: null }]) {
+    act(() => agent.receive({ type: 'window_share', data: { session: current } }));
+    expect(button(left).disabled).toBe(false);
+    act(() => agent.receive({ type: 'window_share', data: { session: { ...current, ...update } } }));
+    absent();
+  }
+  // Even an old Ready event arriving after the withdrawal cannot rearm it.
+  act(() => agent.receive({ type: 'window_share', data: { session: current } }));
+  absent();
+  unmount();
+  vi.mocked(windowShare.sessions).mockResolvedValue([{ ...incoming, workspace: capable }]);
+  render(<Cards windows/>);
+  await screen.findByRole('button', { name: '切回 Windows' });
+  absent();
+  expect(list).not.toHaveBeenCalled();
+});
+
+it('serializes local tiles and moves and ignores replies from an earlier connection', async () => {
+  const current = { ...session, workspace: capable };
+  vi.mocked(windowShare.sessions).mockResolvedValue([current]);
+  let finish!: (value: { adjusted: boolean }) => void;
+  const snap = vi.spyOn(windowShare, 'snapActive').mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValue({ adjusted: true });
+  const moved = vi.spyOn(windowShare, 'moveActive');
+  const success = vi.spyOn(toast, 'success');
+  render(<Cards/>);
+  fireEvent.click(await screen.findByRole('button', { name: left }));
+  expect(snap).toHaveBeenCalledExactlyOnceWith(session.id, 'left');
+  for (const name of [left, '移动前台窗口', sceneToggle]) expect(button(name).disabled).toBe(true);
+  fireEvent.click(button('移动前台窗口'));
+  expect(moved).not.toHaveBeenCalled();
+  act(() => agent.receive({ type: 'window_share', data: { session: { ...current, workspace: { ...capable, transport_epoch: 2 } } } }));
+  expect(button(left).disabled).toBe(false);
+  await act(async () => finish({ adjusted: false }));
+  expect(success).not.toHaveBeenCalled();
+  await send('将前台窗口移到扩展屏右半边');
+  expect(snap).toHaveBeenLastCalledWith(session.id, 'right');
+  expect(success).toHaveBeenCalledWith(expect.objectContaining({ description: expect.stringContaining('调整') }));
+  await send('让前台窗口填满扩展屏可用区域');
+  expect(snap).toHaveBeenLastCalledWith(session.id, 'fill');
+  expect(windowShare.control).not.toHaveBeenCalled();
+});
+
+it('reads only on demand, keeps unavailable sessions read-only, and does not reissue stale commands', async () => {
+  const current = { ...session, workspace: capable };
+  vi.mocked(windowShare.sessions).mockResolvedValue([current]);
+  let finish!: (value: WindowSceneReport) => void;
+  const scenes = vi.spyOn(windowShare, 'scenes')
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce({ ...saved, available: false });
+  render(<Cards/>);
+  const toggle = await screen.findByRole('button', { name: sceneToggle });
+  expect(scenes).not.toHaveBeenCalled();
+  fireEvent.click(toggle);
+  expect(scenes).toHaveBeenCalledExactlyOnceWith(session.id, { kind: 'list' });
+  expect(button(left).disabled).toBe(true);
+  act(() => agent.receive({ type: 'window_share', data: { session: { ...current, workspace: { ...capable, visible: false } } } }));
+  act(() => agent.receive({ type: 'window_share', data: { session: current } }));
+  expect(button(sceneToggle).getAttribute('aria-expanded')).toBe('false');
+  await send(sceneToggle);
+  await act(async () => finish(saved));
+  expect(screen.getByText(/此扩展由 Windows 发起/)).toBeTruthy();
+  expect(screen.queryByText('Office')).toBeNull();
+  expect(screen.queryByText('保存当前场景')).toBeNull();
+  expect(scenes).toHaveBeenCalledTimes(2);
+});
+
+it('reports busy and partial results, applies by ID, and offers undo only on confirmation', async () => {
+  vi.mocked(windowShare.sessions).mockResolvedValue([{ ...session, workspace: capable }]);
+  const scenes = vi.spyOn(windowShare, 'scenes').mockRejectedValueOnce(new ApiFailure({ code: 'unavailable',
+    message: 'window_scene_busy: pending', problem: { code: 'local_service_unavailable', unknownCode: null, nativeCode: null, retryAfterMs: null } }))
+    .mockResolvedValueOnce(saved).mockResolvedValueOnce({ ...saved, can_undo: true, applied: 5, adjusted: 1, skipped: 2 })
+    .mockResolvedValueOnce({ ...saved, skipped: 5 });
+  render(<Cards/>);
+  await screen.findByRole('button', { name: sceneToggle });
+  await send(sceneToggle);
+  expect(screen.getByRole('alert').textContent).toMatch(/请稍后重试/);
+  await send('重试');
+  expect(screen.queryByText('撤销上次切换')).toBeNull();
+  expect(screen.getByText('7 个窗口 · 4 块屏幕')).toBeTruthy();
+  await send('应用场景「Office」');
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'apply', id: scene.id });
+  expect(screen.getByText('已排列 5，其中调整 1，跳过 2。')).toBeTruthy();
+  await send('撤销上次切换');
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'undo' });
+  expect(screen.getByText('没有匹配的窗口。已跳过 5 个。')).toBeTruthy();
+  expect(screen.queryByText('撤销上次切换')).toBeNull();
+  expect(windowShare.control).not.toHaveBeenCalled();
+  expect(windowShare.setAccess).not.toHaveBeenCalled();
+});
+
+it('preserves failed drafts, checks names by Unicode scalar, and requires explicit replacement and deletion', async () => {
+  vi.mocked(windowShare.sessions).mockResolvedValue([{ ...session, workspace: capable }]);
+  const name = '𠮷'.repeat(32);
+  const next = { ...scene, id: 'c'.repeat(32), name };
+  const renamed = { ...saved, scenes: [scene, { ...next, name: 'Research' }] };
+  const scenes = vi.spyOn(windowShare, 'scenes').mockResolvedValueOnce(saved)
+    .mockRejectedValueOnce(new ApiFailure({ code: 'unavailable', message: 'window_scene_empty',
+      problem: { code: 'local_service_unavailable', unknownCode: null, nativeCode: null, retryAfterMs: null } }))
+    .mockResolvedValueOnce({ ...saved, scenes: [scene, next] }).mockResolvedValueOnce(renamed)
+    .mockResolvedValueOnce(renamed).mockResolvedValueOnce(saved);
+  render(<Cards/>);
+  await screen.findByRole('button', { name: sceneToggle });
+  await send(sceneToggle);
+  await send('保存当前场景');
+  const input = screen.getByRole('textbox') as HTMLInputElement;
+  expect(document.activeElement).toBe(input);
+  for (const value of ['   ', ' office ', 'a\u202eb', 'a\u200fb', '\u200b', name + 'a']) {
+    fireEvent.change(input, { target: { value } });
+    expect(button('保存').disabled).toBe(true);
+  }
+  fireEvent.change(input, { target: { value: ` ${name} ` } });
+  await send('保存');
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'save', name });
+  expect(screen.getByRole('alert').textContent).toMatch(/没有可保存/);
+  expect(input.value).toBe(` ${name} `);
+  await send('保存');
+  await send(`管理场景「${name}」`);
+  await send('重命名');
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Research' } });
+  await send('保存');
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'rename', id: next.id, name: 'Research' });
+  const manage = '管理场景「Research」';
+  await send(manage);
+  await send('更新窗口位置');
+  expect(scenes).toHaveBeenCalledTimes(4);
+  await send('更新');
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'update', id: next.id });
+  await send(manage);
+  await send('删除');
+  expect(document.activeElement).toBe(button('取消'));
+  fireEvent.keyDown(button('取消'), { key: 'Escape' });
+  expect(document.activeElement).toBe(button(manage));
+  expect(scenes).toHaveBeenCalledTimes(5);
+  await send(manage);
+  await send('删除');
+  await send('删除');
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'delete', id: next.id });
+  expect(screen.queryByText('Research')).toBeNull();
+  fireEvent.keyDown(button('保存当前场景'), { key: 'Escape' });
+  expect(document.activeElement).toBe(button(sceneToggle));
+  expect(screen.queryByText('Office')).toBeNull();
+});
+
+it('exercises isolated scene and tile fixtures without touching local IPC', async () => {
+  previewViewport();
+  const scenes = vi.spyOn(windowShare, 'scenes');
+  const snap = vi.spyOn(windowShare, 'snapActive');
+  render(<DisplayPreview query={new URLSearchParams('active&dock&scenes=sample')}/>);
+  await send(left);
+  await send(sceneToggle);
+  await send('应用场景「Office」');
+  expect(screen.getByText('已排列 5，其中调整 1，跳过 2。')).toBeTruthy();
+  expect(scenes).not.toHaveBeenCalled();
+  expect(snap).not.toHaveBeenCalled();
 });
 
 it('drops late viewer results, filters mismatched stages and stops timers on hide and close', async () => {
