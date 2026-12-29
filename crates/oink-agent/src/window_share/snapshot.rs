@@ -16,6 +16,15 @@ pub(super) struct Snapshot {
     pub(super) window_epoch: u64,
 }
 
+fn awaiting_picture(view: &WindowSession) -> bool {
+    view.state == WindowState::Ready
+        && view.geometry.rtp_timestamp.is_none()
+        && view
+            .workspace
+            .as_ref()
+            .is_some_and(|w| w.transport_epoch > 1 && w.visible)
+}
+
 impl Snapshot {
     pub(super) fn docked(&self) -> bool {
         self.latest.as_ref().is_some_and(|s| {
@@ -23,6 +32,7 @@ impl Snapshot {
                 w.docked_to.is_some()
                     || s.state == WindowState::Reconnecting
                     || (s.state == WindowState::Connecting && w.transport_epoch > 1)
+                    || awaiting_picture(s)
             })
         })
     }
@@ -71,7 +81,7 @@ impl Snapshot {
         {
             visible.source_display_key = None;
             visible.workspace = None;
-        } else if view.state != WindowState::Ready || self.transport_blocked {
+        } else if view.state != WindowState::Ready || self.transport_blocked || awaiting_picture(view) {
             visible.source_display_key = None;
             // While held, the slot stays read-only. Never expose an edit grant.
             if view.state == WindowState::Connecting

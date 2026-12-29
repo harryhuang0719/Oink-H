@@ -10,25 +10,72 @@ const RTT_LIFETIME: Duration = Duration::from_secs(3);
 pub(super) struct Measurements {
     encoder: Option<(Instant, EncoderSample)>,
     viewer: Option<(Instant, ViewerSample)>,
-    packets: Option<PacketCount>,
-    last_heartbeat: Option<Instant>,
+    network: Option<NetworkWindow>,
 }
+
+// The performance panel tolerates an occasional missed heartbeat. Encoder
+// control cannot: never replay a queued Pong or bridge a pause in sampling.
+const NETWORK_EXPIRY: Duration = Duration::from_millis(900);
 
 #[derive(Clone, Copy)]
 struct PacketCount {
-    link: LinkId,
     sent: u64,
     lost: u64,
 }
 
-impl PacketCount {
-    fn loss_since(self, previous: Self) -> Option<f64> {
-        if self.link != previous.link {
-            return None;
+struct NetworkWindow {
+    route: (LinkId, u64, u64),
+    polled: Instant,
+    heartbeat: Option<Instant>,
+    packets: PacketCount,
+    baseline: PacketCount,
+    since: Instant,
+}
+
+impl NetworkWindow {
+    fn sample(
+        window: &mut Option<Self>,
+        route: (LinkId, u64, u64),
+        now: Instant,
+        heartbeat: Option<Instant>,
+        rtt: Option<u32>,
+        packets: PacketCount,
+    ) -> (Option<u32>, Option<f64>) {
+        let Some(prev) = window.as_mut().filter(|prev| {
+            prev.route == route
+                && now.saturating_duration_since(prev.polled) <= NETWORK_EXPIRY
+                && packets.sent >= prev.packets.sent
+                && packets.lost >= prev.packets.lost
+        }) else {
+            // The first snapshot may include traffic from before this stream.
+            *window = Some(Self {
+                route,
+                polled: now,
+                heartbeat,
+                packets,
+                baseline: packets,
+                since: now,
+            });
+            return (None, None);
+        };
+        prev.polled = now;
+        prev.packets = packets;
+        let fresh = heartbeat
+            .is_some_and(|at| Some(at) > prev.heartbeat && at <= now && now.duration_since(at) <= NETWORK_EXPIRY);
+        prev.heartbeat = prev.heartbeat.max(heartbeat);
+
+        // Loss may be declared after the sends. Accumulate tiny and loss-only
+        // deltas, but consume each disjoint interval just once. A single
+        // missing control packet out of two is not evidence of 50% media loss.
+        let sent = packets.sent - prev.baseline.sent;
+        let lost = packets.lost - prev.baseline.lost;
+        let enough = sent >= 20 || (sent >= 8 && lost >= 2);
+        let loss = enough.then(|| lost.min(sent) as f64 * 100.0 / sent as f64);
+        if enough || now.saturating_duration_since(prev.since) >= NETWORK_EXPIRY {
+            prev.baseline = packets;
+            prev.since = now;
         }
-        let sent = self.sent.checked_sub(previous.sent)?;
-        let lost = self.lost.checked_sub(previous.lost)?;
-        (sent > 0).then(|| lost.min(sent) as f64 * 100.0 / sent as f64)
+        (rtt.filter(|_| fresh), loss)
     }
 }
 
@@ -50,20 +97,18 @@ fn visible(view: &WindowSession) -> bool {
 impl Measurements {
     /// A published link snapshot can span more than one tick. A single slow
     /// heartbeat must not count as several congestion events.
-    fn link_sample(&mut self, link: &LinkEntry) -> (Option<u32>, Option<f64>) {
-        let packets = PacketCount {
-            link: link.link,
-            sent: link.sent_packets,
-            lost: link.lost_packets,
-        };
-        let loss = self.packets.replace(packets).and_then(|prev| packets.loss_since(prev));
-        let rtt = if link.rtt_measured_at != self.last_heartbeat {
-            direct_rtt(link)
-        } else {
-            None
-        };
-        self.last_heartbeat = link.rtt_measured_at;
-        (rtt, loss)
+    fn link_sample(&mut self, link: &LinkEntry, revision: u64) -> (Option<u32>, Option<f64>) {
+        NetworkWindow::sample(
+            &mut self.network,
+            (link.link, link.route_revision, revision),
+            Instant::now(),
+            link.rtt_measured_at,
+            direct_rtt(link),
+            PacketCount {
+                sent: link.sent_packets,
+                lost: link.lost_packets,
+            },
+        )
     }
 
     fn current(&self, view: &WindowSession, now: Instant) -> DisplayPerformance {
@@ -84,6 +129,7 @@ impl Measurements {
                 .map(|(_, sample)| sample),
             rtt_ms: None,
             latency: None,
+            timing: None,
         }
     }
 
@@ -132,8 +178,15 @@ impl Owner {
             .filter(|s| visible(&s.view))
             .ok_or_else(|| state_error("Display performance is not available"))?;
         let mut sample = session.metrics.current(&session.view, Instant::now());
-        if session.epoch() != 0 {
+        if session.epoch() != 0
+            && !session.resizing
+            && !session.recovery.pending()
+            && self.streams.continuity(session.view.peer)
+        {
             sample.latency = session.timing.sample(session.view.geometry.revision);
+            sample.timing = session
+                .timing
+                .diagnostics(&session.view, self.streams.timing_diagnostics(session.view.peer));
         }
         sample.rtt_ms = self
             .node
@@ -168,24 +221,45 @@ impl Owner {
         }
     }
 
-    pub(super) fn measure_source(&mut self) {
+    /// Separate from optional performance reporting. Legacy viewers also
+    /// benefit; no control packet is posted back to the peer.
+    pub(super) fn observe_network(&mut self) {
         let Some(session) = self.session.as_mut() else { return };
         let view = &session.view;
+        let Some(sender) = session.sender.as_ref() else { return };
         if view.state != WindowState::Ready
+            || view.error.is_some()
+            || session.resizing
             || view.workspace.as_ref().is_some_and(|w| !w.visible)
             || lock(&self.handle.snapshot).input_blocked(&view.id)
         {
+            session.metrics.network = None;
+            return;
+        }
+        let Ok(links) = self.node.links() else {
+            session.metrics.network = None;
+            return;
+        };
+        let table = links.links();
+        let Some(link) = table
+            .by_peer(view.peer)
+            .filter(|l| l.state == LinkState::Ready && l.path == LinkPath::Direct)
+        else {
+            session.metrics.network = None;
+            return;
+        };
+        let (rtt, loss) = session.metrics.link_sample(link, view.geometry.revision);
+        // A poll between Pongs still provides an interval of media counters.
+        sender.update_network(rtt, loss);
+    }
+
+    pub(super) fn measure_source(&mut self) {
+        let Some(session) = self.session.as_mut() else { return };
+        let view = &session.view;
+        if !visible(view) || session.resizing || lock(&self.handle.snapshot).input_blocked(&view.id) {
             return;
         }
         let Some(sender) = session.sender.as_ref() else { return };
-        let Ok(links) = self.node.links() else { return };
-        let table = links.links();
-        let Some(link) = table.by_peer(view.peer) else { return };
-        let (rtt, loss) = session.metrics.link_sample(link);
-        sender.update_network(rtt, loss);
-        if !visible(view) || session.resizing {
-            return;
-        }
         if let Some(sample) = sender
             .encoder_sample()
             .filter(|s| s.revision == view.geometry.revision && s.valid())
@@ -268,24 +342,54 @@ mod tests {
     }
 
     #[test]
-    fn loss_pressure_uses_current_interval_only_and_survives_counter_restart() {
-        let old = PacketCount {
-            link: LinkId(42),
-            sent: 90_000,
-            lost: 6000,
+    fn network_polls_consume_distinct_pongs_and_disjoint_packet_deltas() {
+        let start = Instant::now();
+        let mut window = None;
+        let mut sample = |ms, pong, sent, lost| {
+            NetworkWindow::sample(
+                &mut window,
+                (LinkId(42), 1, 1),
+                start + Duration::from_millis(ms),
+                Some(start + Duration::from_millis(pong)),
+                Some(80),
+                PacketCount { sent, lost },
+            )
         };
-        let fresh = PacketCount { sent: 90_100, ..old };
-        assert_eq!(fresh.loss_since(old), Some(0.));
-        assert_eq!(PacketCount { lost: 6003, ..fresh }.loss_since(old), Some(3.));
-        assert_eq!(
-            PacketCount {
-                link: LinkId(44),
-                ..fresh
-            }
-            .loss_since(old),
-            None
-        );
-        assert_eq!(old.loss_since(fresh), None);
-        assert_eq!(fresh.loss_since(fresh), None);
+        assert_eq!(sample(0, 0, 90_000, 6000), (None, None));
+        assert_eq!(sample(200, 0, 90_002, 6001), (None, None));
+        assert_eq!(sample(400, 0, 90_002, 6002), (None, None));
+        assert_eq!(sample(600, 500, 90_002, 6002), (Some(80), None));
+        assert_eq!(sample(800, 500, 90_002, 6003), (None, None));
+        assert_eq!(sample(1000, 1000, 90_100, 6003), (Some(80), Some(3.)));
+        assert_eq!(sample(1200, 500, 90_200, 6003), (None, Some(0.)));
+        assert_eq!(sample(1400, 1000, 90_200, 6003), (None, None));
+        assert_eq!(sample(1600, 1500, 3, 0), (None, None));
+        assert_eq!(sample(1800, 1500, 103, 2), (None, Some(2.)));
+        assert_eq!(sample(4000, 2000, 300, 100), (None, None));
+        assert_eq!(sample(4200, 2500, 300, 100), (None, None));
+    }
+
+    #[test]
+    fn route_and_geometry_changes_rebaseline_even_if_counts_increase() {
+        let now = Instant::now();
+        let mut window = None;
+        for (i, (link, route, geometry)) in [(1, 1, 1), (2, 1, 1), (2, 2, 1), (2, 2, 2)].into_iter().enumerate() {
+            let at = now + Duration::from_millis(i as u64 * 200);
+            let counts = PacketCount {
+                sent: 100 * i as u64,
+                lost: 10 * i as u64,
+            };
+            assert_eq!(
+                NetworkWindow::sample(
+                    &mut window,
+                    (LinkId(link), route, geometry),
+                    at,
+                    Some(at),
+                    Some(900),
+                    counts
+                ),
+                (None, None)
+            );
+        }
     }
 }

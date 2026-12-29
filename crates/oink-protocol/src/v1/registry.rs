@@ -144,6 +144,8 @@ pub const CAPABILITIES: &[&str] = &[
     "oink.display-workspace/1",
     "oink.display-adaptive/1",
     "oink.display-continuity/1",
+    "oink.display-rejoin-ack/1",
+    "oink.display-timing-diagnostics/1",
 ];
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Stream {

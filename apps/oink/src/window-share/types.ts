@@ -95,8 +95,22 @@ export interface InputLatency {
   samples: number;
   source: WindowSession['direction'];
 }
+export type TimingStage = 'waiting_input' | 'outside_display' | 'waiting_delivery' | 'waiting_capture'
+  | 'waiting_presentation' | 'clock_uncertain' | 'unmatched' | 'measuring' | 'waiting_peer' | 'waiting_anchor';
+/** Recent activity only. A null counter is unavailable, not an observed zero. */
+export interface TimingDiagnostics {
+  revision: number;
+  stage: TimingStage;
+  mac_inputs: number | null;
+  windows_inputs: number | null;
+  delivered_inputs: number | null;
+  fresh_frames: number | null;
+  presented_frames: number | null;
+  matched_samples: number | null;
+}
 export interface DisplayPerformance {
   latency?: InputLatency | null;
+  timing?: TimingDiagnostics | null;
   encoder: EncoderSample | null;
   viewer: ViewerSample | null;
   rtt_ms: number | null;

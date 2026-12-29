@@ -18,13 +18,25 @@
 }
 .display-metrics dl { margin: 0; display: grid; gap: 4px 24px; }
 .display-metrics dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.display-metrics dl > div[title] { cursor: help; }
-.display-metrics dl > div[title]:first-child dt { text-decoration: underline dotted; text-underline-offset: 3px; }
-.display-metrics dl > div[title] dd { flex-shrink: 0; max-width: 55%; }
+.display-metrics p { margin: 0; text-wrap: pretty; }
 .display-metrics dd {
-  margin: 0; text-align: end; font-weight: 550; color: var(--ok-text);
+  margin: 0; flex-shrink: 0; max-width: 55%; text-align: end; font-weight: 550; color: var(--ok-text);
   font-variant-numeric: tabular-nums; text-wrap: balance;
 }
+
+.display-timing {
+  margin-bottom: 7px; padding-bottom: 3px; border-bottom: 1px solid var(--ok-line-2);
+}
+.display-timing__reading { display: grid; gap: 4px 24px; align-items: baseline; }
+.display-timing__reading > dl:first-child dt { color: var(--ok-text); font-weight: 550; }
+.display-timing__details summary {
+  cursor: pointer; color: var(--ok-accent-text); font-weight: 550;
+  padding-block: 5px; width: fit-content; max-width: 100%;
+}
+.display-timing__details summary:hover { text-decoration: underline; text-underline-offset: 3px; }
+.display-timing__details summary:focus-visible { outline: 2px solid currentColor; outline-offset: -1px; }
+.display-timing__details dl { margin-block: 6px; }
+.display-timing__details p:last-child { margin-bottom: 5px; max-width: 75ch; }
 
 /* The native picture covers the entire stage. Expand the measured toolbar
    itself instead of positioning a popup on top of the picture window. */
@@ -38,14 +50,32 @@
 .window-viewer__toolbar:has(> .display-metrics) {
   flex-wrap: wrap; padding-top: 6px; row-gap: 6px; max-height: 50vh; overflow-y: auto;
 }
+.window-viewer__toolbar:has(> .display-metrics) .window-viewer__source { flex: 1 1 0; }
 .window-viewer__toolbar > .display-metrics {
   order: 1; color: #bdc1c9; border-color: #ffffff1c;
   max-height: calc(50vh - 50px); overflow-y: auto; scrollbar-gutter: stable;
 }
-.window-viewer__toolbar .display-metrics dd { color: #f2f2f1; }
+.window-viewer__toolbar .display-timing { border-color: #ffffff1c; }
+.window-viewer__toolbar .display-timing__details summary { color: #9fcaff; }
+.window-viewer__toolbar .display-metrics dd,
+.window-viewer__toolbar .display-timing__reading > dl:first-child dt { color: #f2f2f1; }
+
+/* In Follow, every change in toolbar height triggers a new picture size and
+   invalidates timing. Budget room for wrapped messages even between samples. */
+.window-viewer__toolbar .display-metrics[data-follow] { height: 19lh; }
+.window-viewer__toolbar .display-metrics[data-follow]:has(details[open]) { height: 31lh; }
 @media (min-width: 500px) {
-  .window-viewer__toolbar .display-metrics dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .window-viewer__toolbar .display-metrics > dl,
+  .window-viewer__toolbar .display-timing__details dl,
+  .window-viewer__toolbar .display-timing__reading > dl:last-child { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .window-viewer__toolbar .display-metrics[data-follow] { height: 12lh; }
+  .window-viewer__toolbar .display-metrics[data-follow]:has(details[open]) { height: 21lh; }
 }
 @media (min-width: 760px) {
-  .window-viewer__toolbar .display-metrics dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .window-viewer__toolbar .display-metrics > dl,
+  .window-viewer__toolbar .display-timing__details dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .window-viewer__toolbar .display-timing__reading { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .window-viewer__toolbar .display-timing__reading > :last-child { grid-column: span 2; }
+  .window-viewer__toolbar .display-metrics[data-follow] { height: 9lh; }
+  .window-viewer__toolbar .display-metrics[data-follow]:has(details[open]) { height: 16lh; }
 }

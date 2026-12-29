@@ -22,7 +22,10 @@ mod workspace;
 use crate::{
     api::{ApiError, ApiEvent, ApiResult},
     node::{Node, lock},
-    streams::{StreamModule, window_share::WindowStreams},
+    streams::{
+        StreamModule,
+        window_share::{LaneLoss, WindowStreams},
+    },
     threads::input::InputCommand,
 };
 use layout_restore::LayoutGuard;
@@ -1059,7 +1062,11 @@ impl Owner {
                     return;
                 }
                 if let Err(error) = result {
-                    self.close(Some(error), true).await;
+                    if self.recovery_deadline().is_some() && media::transient(&error) {
+                        self.transport_lost().await;
+                    } else {
+                        self.close(Some(error), true).await;
+                    }
                     return;
                 }
                 if let Err(reason) = self.verify_answer_screen().await {
@@ -1105,7 +1112,16 @@ impl Owner {
                 self.publish();
             }
             Command::Answer { id, epoch, sdp, reply } => {
-                if !self.can_confirm() || !lock(&self.handle.snapshot).transport_current(&id, epoch) {
+                if !lock(&self.handle.snapshot).transport_current(&id, epoch) {
+                    let _ = reply.send(Err(state_error("The viewer offer has expired")));
+                    return;
+                }
+                if !self.can_confirm() {
+                    if self.session.as_ref().is_some_and(|s| {
+                        s.view.direction == WindowDirection::Viewer && s.view.state == WindowState::Connecting
+                    }) {
+                        self.continue_recovery().await;
+                    }
                     let _ = reply.send(Err(state_error("The viewer offer has expired")));
                     return;
                 }
@@ -1248,13 +1264,14 @@ impl Owner {
             .is_some_and(|s| s.view.state == WindowState::Reconnecting)
             && !matches!(
                 action,
-                Action::Close { .. } | Action::Rejoin { .. } | Action::Reoffer { .. }
+                Action::Close { .. } | Action::Rejoin { .. } | Action::RejoinAck { .. } | Action::Reoffer { .. }
             )
         {
             return;
         }
         match action {
             Action::Rejoin { epoch, .. } => self.peer_rejoin(peer, epoch).await,
+            Action::RejoinAck { epoch, .. } => self.peer_receipt(peer, epoch),
             Action::Reoffer {
                 epoch, geometry, sdp, ..
             } => self.accept_reoffer(epoch, geometry, sdp),
@@ -1759,13 +1776,12 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
                 .session
                 .as_ref()
                 .is_some_and(|s| s.sender.is_some() && s.view.state == WindowState::Ready);
-            let deadline = owner.recovery_deadline();
+            let deadline = owner.recovery_wake();
             let mut check_bounds = false;
             let mut refresh_peers = false;
             let mut check_dock = false;
             let mut sample = false;
             let mut terminal_loss = false;
-            let mut transient_loss = false;
             tokio::select! {
                 _=stop.changed()=>break,
                 _=tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some()=>{},
@@ -1807,19 +1823,13 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
                         Some(ModuleEvent::LinkReady { link, peer }) => owner.streams.link_ready(link, peer),
                         Some(ModuleEvent::LinkLost { link, peer, reason }) => {
                             if owner.streams.active_link(peer) == Some(link) && owner.session.as_ref().is_some_and(|s| s.view.peer == peer) {
-                                transient_loss = recovery::recoverable_link_loss(reason);
-                                terminal_loss = !transient_loss;
+                                terminal_loss = !recovery::recoverable_link_loss(reason);
                             }
                             owner.streams.link_lost(link, peer, reason);
                         },
                         Some(ModuleEvent::Inbound(s)) => owner.streams.inbound(s),
                         Some(ModuleEvent::InboundLow(op)) => owner.streams.inbound_low(*op),
-                        Some(ModuleEvent::StreamClosed { stream, reason }) => {
-                            if reason == oink_network::link::StreamClosed::LinkLost && owner.session.as_ref().is_some_and(|s| owner.streams.active_link(s.view.peer) == Some(stream.link)) {
-                                transient_loss = true;
-                            }
-                            owner.streams.stream_closed(stream, reason);
-                        },
+                        Some(ModuleEvent::StreamClosed { stream, reason }) => owner.streams.stream_closed(stream,reason),
                         Some(_) => {},
                         None => break,
                     }
@@ -1838,14 +1848,11 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
                 *lock(&owner.handle.sources) = owner.streams.display_sources();
             }
             let actions = owner.streams.poll();
-            let closed = owner.streams.take_closed();
-            let lane_closed = owner.session.as_ref().is_some_and(|s| closed.contains(&s.view.peer));
-            if transient_loss && lane_closed {
-                owner.transport_lost().await;
+            let loss = owner.streams.take_loss(owner.session.as_ref().map(|s| s.view.peer));
+            owner.reconcile_transport(check_dock, loss, terminal_loss).await;
+            if check_bounds && owner.recovery_deadline().is_none() {
+                owner.observe_network();
             }
-            owner
-                .reconcile_transport(check_dock, lane_closed && !transient_loss, terminal_loss)
-                .await;
             // Input and a pending drag tail must not outrun the periodic
             // check. The native query reads a snapshot, never waits on AppKit.
             let check_bounds = check_bounds

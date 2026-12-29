@@ -27,6 +27,10 @@ pub const WORKSPACE_CAPABILITY: &str = "oink.display-workspace/1";
 pub const ADAPTIVE_DISPLAY_CAPABILITY: &str = "oink.display-adaptive/1";
 /// Exact-session recovery and optional input→presentation correlation.
 pub const CONTINUITY_CAPABILITY: &str = "oink.display-continuity/1";
+/// A viewer positively acknowledges the source's rejoin on the replacement link.
+pub const REJOIN_ACK_CAPABILITY: &str = "oink.display-rejoin-ack/1";
+/// Optional aggregate progress on the existing presentation timing exchange.
+pub const TIMING_DIAGNOSTICS_CAPABILITY: &str = "oink.display-timing-diagnostics/1";
 pub const DEFAULT_VIDEO_FPS: u32 = 30;
 pub const MAX_VIDEO_FPS: u32 = 240;
 pub const MAX_VIDEO_EDGE: u32 = 4096;
@@ -422,11 +426,44 @@ pub struct InputLatency {
     pub source: WindowDirection,
 }
 
+/// Why the current visible picture does or does not have a timing sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimingStage {
+    WaitingInput,
+    OutsideDisplay,
+    WaitingDelivery,
+    WaitingCapture,
+    WaitingPresentation,
+    ClockUncertain,
+    Unmatched,
+    Measuring,
+    WaitingPeer,
+    WaitingAnchor,
+}
+
+/// Recent evidence only. None means not observed, not zero. This is a local
+/// projection; a peer cannot claim counters on behalf of the other endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimingDiagnostics {
+    pub revision: u64,
+    pub stage: TimingStage,
+    pub mac_inputs: Option<u32>,
+    pub windows_inputs: Option<u32>,
+    pub delivered_inputs: Option<u32>,
+    pub fresh_frames: Option<u32>,
+    pub presented_frames: Option<u32>,
+    pub matched_samples: Option<u32>,
+}
+
 /// Read-only local IPC view. Each endpoint supplies its own heartbeat RTT.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayPerformance {
     #[serde(default)]
     pub latency: Option<InputLatency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<TimingDiagnostics>,
     pub encoder: Option<EncoderSample>,
     pub viewer: Option<ViewerSample>,
     pub rtt_ms: Option<u32>,

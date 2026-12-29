@@ -1784,6 +1784,109 @@ fn manual_update_interrupts_pending_native_drag_and_keeps_injection_dormant_unti
 }
 
 #[test]
+fn display_timing_links_only_physical_w0_to_accepted_native_delivery() {
+    use oink_foundation::{
+        Point,
+        input::{InputEvent, SourceKind},
+        window_share::{WindowDirection, WindowGeometry, WindowRect, WindowSurface},
+    };
+    let (mut viewer, _, _writer) = target_cursor_fixture();
+    let win = viewer.driver.local;
+    let mac = peer();
+    let id = "a".repeat(32);
+    let rect = WindowRect {
+        x: 0.,
+        y: 0.,
+        width: 1000.,
+        height: 600.,
+    };
+    let capture = Arc::new(display::Tap::new(&id, mac, WindowDirection::Viewer, 3, rect));
+    viewer.driver.shared.display_tap.force_push(Arc::downgrade(&capture));
+    viewer.driver.refresh();
+    viewer.driver.capture_available(true);
+    let (out, mut owner) = tokio::sync::mpsc::channel(8);
+    viewer.driver.command(InputCommand::WindowShareOutput(out));
+    viewer.driver.command(InputCommand::WindowShareSurface {
+        peer: mac,
+        surface: WindowSurface {
+            session_id: id.clone(),
+            geometry_revision: 3,
+            content_rect: rect,
+            focused: true,
+            visible: true,
+            media_ready: true,
+        },
+    });
+    // Installation can position the cursor. That placement and external
+    // synthetic moves can route, but neither is a hardware origin.
+    let mut event = CapturedEvent {
+        event: InputEvent::PointerDelta { dx: 0., dy: 0. },
+        physical: false,
+        source: SourceKind::Mouse,
+        time_us: 0,
+        cursor: Some(Point::new(350., 200.)),
+    };
+    viewer.driver.event(&event);
+    while owner.try_recv().is_ok() {}
+    assert!(capture.drain().next().is_none());
+    event.physical = true;
+    event.cursor = Some(Point::new(450., 250.));
+    {
+        let _clock = oink_input::source_time::CaptureScope::new(CaptureTime(42_000));
+        viewer.driver.event(&event);
+    }
+    let (destination, input) = owner.try_recv().unwrap();
+    assert_eq!((destination, input.origin), (mac, fixture_boot(win)));
+    let mark = capture.drain().next().unwrap();
+    assert_eq!((mark.sequence, mark.at_us), (input.sequence, 42_000));
+
+    let backend = Arc::new(oink_test_support::input::FakeInput::new());
+    let mut source = Harness::with_local(mac, backend.clone());
+    let delivered = Arc::new(display::Tap::new(&id, win, WindowDirection::Source, 3, rect));
+    source.driver.shared.display_tap.force_push(Arc::downgrade(&delivered));
+    source.driver.refresh();
+    source.driver.command(InputCommand::Paused(false));
+    source
+        .driver
+        .command(InputCommand::PeerAdmission(fixture_admission(win, LinkId(2))));
+    let (out, _owner) = tokio::sync::mpsc::channel(4);
+    source.driver.command(InputCommand::WindowShareOutput(out));
+    source.driver.command(InputCommand::WindowShareSource {
+        session_id: id,
+        peer: win,
+        geometry: WindowGeometry {
+            revision: 3,
+            rtp_timestamp: Some(5),
+            rect,
+            width: 1000,
+            height: 600,
+        },
+    });
+    // The real terminal rejects a duplicate before the native FIFO. Only
+    // completion of the accepted move can publish its delivery mark.
+    source.driver.command(InputCommand::WindowShareInput(input.clone()));
+    source.driver.command(InputCommand::WindowShareInput(input));
+    source
+        .driver
+        .inject
+        .read_cursor(0)
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(
+        backend
+            .take_injected()
+            .iter()
+            .filter(|e| matches!(e, InjectEvent::MoveTo { .. } | InjectEvent::MoveToWithDelta { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        delivered.drain().map(|i| i.sequence).collect::<Vec<_>>(),
+        [mark.sequence]
+    );
+}
+
+#[test]
 fn native_drag_releases_window_share_input_without_retiring_the_extended_display() {
     use oink_foundation::window_share::{WindowGeometry, WindowInput, WindowInputEvent, WindowRect};
     use oink_input::KeyCode;

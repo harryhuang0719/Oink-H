@@ -129,6 +129,11 @@ impl Owner {
             })
             .collect::<Vec<_>>();
         if !retired.is_empty() {
+            // A group transition may re-admit the same C0. Neither a new
+            // local membership nor a re-added peer inherits its old proof.
+            let local_retired = retired.contains(&self.identity.id());
+            crate::node::lock(&self.shared.display_fact_links)
+                .retain(|peer, _| !local_retired && !retired.contains(peer));
             self.shared.retired_display_members.publish(retired);
             if self.author_group_registers {
                 self.config
@@ -1134,7 +1139,9 @@ impl Owner {
 #[cfg(test)]
 mod display_tests {
     use super::*;
-    use crate::config_module::runtime::tests::{display, same_group, start, stop};
+    use crate::config_module::runtime::tests::{
+        Running, display, ready, same_group, set_application_failure, start, stop, until,
+    };
 
     #[test]
     fn a_stale_native_key_or_virtual_monitor_cannot_survive_enumeration() {
@@ -1153,16 +1160,31 @@ mod display_tests {
         assert!(!raw.contains_key(&25));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn recovery_dock_reserves_the_exact_slot_but_requires_current_link_facts() {
-        use crate::config_module::runtime::tests::until;
+    async fn docked_pair() -> (Vec<Running>, Arc<DisplayDock>) {
         use oink_foundation::Point;
         let nodes = start(same_group(2)).await;
+        assert!(until(|| ready(&nodes)).await);
+        for node in &nodes {
+            node.group.hold_periodic_facts();
+        }
         let mac = nodes[0].links.id();
         let boot = nodes[1].links.boot();
         let peer = boot.device_id;
         let group = &nodes[0].group;
-        group.initialize_displays(vec![display("main")]).unwrap();
+        group
+            .call(|owner| {
+                owner
+                    .local
+                    .edit(|raw| {
+                        raw.insert(7, RawValue::from("macos"));
+                        Ok(())
+                    })
+                    .map_err(internal)?;
+                owner.displays_changed(vec![display("main")])
+            })
+            .unwrap();
+        let main = ScreenId::new(mac, "main");
+        assert!(until(|| nodes[1].group.applied().layout.screen(&main).is_some()).await);
         nodes[1]
             .group
             .call(|owner| {
@@ -1203,28 +1225,45 @@ mod display_tests {
             )
             .unwrap();
 
+        let before = group.applied();
+        let receipt = Arc::new(DisplayDock {
+            source: ScreenId::new(mac, "virtual"),
+            target,
+            boot,
+            viewer: Rect::new(-800., 0., 800., 600.),
+            roster_digest: before.roster_digest,
+            viewer_token: "physical-panel".into(),
+            desktop: before.layout.clone(),
+        });
+        let mut extra = display("virtual");
+        extra.bounds.x = -800.;
+        extra.is_virtual = true;
+        extra.is_primary = false;
+        assert!(group.bind_display_dock(&receipt));
+        group.initialize_displays(vec![display("main"), extra]).unwrap();
+        assert!(
+            until(|| {
+                group.applied().version == nodes[1].group.applied().version
+                    && nodes[1].group.display_workspace_status(nodes[0].links.boot()) == DockStatus::Current
+                    && group.display_dock_current(peer, "virtual", "panel")
+            })
+            .await
+        );
+        (nodes, receipt)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_dock_reserves_the_exact_slot_but_requires_current_link_facts() {
+        let (nodes, receipt) = docked_pair().await;
+        let mac = nodes[0].links.id();
+        let boot = receipt.boot;
+        let peer = boot.device_id;
+        let group = &nodes[0].group;
         // One actor turn: no network timer can republish the missing facts
         // or repair an accidental translation between the assertions.
         let check = group.clone();
         group
             .call(move |owner| {
-                let before = check.applied();
-                let receipt = Arc::new(DisplayDock {
-                    source: ScreenId::new(mac, "virtual"),
-                    target,
-                    boot,
-                    viewer: Rect::new(-800., 0., 800., 600.),
-                    roster_digest: before.roster_digest,
-                    viewer_token: "physical-panel".into(),
-                    desktop: before.layout.clone(),
-                });
-                let mut extra = display("virtual");
-                extra.bounds.x = -800.;
-                extra.is_virtual = true;
-                extra.is_primary = false;
-                let actual = vec![display("main"), extra];
-                assert!(check.bind_display_dock(&receipt));
-                owner.displays_after_arrangement(actual.clone(), &[], Some(receipt.clone()))?;
                 let status = || check.display_dock_status(peer, "virtual", "panel");
                 assert_eq!(status(), DockStatus::Current);
                 let link = owner.peer_link(boot).unwrap();
@@ -1235,16 +1274,29 @@ mod display_tests {
                 crate::node::lock(&owner.shared.display_fact_links).remove(&peer);
                 assert_eq!(status(), DockStatus::Waiting);
                 assert!(!check.display_dock_current(peer, "virtual", "panel"));
-                owner.displays_after_arrangement(actual, &[], Some(receipt.clone()))?;
+                owner.displays_after_arrangement(owner.displays.clone(), &[], Some(receipt.clone()))?;
                 assert!(Arc::ptr_eq(&receipt, &check.display_dock().unwrap()));
                 for device in [mac, peer] {
                     assert_eq!(
-                        before.layout.device_transform(device),
+                        receipt.desktop.device_transform(device),
                         check.applied().layout.device_transform(device)
                     );
                 }
-                owner.control(link, &packet((*fresh).clone())).map_err(internal)?;
+                let mut changes = check.subscribe();
+                let mut conflict = fresh.raw().clone();
+                conflict.remove(&25);
+                owner
+                    .control(link, &packet(dto::DeviceFacts::from_raw(conflict).unwrap()))
+                    .map_err(internal)?;
+                assert_eq!(status(), DockStatus::Waiting);
+                let identical = packet((*fresh).clone());
+                owner.control(link, &identical).map_err(internal)?;
                 assert_eq!(status(), DockStatus::Current);
+                assert!(matches!(changes.0.try_recv(), Ok(ConfigChange::Facts {
+                    device, capabilities_changed: false
+                }) if device == peer));
+                owner.control(link, &identical).map_err(internal)?;
+                assert!(changes.0.try_recv().is_err());
                 let mut other_boot = boot;
                 other_boot.nonce[0] ^= 1;
                 assert_eq!(check.display_workspace_status(other_boot), DockStatus::Revoked);
@@ -1263,6 +1315,163 @@ mod display_tests {
                 Ok(())
             })
             .unwrap();
+        stop(&nodes).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_dock_survives_a_real_direct_relink_until_fresh_facts_or_revocation() {
+        use oink_network::link::LinkState;
+        let (nodes, receipt) = docked_pair().await;
+        let group = &nodes[0].group;
+        let viewer = &nodes[1].group;
+        let peer = receipt.boot.device_id;
+        let remote = [receipt.boot, nodes[0].links.boot()];
+        let original = [0, 1].map(|i| nodes[i].group.display_workspace_link(remote[i]).unwrap());
+        let status = || group.display_dock_status(peer, "virtual", "panel");
+        let reserved = || {
+            assert!(Arc::ptr_eq(&receipt, &group.display_dock().unwrap()));
+            let state = group.applied();
+            assert_eq!(state.roster_digest, receipt.roster_digest);
+            for boot in remote {
+                assert_eq!(
+                    state.layout.device_transform(boot.device_id),
+                    receipt.desktop.device_transform(boot.device_id)
+                );
+            }
+        };
+
+        // Delay only the actual C0 Facts frames. Let TLS, greeting, signed
+        // admission, Ready and publication of the online rows run normally.
+        for node in &nodes {
+            node.group
+                .call(|owner| {
+                    owner.held_config_facts = Some(Vec::new());
+                    Ok(())
+                })
+                .unwrap();
+        }
+        nodes[1].links.disconnect(original[1], Disconnect::ControlStreamFailed);
+        assert!(
+            until(|| {
+                ready(&nodes)
+                    && nodes.iter().enumerate().all(|(i, node)| {
+                        let links = node.links.links();
+                        let Some(entry) = links.by_peer(remote[i].device_id) else {
+                            return false;
+                        };
+                        let link = entry.link;
+                        link != original[i]
+                            && entry.peer_boot == remote[i]
+                            && entry.path == LinkPath::Direct
+                            && entry.state == LinkState::Ready
+                            && node
+                                .group
+                                .call(move |owner| {
+                                    Ok(owner
+                                        .held_config_facts
+                                        .as_ref()
+                                        .unwrap()
+                                        .iter()
+                                        .any(|(id, _)| *id == link))
+                                })
+                                .unwrap()
+                    })
+            })
+            .await
+        );
+        let replacement = [0, 1].map(|i| nodes[i].links.links().by_peer(remote[i].device_id).unwrap().link);
+        for (i, node) in nodes.iter().enumerate() {
+            assert_eq!(node.group.display_workspace_link(remote[i]), Err(DockStatus::Waiting));
+            assert_eq!(node.group.display_workspace_boot(remote[i].device_id), None);
+        }
+        assert_eq!(status(), DockStatus::Waiting);
+        group
+            .initialize_displays(group.local_displays().displays.clone())
+            .unwrap();
+        reserved();
+
+        let deliver = |i: usize| {
+            let link = replacement[i];
+            nodes[i]
+                .group
+                .call(move |owner| {
+                    for (id, frame) in owner.held_config_facts.take().unwrap() {
+                        if id == link {
+                            owner.control(id, &frame).map_err(internal)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        };
+        deliver(1);
+        assert_eq!(viewer.display_workspace_link(remote[1]), Ok(replacement[1]));
+        assert_eq!(status(), DockStatus::Waiting);
+
+        // A native projection retry races the first viewer proof. Its
+        // eventual publication must suffice without waiting for a 5s resend.
+        set_application_failure(&nodes[0], true);
+        assert!(
+            group
+                .edit_layout(
+                    Box::new(|layout| layout.settings.walls = !layout.settings.walls),
+                    dto::LayoutSource::Manual,
+                )
+                .is_err()
+        );
+        deliver(0);
+        assert_eq!(status(), DockStatus::Waiting);
+        set_application_failure(&nodes[0], false);
+        assert!(until(|| status() == DockStatus::Current).await);
+        assert_eq!(group.display_workspace_link(remote[0]), Ok(replacement[0]));
+        reserved();
+
+        let pause = dto::LocalPauseState::from_raw(
+            [
+                (1, true.write()),
+                (2, dto::PauseReason::LocalUser.write()),
+                (3, 2u64.write()),
+            ]
+            .into(),
+        )
+        .unwrap();
+        viewer
+            .publish_local_owner(viewer.local_facts().preferences().unwrap().unwrap().0, pause)
+            .unwrap();
+        assert!(until(|| status() == DockStatus::Revoked).await);
+        reserved();
+        // Revocation is immediate even when the applied member table still
+        // shows the old pair and the same authenticated link is alive.
+        set_application_failure(&nodes[0], true);
+        assert!(group.remove_member(peer).is_err());
+        assert!(group.applied().members.contains(&peer));
+        assert_eq!(group.display_workspace_link(receipt.boot), Err(DockStatus::Revoked));
+        set_application_failure(&nodes[0], false);
+        assert!(until(|| !group.applied().members.contains(&peer)).await);
+        assert_eq!(group.display_workspace_link(receipt.boot), Err(DockStatus::Revoked));
+        assert_eq!(status(), DockStatus::Revoked);
+        group.release_display_dock(&receipt);
+        assert!(group.display_dock().is_none());
+        stop(&nodes).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_dock_rejects_a_replaced_local_panel_even_while_the_peer_is_offline() {
+        let (nodes, receipt) = docked_pair().await;
+        let group = &nodes[0].group;
+        let status = || group.display_dock_status(receipt.boot.device_id, "virtual", "panel");
+        group
+            .call(|owner| {
+                owner.sleep();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(status(), DockStatus::Waiting);
+        let mut actual = group.local_displays().displays.clone();
+        *actual.iter_mut().find(|d| d.is_primary).unwrap() = display("replacement");
+        group.initialize_displays(actual).unwrap();
+        assert_eq!(status(), DockStatus::Revoked);
+        group.release_display_dock(&receipt);
         stop(&nodes).await;
     }
 

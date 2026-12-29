@@ -9,7 +9,7 @@ use oink_display::{
     arrangement::{NativeConfiguration, NativeOrigin, overlaps},
     layout::{Layout, ScreenId},
 };
-use oink_foundation::{DeviceId, Point, Rect, window_share::WindowRect};
+use oink_foundation::{DeviceId, Point, Rect, session::Boot, window_share::WindowRect};
 use std::sync::{Arc, Weak};
 
 /// Retain the user's position across automatic corrections. A manual move
@@ -255,7 +255,8 @@ fn viewer_rect(layout: &Layout, local: DeviceId, target: &ScreenId) -> Option<Re
 }
 
 impl ConfigModule {
-    fn dock_candidate(&self, state: &AppliedState, local: DeviceId, peer: DeviceId, key: &str) -> Option<DisplayDock> {
+    fn dock_candidate(&self, state: &AppliedState, local: DeviceId, boot: Boot, key: &str) -> Option<DisplayDock> {
+        let peer = boot.device_id;
         if state.paused
             || state.emergency
             || state.members.len() != 2
@@ -266,7 +267,6 @@ impl ConfigModule {
         {
             return None;
         }
-        let boot = self.display_workspace_boot(peer)?;
         let members = self.members();
         let member = members
             .members
@@ -325,6 +325,10 @@ impl ConfigModule {
         let Some(dock) = self.display_dock() else {
             return DockStatus::Revoked;
         };
+        // Read the publication after its C0 proof. Otherwise the first
+        // Current can be paired with an offline snapshot missing the viewer
+        // owner, turning a harmless handoff into a terminal disagreement.
+        let proof = self.display_workspace_link(dock.boot);
         let state = self.applied();
         if dock.source.display != key
             || dock.target.device != peer
@@ -345,25 +349,31 @@ impl ConfigModule {
         }
         // Retain the receipt while C0 catches up. Only a new authenticated
         // single-panel observation can change Waiting to Current.
-        let status = self.display_workspace_status(dock.boot);
-        if status != DockStatus::Current {
-            return status;
+        let link = match proof {
+            Ok(link) => link,
+            Err(status) => return status,
+        };
+        let current = self.dock_candidate(&state, dock.source.device, dock.boot, key);
+        if !self.display_dock().is_some_and(|d| Arc::ptr_eq(&d, &dock)) {
+            return DockStatus::Revoked;
         }
-        let current = self.dock_candidate(&state, dock.source.device, peer, key);
-        if !current.is_some_and(|candidate| {
-            candidate.boot == dock.boot
-                && candidate.target == dock.target
-                && candidate.viewer == dock.viewer
-                && candidate.viewer_token == dock.viewer_token
-        }) {
-            // A loss can race the snapshot reads. A positive disagreement on
-            // a still-live link (including withdrawn CCD proof) is terminal.
-            return match self.display_workspace_status(dock.boot) {
-                DockStatus::Waiting => DockStatus::Waiting,
-                _ => DockStatus::Revoked,
-            };
+        match self.display_workspace_link(dock.boot) {
+            Err(status) => status,
+            Ok(now) if now != link => DockStatus::Waiting,
+            Ok(_)
+                if current.is_some_and(|candidate| {
+                    candidate.boot == dock.boot
+                        && candidate.target == dock.target
+                        && candidate.viewer == dock.viewer
+                        && candidate.viewer_token == dock.viewer_token
+                }) =>
+            {
+                DockStatus::Current
+            }
+            // A positive disagreement on the same live link (including
+            // withdrawn CCD proof) is terminal.
+            Ok(_) => DockStatus::Revoked,
         }
-        DockStatus::Current
     }
 }
 
@@ -404,7 +414,8 @@ impl DisplayDock {
         {
             return None;
         }
-        group.dock_candidate(&group.applied(), node.id(), peer, key)
+        let boot = group.display_workspace_boot(peer)?;
+        group.dock_candidate(&group.applied(), node.id(), boot, key)
     }
 
     fn seam(&self, state: &AppliedState) -> Option<Seam> {
@@ -490,14 +501,15 @@ pub(super) struct Dock {
 impl Dock {
     pub(super) fn register(node: &Node, receipt: DisplayDock) -> Result<Self, String> {
         let config = node.link_config().map_err(|_| super::screen::IDENTITY_LOST)?;
-        let current = config.dock_candidate(
-            &config.applied(),
-            node.id(),
-            receipt.target.device,
-            &receipt.source.display,
-        );
+        let link = config
+            .display_workspace_link(receipt.boot)
+            .map_err(|_| super::screen::IDENTITY_LOST)?;
+        let current = config.dock_candidate(&config.applied(), node.id(), receipt.boot, &receipt.source.display);
         let receipt = Arc::new(receipt);
-        if current.as_ref() != Some(receipt.as_ref()) || !config.bind_display_dock(&receipt) {
+        if current.as_ref() != Some(receipt.as_ref())
+            || config.display_workspace_link(receipt.boot) != Ok(link)
+            || !config.bind_display_dock(&receipt)
+        {
             return Err(super::screen::IDENTITY_LOST.into());
         }
         Ok(Self {

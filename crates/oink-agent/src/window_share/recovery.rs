@@ -7,8 +7,13 @@ use oink_foundation::GroupId;
 use oink_network::link::{LinkId, LinkPath, LinkState};
 use tokio::time::Instant as Deadline;
 
+mod join;
+use join::{Join, Signal};
+
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, debug_assertions))]
+mod transport_tests;
 
 const GRACE: Duration = Duration::from_secs(8);
 
@@ -36,30 +41,78 @@ struct Identity {
 struct Binding {
     identity: Identity,
     link: LinkId,
+    explicit_ack: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Progress {
+    DirectLink,
+    PeerReceipt,
+    Offer,
+    Capture,
+    Answer,
+    Picture,
 }
 
 /// A receipt is valid only on the very link on which we saw it. Deadlines
 /// survive further link flaps, even if SDP has already been exchanged.
 struct Hold {
     expires: Deadline,
-    announced: Option<LinkId>,
-    accepted: Option<LinkId>,
+    join: Join,
     negotiating: Option<LinkId>,
     source_confirmed: bool,
+    progress: Progress,
 }
 
 impl Hold {
-    fn new(expires: Deadline) -> Self {
+    fn new(expires: Deadline, direction: WindowDirection, explicit_ack: bool) -> Self {
         Self {
             expires,
-            announced: None,
-            accepted: None,
+            join: Join::new(direction, explicit_ack),
             negotiating: None,
             source_confirmed: false,
+            progress: Progress::DirectLink,
         }
     }
     fn agreed(&self, link: LinkId, now: Deadline) -> bool {
-        now < self.expires && self.accepted == Some(link) && self.announced == Some(link)
+        now < self.expires && self.join.agreed(link)
+    }
+    fn exchange(&mut self, link: LinkId, now: Deadline, id: &str, epoch: u32, mut post: impl FnMut(&Action) -> bool) {
+        if now >= self.expires || self.negotiating.is_some() {
+            return;
+        }
+        let Some(signal) = self.join.next(link, now) else {
+            return;
+        };
+        let id = id.to_owned();
+        let action = match signal {
+            Signal::Rejoin => Action::Rejoin { id, epoch },
+            Signal::Ack => Action::RejoinAck { id, epoch },
+        };
+        if post(&action) {
+            self.join.posted(signal);
+        }
+    }
+    fn advance(&mut self, progress: Progress) {
+        if self.progress != progress {
+            self.progress = progress;
+            tracing::info!(
+                ?progress,
+                remaining_ms = self.expires.saturating_duration_since(Deadline::now()).as_millis(),
+                "extended display recovery progress"
+            );
+        }
+    }
+    fn wake(&self) -> Deadline {
+        self.join
+            .retry_at
+            .filter(|_| self.negotiating.is_none())
+            .map_or(self.expires, |at| at.min(self.expires))
+    }
+    fn begin_negotiation(&mut self, link: LinkId, stage: Progress) {
+        self.negotiating = Some(link);
+        self.join.retry_at = None;
+        self.advance(stage);
     }
 }
 
@@ -112,6 +165,7 @@ impl Session {
                 boot: entry.peer_boot,
             },
             link: entry.link,
+            explicit_ack: entry.agreement.contains(REJOIN_ACK_CAPABILITY),
         });
         Ok(())
     }
@@ -142,7 +196,7 @@ impl Session {
         }
         let workspace = self.view.workspace.as_mut()?;
         workspace.transport_epoch = workspace.transport_epoch.checked_add(1)?;
-        self.recovery.hold = Some(Hold::new(expires));
+        self.recovery.hold = Some(Hold::new(expires, self.view.direction, binding.explicit_ack));
         self.view.state = WindowState::Reconnecting;
         self.view.offer_sdp = None;
         self.view.geometry.rtp_timestamp = None;
@@ -182,6 +236,10 @@ impl Session {
 }
 
 impl Owner {
+    pub(super) fn recovery_wake(&self) -> Option<Deadline> {
+        self.session.as_ref()?.recovery.hold.as_ref().map(Hold::wake)
+    }
+
     pub(super) fn recovery_deadline(&self) -> Option<Deadline> {
         self.session.as_ref().and_then(|s| s.recovery.deadline())
     }
@@ -200,6 +258,9 @@ impl Owner {
             return;
         }
         let Some(link) = hold.negotiating else { return };
+        let elapsed_ms = GRACE
+            .saturating_sub(hold.expires.saturating_duration_since(Deadline::now()))
+            .as_millis();
         let session = self.session.as_mut().expect("confirmed session");
         if let Some(binding) = session.recovery.binding.as_mut() {
             binding.link = link;
@@ -207,6 +268,7 @@ impl Owner {
         session.recovery.hold = None;
         tracing::info!(
             epoch = session.epoch(),
+            elapsed_ms,
             "extended display recovered on the original screen"
         );
         if session.view.direction == WindowDirection::Source && session.viewer.is_some() {
@@ -267,11 +329,11 @@ impl Owner {
         {
             return Err(screen::IDENTITY_LOST);
         }
-        match config.display_workspace_status(expected.boot) {
-            DockStatus::Revoked => return Err(request::INTERRUPTED),
-            DockStatus::Waiting => return Ok(None),
-            DockStatus::Current => {}
-        }
+        let proof = match config.display_workspace_link(expected.boot) {
+            Ok(link) => link,
+            Err(DockStatus::Waiting) => return Ok(None),
+            Err(_) => return Err(request::INTERRUPTED),
+        };
         let links = self.node.links().map_err(|_| request::INTERRUPTED)?.links();
         let Some(entry) = links.by_peer(peer) else {
             return Ok(None);
@@ -279,10 +341,12 @@ impl Owner {
         if entry.peer_boot != expected.boot || entry.path != LinkPath::Direct {
             return Err(request::INTERRUPTED);
         }
-        if entry.state != LinkState::Ready || self.streams.active_link(peer) != Some(entry.link) {
+        if entry.link != proof || entry.state != LinkState::Ready || self.streams.active_link(peer) != Some(entry.link)
+        {
             return Ok(None);
         }
-        if !self.streams.continuity(peer) {
+        if !self.streams.continuity(peer) || (binding.explicit_ack && !entry.agreement.contains(REJOIN_ACK_CAPABILITY))
+        {
             return Err(request::UNSUPPORTED);
         }
         if session.view.direction == WindowDirection::Source
@@ -302,7 +366,10 @@ impl Owner {
         match self.access_failure() {
             Some(request::INTERRUPTED) => Ok(None),
             Some(reason) => Err(reason),
-            None => Ok(Some(entry.link)),
+            // The dock and permission snapshots above are separate reads. A
+            // seamless replacement during them must supply its own evidence.
+            None if config.display_workspace_link(expected.boot) == Ok(proof) => Ok(Some(proof)),
+            None => Ok(None),
         }
     }
 
@@ -322,17 +389,26 @@ impl Owner {
 
     /// Replacements may be delivered as LinkReady without an intervening
     /// LinkLost. Never carry media authority directly onto the new link.
-    pub(super) async fn reconcile_transport(&mut self, inspect_dock: bool, lane_closed: bool, terminal: bool) {
+    pub(super) async fn reconcile_transport(&mut self, inspect_dock: bool, loss: Option<LaneLoss>, terminal: bool) {
         let Some(session) = self.session.as_ref() else { return };
         if lock(&self.handle.snapshot).stopping(&session.view.id) {
             self.close(None, true).await;
             return;
         }
-        if terminal {
+        if terminal || loss == Some(LaneLoss::Rejected) {
             self.close(Some(request::INTERRUPTED.into()), false).await;
             return;
         }
-        if session.recovery.pending() {
+        if let Some(hold) = session.recovery.hold.as_ref() {
+            if loss.is_some() {
+                if hold.negotiating.is_some() {
+                    // Losing either W0 half retires that SDP even on the same
+                    // logical link. Never replay a possibly accepted offer.
+                    self.hold_desktop().await;
+                } else if let Some(hold) = self.session.as_mut().and_then(|s| s.recovery.hold.as_mut()) {
+                    hold.join.reset_lane();
+                }
+            }
             return;
         }
         if let Some(reason) = self.access_failure() {
@@ -345,10 +421,10 @@ impl Owner {
             self.transport_lost().await;
             return;
         }
-        if lane_closed {
-            // A peer cancelling a lane on an otherwise healthy link is not a
-            // transient network loss. Malformed input must not open a new lane.
-            self.close(Some(request::INTERRUPTED.into()), false).await;
+        if loss.is_some() {
+            // A control reader can close before N0 publishes LinkLost. Only
+            // already-bound screens qualify; explicit Close stays terminal.
+            self.transport_lost().await;
         } else if inspect_dock && !self.dock_current() {
             if let Some(binding) = session.recovery.binding
                 && self
@@ -442,12 +518,18 @@ impl Owner {
     }
 
     pub(super) async fn interrupted(&mut self, id: &str, epoch: u32) -> ApiResult<()> {
-        if !self.session.as_ref().is_some_and(|s| {
-            s.view.id == id
-                && s.epoch() == epoch
-                && s.view.direction == WindowDirection::Viewer
-                && s.view.state == WindowState::Ready
-        }) || !lock(&self.handle.snapshot).viewer_at(id, epoch)
+        let Some(s) = self.session.as_ref().filter(|s| {
+            s.view.id == id && s.view.direction == WindowDirection::Viewer && epoch > 0 && epoch <= s.epoch()
+        }) else {
+            return Err(state_error("Retired viewer connection"));
+        };
+        // RTC and W0 observe loss independently. A second notice cannot
+        // start another generation, stop the window or extend the deadline.
+        if epoch < s.epoch() || s.view.state == WindowState::Reconnecting {
+            return Ok(());
+        }
+        if !(s.view.state == WindowState::Ready || (s.view.state == WindowState::Connecting && s.recovery.pending()))
+            || !lock(&self.handle.snapshot).viewer_at(id, epoch)
         {
             return Err(state_error("Retired viewer connection"));
         }
@@ -465,53 +547,85 @@ impl Owner {
         {
             self.hold_desktop().await;
         }
+        self.join_signal(peer, epoch, Signal::Rejoin);
+    }
+
+    pub(super) fn peer_receipt(&mut self, peer: DeviceId, epoch: u32) {
+        self.join_signal(peer, epoch, Signal::Ack);
+    }
+
+    fn join_signal(&mut self, peer: DeviceId, epoch: u32, signal: Signal) {
         let Some(session) = self
             .session
             .as_mut()
-            .filter(|s| s.epoch() == epoch && s.view.state == WindowState::Reconnecting)
+            .filter(|s| s.view.peer == peer && s.epoch() == epoch && s.view.state == WindowState::Reconnecting)
         else {
             return;
         };
-        if let Some(hold) = session.recovery.hold.as_mut() {
-            hold.accepted = self.streams.active_link(peer);
+        let Some(hold) = session
+            .recovery
+            .hold
+            .as_mut()
+            .filter(|h| h.negotiating.is_none() && Deadline::now() < h.expires)
+        else {
+            return;
+        };
+        if let Some(link) = self.streams.active_link(peer) {
+            hold.join.receive(link, signal);
         }
     }
 
     pub(super) async fn continue_recovery(&mut self) {
         let link = match self.gate() {
             Err(reason) => {
+                if let Some(s) = self.session.as_ref()
+                    && let Some(h) = s.recovery.hold.as_ref()
+                {
+                    tracing::warn!(stage=?h.progress,epoch=s.epoch(),reason,"extended display recovery ended");
+                }
                 self.close(Some(reason.into()), true).await;
                 return;
             }
             Ok(link) => link,
         };
-        let Some(session) = self.session.as_ref() else { return };
-        let Some(hold) = &session.recovery.hold else { return };
+        let Some(session) = self.session.as_mut() else { return };
+        let epoch = session.epoch();
+        let Some(hold) = session.recovery.hold.as_mut() else {
+            return;
+        };
         if hold.negotiating.is_some() {
             if link != hold.negotiating {
                 self.hold_desktop().await;
+            } else if session.view.state == WindowState::Ready {
+                hold.advance(Progress::Picture);
             }
             return;
         }
-        let Some(link) = link else { return };
-        let peer = session.view.peer;
-        let id = session.view.id.clone();
-        let epoch = session.epoch();
-        let session = self.session.as_mut().expect("held session");
-        let hold = session.recovery.hold.as_mut().expect("held transport");
-        if hold.announced != Some(link) {
-            if self
-                .streams
-                .send(peer, &Action::Rejoin { id: id.clone(), epoch })
-                .is_err()
-            {
+        let Some(link) = link else {
+            // Park the retry while awaiting C0; config events and the normal
+            // owner tick recheck readiness without spinning on a past timer.
+            hold.join.retry_at = None;
+            hold.advance(Progress::DirectLink);
+            return;
+        };
+        let now = Deadline::now();
+        let source = session.view.direction == WindowDirection::Source;
+        if !hold.agreed(link, now) || !source {
+            let peer = session.view.peer;
+            hold.exchange(link, now, &session.view.id, epoch, |action| {
+                self.streams.send(peer, action).is_ok()
+            });
+        }
+        if !hold.agreed(link, Deadline::now()) {
+            hold.advance(Progress::PeerReceipt);
+        } else if !source {
+            hold.advance(Progress::Offer);
+        } else {
+            hold.join.retry_at = None;
+            if session.resizing {
                 return;
             }
-            hold.announced = Some(link);
-        }
-        if hold.agreed(link, Deadline::now()) && !session.resizing && session.view.direction == WindowDirection::Source
-        {
-            hold.negotiating = Some(link);
+            hold.begin_negotiation(link, Progress::Capture);
             if let Err(error) = self.prepare_reoffer(link) {
                 self.close(Some(error.into()), true).await;
             }
@@ -615,7 +729,7 @@ impl Owner {
             if let Ok(media) = result {
                 media.sender.close().await;
             }
-            self.hold_desktop().await;
+            self.continue_recovery().await;
             return;
         }
         let media = match result {
@@ -632,6 +746,12 @@ impl Owner {
         let session = self.session.as_mut().expect("held source");
         session.sender = Some(media.sender);
         session.view.state = WindowState::Connecting;
+        session
+            .recovery
+            .hold
+            .as_mut()
+            .expect("negotiated source")
+            .advance(Progress::Answer);
         let action = Action::Reoffer {
             id,
             epoch,
@@ -654,7 +774,12 @@ impl Owner {
         else {
             return;
         };
-        session.recovery.hold.as_mut().expect("agreed").negotiating = Some(link);
+        session
+            .recovery
+            .hold
+            .as_mut()
+            .expect("agreed")
+            .begin_negotiation(link, Progress::Answer);
         session.view.geometry = geometry;
         session.view.source_window.rect = geometry.rect;
         session.view.state = WindowState::Connecting;

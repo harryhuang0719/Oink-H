@@ -576,11 +576,24 @@ impl Sender {
     }
 
     /// Fresh input-link measurements, not cumulative packet loss or media RTT.
+    /// Polls between heartbeats carry media pressure but no new RTT evidence.
     pub fn update_network(&self, rtt_ms: Option<u32>, loss_pct: Option<f64>) {
         let mut frames = lock(&self.frames.state);
-        if frames.rates.recent.is_some() && !frames.rates.idle {
-            frames.rates.budget.input.update(Instant::now(), rtt_ms, loss_pct);
+        let revision = self.frames.sent_revision.load(Ordering::Acquire);
+        if frames.closed
+            || self.state.closed.load(Ordering::Acquire)
+            || self.frames.hidden.load(Ordering::Acquire)
+            || revision == 0
+            || revision != frames.rates.revision
+        {
+            return;
         }
+        let capture = lock(&self.capture);
+        let Some(session) = capture.as_ref() else { return };
+        let sample = NetworkSample::new(Instant::now(), session.counters(), &self.frames, &frames);
+        frames
+            .rates
+            .poll_network(sample, rtt_ms, loss_pct, |percent| session.set_bitrate_percent(percent));
     }
 
     /// Append the fresh pictures accepted by the transport since the last poll.
@@ -1774,8 +1787,10 @@ const PLAYBACK_EXPIRY: Duration = Duration::from_secs(5);
 struct FrameRate {
     requested: u32,
     target: u32,
-    stressed: u8,
+    stressed: Option<DisplayPace>,
     stable: u8,
+    recovery_windows: u8,
+    last_raise: Option<Instant>,
     playback: Option<(u32, Instant)>,
     overloaded_reports: u8,
 }
@@ -1785,8 +1800,10 @@ impl Default for FrameRate {
         Self {
             requested: DEFAULT_FRAME_RATE,
             target: DEFAULT_FRAME_RATE,
-            stressed: 0,
+            stressed: None,
             stable: 0,
+            recovery_windows: 2,
+            last_raise: None,
             playback: None,
             overloaded_reports: 0,
         }
@@ -1795,11 +1812,12 @@ impl Default for FrameRate {
 
 impl FrameRate {
     fn reset(&mut self, fps: u32) {
-        self.requested = fps;
-        self.target = fps;
-        self.stressed = 0;
-        self.stable = 0;
-        self.overloaded_reports = 0;
+        *self = Self {
+            requested: fps,
+            target: fps,
+            playback: self.playback,
+            ..Self::default()
+        };
     }
 
     fn feedback(&mut self, sequence: u32, overloaded: bool, now: Instant) {
@@ -1827,11 +1845,8 @@ impl FrameRate {
         b: VideoCounters,
         now: Instant,
         interval: Duration,
-        network: bool,
+        network: Pressure,
     ) -> Option<(u32, DisplayPace)> {
-        if self.requested <= DEFAULT_FRAME_RATE {
-            return None;
-        }
         if self
             .playback
             .is_some_and(|(_, at)| now.saturating_duration_since(at) > PLAYBACK_EXPIRY)
@@ -1850,43 +1865,80 @@ impl FrameRate {
         let behind = encoded.saturating_sub(repeats) * 10 < demand * 9;
         let slow = mean_encode_us(a, b) * u64::from(self.target) > 1_000_000;
         let encoder = drops >= 2 || (behind && (busy * 20 >= demand.max(1) || slow));
-        let active = demand >= 12;
-        let reason = if active && self.overloaded_reports >= 2 {
+        if demand < 12 {
+            self.stressed = None;
+            self.stable = 0;
+            self.overloaded_reports = 0;
+            return None;
+        }
+        let reason = if self.overloaded_reports >= 2 {
             Some(DisplayPace::Viewer)
-        } else if active && encoder {
+        } else if encoder {
             Some(DisplayPace::Encoder)
-        } else if active && network {
+        } else if network >= Pressure::Congested {
             Some(DisplayPace::Network)
         } else {
             None
         };
         if let Some(reason) = reason {
             self.stable = 0;
-            self.stressed += 1;
-            // Viewer reports each already represent two seconds. Count two
-            // different reports, not a single report sampled twice.
-            if self.stressed < 2 && reason != DisplayPace::Viewer {
+            let repeated = self.stressed.replace(reason) == Some(reason);
+            // Viewer reports and critical network events already require two
+            // independent observations. Otherwise require two full windows.
+            if !repeated && reason != DisplayPace::Viewer && network != Pressure::Critical {
                 return None;
             }
-            self.stressed = 0;
+            self.stressed = None;
             self.overloaded_reports = 0;
             let lower = RATE_STEPS.iter().rev().copied().find(|&fps| fps < self.target)?;
+            // Do not immediately re-probe a ceiling the receiver/encoder
+            // failed to sustain, or a recent failed network upshift.
+            self.recovery_windows = if self
+                .last_raise
+                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(8))
+            {
+                12
+            } else if reason == DisplayPace::Network {
+                2
+            } else {
+                6
+            };
             return Some((lower, reason));
         }
-        self.stressed = 0;
-        if self.target == self.requested || self.overloaded_reports > 0 {
+        self.stressed = None;
+        let sent = b.sent.saturating_sub(a.sent);
+        if network != Pressure::Clear
+            || self.overloaded_reports > 0
+            || demand * 4 < expected * 3
+            || behind
+            || sent * 10 < demand * 9
+            || drops != 0
+            || busy * 20 >= demand
+        {
+            // Idle repeats, a stalled transport and an encoder running at
+            // capacity are not successful probes of the next rate.
             self.stable = 0;
             return None;
         }
-        // A quiet desktop is a good opportunity to restore headroom. There
-        // is no need to generate repeated frames to demonstrate capacity.
-        self.stable += 1;
-        if self.stable < 8 {
+        self.stable = self.stable.saturating_add(1);
+        if self.target == self.requested || self.stable < self.recovery_windows {
+            return None;
+        }
+        let next = RATE_STEPS
+            .iter()
+            .copied()
+            .find(|&fps| fps > self.target)?
+            .min(self.requested);
+        // Two in-flight frames can sustain more than one encoded frame per
+        // callback latency. Still leave headroom at the proposed cadence.
+        if mean_encode_us(a, b) * u64::from(next) > 1_800_000 {
+            self.stable = 0;
             return None;
         }
         self.stable = 0;
-        let next = RATE_STEPS.iter().copied().find(|&fps| fps > self.target)?;
-        Some((next.min(self.requested), DisplayPace::Steady))
+        self.last_raise = Some(now);
+        self.recovery_windows = 2;
+        Some((next, DisplayPace::Steady))
     }
 }
 
@@ -1902,101 +1954,184 @@ fn mean_encode_us(a: VideoCounters, b: VideoCounters) -> u64 {
 // samples from before sleep as current input-link or encoder measurements.
 const MEASUREMENT_EXPIRY: Duration = Duration::from_millis(2500);
 
-#[derive(Default)]
-struct InputPressure {
-    at: Option<Instant>,
-    recent: u8,
-    pending: bool,
+// Poll independently of the one-second cadence/reporting clock. A 500 ms
+// heartbeat normally spans two or three polls. Evidence is consumed only on
+// new observations, never by repeatedly reading the last measurement.
+const SIGNAL_LIFETIME: Duration = Duration::from_millis(1250);
+const CUT_INTERVAL: Duration = Duration::from_millis(800);
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Pressure {
+    #[default]
+    Clear,
+    Hold,
+    Congested,
+    Critical,
 }
 
-impl InputPressure {
-    fn update(&mut self, now: Instant, rtt_ms: Option<u32>, loss_pct: Option<f64>) {
-        let loss = loss_pct.filter(|v| (0.0..=100.0).contains(v));
-        if rtt_ms.is_none() && loss.is_none() {
-            *self = Self::default();
-            return;
-        }
-        if self.at.is_some_and(|at| now.duration_since(at) > MEASUREMENT_EXPIRY) {
-            self.recent = 0;
-        }
-        // Normal LAN RTT is 5–12 ms. Two high samples in three capture
-        // intermittent queues without reacting to a single 200+ ms outlier.
-        let high = rtt_ms.is_some_and(|ms| ms >= 50) || loss.is_some_and(|pct| pct >= 2.);
-        self.recent = ((self.recent << 1) | u8::from(high)) & 0b111;
-        self.at = Some(now);
-        self.pending = true;
-    }
+#[derive(Clone, Copy)]
+struct NetworkSample {
+    at: Instant,
+    pictures: u64,
+    fps: u64,
+    packets: u64,
+    repairs: u64,
+    requests: u64,
+    overflows: u64,
+    backlog: usize,
+}
 
-    fn take(&mut self, now: Instant) -> bool {
-        std::mem::take(&mut self.pending)
-            && self.at.is_some_and(|at| now.duration_since(at) <= MEASUREMENT_EXPIRY)
-            && self.recent & 1 != 0
-            && self.recent.count_ones() >= 2
+impl NetworkSample {
+    fn new(at: Instant, capture: capture::CaptureCounters, queue: &FrameQueue, frames: &Frames) -> Self {
+        Self {
+            at,
+            pictures: capture.screen_frames,
+            fps: capture.target_fps,
+            packets: queue.packets.load(Ordering::Relaxed),
+            repairs: queue.repairs.load(Ordering::Relaxed),
+            requests: queue.keyframe_requests.load(Ordering::Relaxed),
+            overflows: queue.overflows.load(Ordering::Relaxed),
+            backlog: frames.frames.len() + frames.markers.pending.len(),
+        }
     }
 }
 
-/// Change compression only on sustained recovery pressure. A resize IDR,
-/// a single lost packet and an idle desktop are not bandwidth estimates.
 struct VideoBudget {
     percent: u32,
-    pressure: u32,
-    stable: u32,
-    input: InputPressure,
-    congested: bool,
+    previous: Option<NetworkSample>,
+    rtt: Option<(Instant, u32)>,
+    loss: Option<(Instant, f64)>,
+    media: Option<Instant>,
+    last_cut: Option<Instant>,
+    period: Pressure,
 }
 
 impl Default for VideoBudget {
     fn default() -> Self {
         Self {
             percent: 100,
-            pressure: 0,
-            stable: 0,
-            input: InputPressure::default(),
-            congested: false,
+            previous: None,
+            rtt: None,
+            loss: None,
+            media: None,
+            last_cut: None,
+            period: Pressure::Clear,
         }
     }
 }
 
 impl VideoBudget {
-    fn observe(&mut self, a: VideoCounters, b: VideoCounters, now: Instant) -> Option<u32> {
+    fn reset(&mut self) {
+        *self = Self {
+            percent: self.percent,
+            ..Default::default()
+        };
+    }
+
+    fn observe(&mut self, b: NetworkSample, target: u32, rtt_ms: Option<u32>, loss_pct: Option<f64>) -> Option<u32> {
+        let a = self.previous.replace(b)?;
+        let now = b.at;
+        let elapsed = now.saturating_duration_since(a.at);
+        if elapsed.is_zero()
+            || elapsed > SIGNAL_LIFETIME
+            || a.fps != b.fps
+            || b.fps != u64::from(target)
+            || b.pictures.saturating_sub(a.pictures) < (12. * elapsed.as_secs_f64()).ceil().max(3.) as u64
+        {
+            self.reset();
+            self.previous = Some(b);
+            self.period = Pressure::Hold;
+            return None;
+        }
+
+        // 5–12 ms is normal on the measured LAN. A lone moderate outlier
+        // pauses recovery; a growing 26→63 queue or an extreme stall cuts now.
+        let recent = |at| now.saturating_duration_since(at) <= SIGNAL_LIFETIME;
+        let prior_rtt = self.rtt.filter(|(at, _)| recent(*at)).map(|(_, ms)| ms);
+        let prior_loss = self.loss.filter(|(at, _)| recent(*at)).map(|(_, pct)| pct);
+        let loss = loss_pct.filter(|pct| (0.0..=100.0).contains(pct));
+        if let Some(ms) = rtt_ms {
+            self.rtt = Some((now, ms));
+        }
+        if let Some(pct) = loss {
+            self.loss = Some((now, pct));
+        }
+        let delay = rtt_ms.is_some_and(|ms| ms >= 25);
+        let losing = loss.is_some_and(|pct| pct >= 2.);
+        let extreme = rtt_ms.is_some_and(|ms| ms >= 250) || loss.is_some_and(|pct| pct >= 10.);
+        let repeated_extreme = (rtt_ms.is_some_and(|ms| ms >= 250) && prior_rtt.is_some_and(|ms| ms >= 250))
+            || (loss.is_some_and(|pct| pct >= 10.) && prior_loss.is_some_and(|pct| pct >= 10.));
+
+        // Driver backlog and the pre-write queue are sampled off the capture
+        // path. A lone PLI (including duplicate FIRs), repair or IDR burst
+        // cannot throttle a healthy stream.
         let packets = b.packets.saturating_sub(a.packets);
         let repairs = b.repairs.saturating_sub(a.repairs);
-        let requests = b.keyframe_requests.saturating_sub(a.keyframe_requests);
-        let overflow = b.overflows.saturating_sub(a.overflows);
-        let moving = b.capture.screen_frames.saturating_sub(a.capture.screen_frames) >= 12;
-        if !moving {
-            self.input = InputPressure::default();
+        let overflows = b.overflows.saturating_sub(a.overflows);
+        let queueing = b.backlog >= 2;
+        let media = queueing || overflows > 0 || b.requests > a.requests || (repairs >= 5 && repairs * 100 >= packets);
+        let repeated_media = media && self.media.is_some_and(recent);
+        if media {
+            self.media = Some(now);
         }
-        let input = self.input.take(now);
-        let stress = input || requests > 0 || overflow > 0 || (repairs >= 10 && repairs * 100 >= packets);
-        let old = self.percent;
-        // Lower compression cost first. Only continued trouble at a reduced
-        // budget counts toward a cadence downshift.
-        self.congested = (input || packets >= 100) && stress && old < 100;
-        if (input || packets >= 100) && stress {
-            self.stable = 0;
-            self.pressure += if (input && old == 100) || requests >= 2 || overflow >= 2 {
-                2
-            } else {
-                1
-            };
-            if self.pressure >= 2 {
-                self.percent = (self.percent * 4 / 5).max(50);
-                self.pressure = 0;
+        let confirmed = extreme
+            || overflows >= 2
+            || (queueing && b.backlog > a.backlog && a.backlog > 0)
+            || repeated_media
+            || (rtt_ms.is_some_and(|ms| ms >= 40) && prior_rtt.is_some_and(|ms| ms >= 25))
+            || (losing && prior_loss.is_some_and(|pct| pct >= 2.))
+            || (delay && losing)
+            || (media && (delay || losing));
+
+        if !confirmed {
+            if delay || losing || media {
+                self.period = self.period.max(Pressure::Hold);
             }
+            return None;
+        }
+
+        // Spare cadence until compression has already been reduced. A second
+        // extreme sample may skip the ordinary two-second persistence test.
+        self.period = self.period.max(if self.percent == 100 {
+            Pressure::Hold
+        } else if repeated_extreme {
+            Pressure::Critical
         } else {
-            self.pressure = self.pressure.saturating_sub(1);
-            if self.percent < 100 && !stress {
-                self.stable += 1;
-                if self.stable >= 6 {
-                    self.percent = (self.percent + 10).min(100);
-                    self.stable = 0;
-                }
-            } else {
-                self.stable = 0;
-            }
+            Pressure::Congested
+        });
+        let hard = extreme || overflows >= 2;
+        if self.last_cut.is_some_and(|at| now.duration_since(at) < CUT_INTERVAL) && (!hard || self.percent <= 64) {
+            return None;
         }
-        (old != self.percent).then_some(self.percent)
+        let next = (self.percent * if hard { 64 } else { 80 } / 100).max(50);
+        if next == self.percent {
+            return None;
+        }
+        self.last_cut = Some(now);
+        Some(next)
+    }
+
+    fn take_pressure(&mut self, now: Instant) -> Pressure {
+        let pressure = std::mem::take(&mut self.period);
+        // Silence between Pongs cannot clear a bad sample. RTC-only senders
+        // still adapt without requiring an optional control-link measurement.
+        let recent = |at| now.saturating_duration_since(at) <= SIGNAL_LIFETIME;
+        let delayed = self.rtt.is_some_and(|(at, ms)| recent(at) && ms >= 25);
+        let losing = self.loss.is_some_and(|(at, pct)| recent(at) && pct >= 2.);
+        if pressure >= Pressure::Congested && !delayed && !losing && !self.media.is_some_and(recent) {
+            // The bitrate cut already happened. Do not enqueue a late FPS
+            // reduction for a burst superseded by a clean Pong.
+            return Pressure::Hold;
+        }
+        if delayed
+            || losing
+            || self.rtt.is_some_and(|(at, _)| !recent(at))
+            || (self.rtt.is_none() && self.loss.is_some_and(|(_, pct)| pct >= 2.))
+        {
+            pressure.max(Pressure::Hold)
+        } else {
+            pressure
+        }
     }
 }
 
@@ -2018,13 +2153,13 @@ impl RateMonitor {
         self.sample = None;
         self.idle = false;
         self.quiet = 0;
-        self.cadence.stressed = 0;
-        self.cadence.stable = 0;
-        self.cadence.overloaded_reports = 0;
-        self.budget = VideoBudget {
-            percent: self.budget.percent,
+        self.cadence = FrameRate {
+            requested: self.cadence.requested,
+            target: self.cadence.target,
+            playback: self.cadence.playback,
             ..Default::default()
         };
+        self.budget.reset();
     }
 
     fn sample(&self, now: Instant) -> Option<EncoderSample> {
@@ -2098,49 +2233,71 @@ impl RateMonitor {
         Some((a, elapsed))
     }
 
+    fn set_budget(&mut self, percent: u32, schedule: impl FnOnce(u32) -> Result<()>) {
+        if let Err(error) = schedule(percent) {
+            tracing::warn!(%error, percent, "could not schedule display bitrate change");
+            return;
+        }
+        self.budget.percent = percent;
+        tracing::info!(percent, "adjusting display bitrate");
+    }
+
+    fn poll_network(
+        &mut self,
+        sample: NetworkSample,
+        rtt_ms: Option<u32>,
+        loss_pct: Option<f64>,
+        schedule: impl FnOnce(u32) -> Result<()>,
+    ) {
+        if let Some(percent) = self.budget.observe(sample, self.cadence.target, rtt_ms, loss_pct) {
+            self.set_budget(percent, schedule);
+        }
+    }
+
     fn adjust(
         &mut self,
         a: VideoCounters,
         b: VideoCounters,
         now: Instant,
         elapsed: Duration,
-        session: &CaptureSession,
-        pacer: &AtomicU64,
-    ) {
-        let expected = self.cadence.target;
-        if b.capture.target_fps != a.capture.target_fps || b.capture.target_fps != u64::from(expected) {
-            // Switching modes can mix two cadences and a new IDR in one tick.
-            self.cadence.stressed = 0;
+    ) -> Option<(u32, DisplayPace)> {
+        let pressure = self.budget.take_pressure(now);
+        if b.capture.target_fps != a.capture.target_fps || b.capture.target_fps != u64::from(self.cadence.target) {
+            // Never score mixed windows or retune again while the last native
+            // mode change is still pending.
+            self.cadence.stressed = None;
             self.cadence.stable = 0;
             self.cadence.overloaded_reports = 0;
-            self.budget.input = InputPressure::default();
-            return;
+            return None;
         }
         self.observe_idle(a, b);
-        let old = self.budget.percent;
-        if let Some(percent) = self.budget.observe(a, b, now) {
-            if let Err(error) = session.set_bitrate_percent(percent) {
-                self.budget.percent = old;
-                tracing::warn!(%error, percent, "could not schedule display bitrate change");
-            } else {
-                tracing::info!(percent, "adjusting display bitrate");
-            }
-        }
-        // A new bitrate cut is not a clean recovery tick, even before the
-        // slower cadence controller has enough evidence to downshift.
-        if self.budget.percent < old {
+        self.cadence.observe(a, b, now, elapsed, pressure)
+    }
+
+    fn restore_quality(&mut self, schedule: impl FnOnce(u32) -> Result<()>) {
+        // First recover the display clock, then probe the bitrate in small
+        // increments. Never raise both in one interval.
+        if self.budget.percent < 100 && self.cadence.target == self.cadence.requested && self.cadence.stable >= 3 {
             self.cadence.stable = 0;
+            self.set_budget((self.budget.percent + 10).min(100), schedule);
         }
-        if let Some((next, why)) = self.cadence.observe(a, b, now, elapsed, self.budget.congested) {
-            if let Err(error) = session.set_frame_rate(next) {
-                tracing::warn!(%error, next, "could not schedule display rate change");
-                return;
-            }
-            self.cadence.target = next;
-            pacer.store(pacing_bps(next), Ordering::Release);
-            if next == self.cadence.requested || why != DisplayPace::Steady {
-                self.limit = why;
-            }
+    }
+
+    fn set_cadence(
+        &mut self,
+        next: u32,
+        why: DisplayPace,
+        pacer: &AtomicU64,
+        schedule: impl FnOnce(u32) -> Result<()>,
+    ) {
+        if let Err(error) = schedule(next) {
+            tracing::warn!(%error, next, "could not schedule display rate change");
+            return;
+        }
+        self.cadence.target = next;
+        pacer.store(pacing_bps(next), Ordering::Release);
+        if next == self.cadence.requested || why != DisplayPace::Steady {
+            self.limit = why;
         }
     }
 }
@@ -2158,6 +2315,7 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
             let mut queue = lock(&frames.state);
             let revision = frames.sent_revision.load(Ordering::Acquire);
             if queue.closed
+                || state.closed.load(Ordering::Acquire)
                 || frames.hidden.load(Ordering::Acquire)
                 || revision == 0
                 || revision != queue.rates.revision
@@ -2165,13 +2323,31 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
                 continue;
             }
             let current = (Instant::now(), counters(&state, &capture, &frames));
+            // Standalone senders have no input-link poller. Use the same
+            // advancing cursor for RTC counters; never score a repair twice.
+            if queue
+                .rates
+                .budget
+                .previous
+                .is_none_or(|s| current.0.duration_since(s.at) >= FEEDBACK_WINDOW)
+                && let Some(session) = lock(&capture).as_ref()
+            {
+                let sample = NetworkSample::new(current.0, current.1.capture, &frames, &queue);
+                queue
+                    .rates
+                    .poll_network(sample, None, None, |percent| session.set_bitrate_percent(percent));
+            }
             let rates = &mut queue.rates;
             let Some((last, interval)) = rates.measure(current.0, current.1) else {
                 previous = current;
                 continue;
             };
             if let Some(session) = lock(&capture).as_ref() {
-                rates.adjust(last, current.1, current.0, interval, session, &frames.pacing_update);
+                if let Some((next, why)) = rates.adjust(last, current.1, current.0, interval) {
+                    rates.set_cadence(next, why, &frames.pacing_update, |fps| session.set_frame_rate(fps));
+                } else {
+                    rates.restore_quality(|percent| session.set_bitrate_percent(percent));
+                }
             }
             (
                 current,
@@ -2514,6 +2690,7 @@ mod tests {
                 ..Default::default()
             },
             packets: 2_000,
+            sent: encoded,
             ..Default::default()
         }
     }
@@ -2522,16 +2699,8 @@ mod tests {
     fn high_rate_pressure_requires_real_demand_and_persistent_loss() {
         let mut control = FrameRate::default();
         let now = Instant::now();
-        let mut budget = VideoBudget::default();
-        let mut sample = |state: &mut FrameRate, current| {
-            budget.observe(VideoCounters::default(), current, now);
-            state.observe(
-                VideoCounters::default(),
-                current,
-                now,
-                FEEDBACK_WINDOW,
-                budget.congested,
-            )
+        let sample = |state: &mut FrameRate, current| {
+            state.observe(VideoCounters::default(), current, now, FEEDBACK_WINDOW, Pressure::Clear)
         };
         assert_eq!(pacing_bps(60), BASE_PACING_BPS);
         assert_eq!(pacing_bps(120), BASE_PACING_BPS * 2);
@@ -2561,23 +2730,28 @@ mod tests {
         assert_eq!(sample(&mut control, slow), None);
         assert_eq!(sample(&mut control, slow), Some((90, DisplayPace::Encoder)));
         control.target = 90;
-        let loss = VideoCounters {
-            repairs: 31,
-            ..motion(90, 90, 0)
-        };
-        for _ in 0..3 {
-            assert_eq!(sample(&mut control, loss), None);
+        for _ in 0..12 {
+            assert_eq!(sample(&mut control, motion(1, 4, 0)), None);
+            assert_eq!(sample(&mut control, motion(8, 8, 0)), None);
+            assert_eq!(sample(&mut control, motion(90, 90, 10)), None);
         }
-        assert_eq!(sample(&mut control, loss), Some((75, DisplayPace::Network)));
-        control.target = 75;
-        let idle = VideoCounters {
-            keyframe_requests: 2,
-            ..motion(1, 4, 0)
-        };
-        for _ in 0..7 {
-            assert_eq!(sample(&mut control, idle), None);
+        for _ in 0..5 {
+            assert_eq!(sample(&mut control, motion(90, 90, 0)), None);
         }
-        assert_eq!(sample(&mut control, motion(8, 8, 0)), Some((90, DisplayPace::Steady)));
+        assert_eq!(
+            sample(&mut control, motion(90, 90, 0)),
+            Some((120, DisplayPace::Steady))
+        );
+        control.target = 120;
+        assert_eq!(sample(&mut control, slow), None);
+        assert_eq!(sample(&mut control, slow), Some((90, DisplayPace::Encoder)));
+        control.target = 90;
+        for _ in 0..11 {
+            assert_eq!(sample(&mut control, motion(90, 90, 0)), None);
+        }
+        let mut saturated = motion(90, 90, 0);
+        saturated.capture.encode_time_us = 90 * 17_000;
+        assert_eq!(sample(&mut control, saturated), None);
     }
 
     #[test]
@@ -2591,7 +2765,7 @@ mod tests {
                 motion(100, 100, 0),
                 at,
                 FEEDBACK_WINDOW,
-                false,
+                Pressure::Clear,
             )
         };
         control.feedback(u32::MAX, true, now);
@@ -2610,68 +2784,195 @@ mod tests {
         control.feedback(5, true, now);
         assert_eq!(sample(&mut control, now), None);
         let later = now + PLAYBACK_EXPIRY + Duration::from_secs(1);
-        for _ in 0..7 {
+        for _ in 0..5 {
             assert_eq!(sample(&mut control, later), None);
         }
         assert_eq!(sample(&mut control, later), Some((100, DisplayPace::Steady)));
     }
 
-    #[test]
-    fn input_jitter_uses_distinct_readings_then_relieves_bitrate_before_cadence() {
-        let mut budget = VideoBudget::default();
-        let mut cadence = FrameRate::default();
-        cadence.reset(60);
-        let base = VideoCounters::default();
-        let active = motion(60, 60, 0);
-        let mut now = Instant::now();
-        let mut tick = |ms| {
-            now += FEEDBACK_WINDOW;
-            budget.input.update(now, Some(ms), None);
-            budget.observe(base, active, now);
-            if let Some((next, _)) = cadence.observe(base, active, now, FEEDBACK_WINDOW, budget.congested) {
-                cadence.target = next;
+    // Replay the independent 200 ms owner, 500 ms Pong and 1 s cadence
+    // clocks. Apply changes through the production scheduler and include
+    // the mixed counter window following a successful native rate change.
+    struct Replay {
+        rates: RateMonitor,
+        poll: NetworkSample,
+        elapsed_ms: u64,
+        fps: u32,
+        quality: u32,
+        pacer: AtomicU64,
+    }
+
+    impl Replay {
+        fn new(fps: u32) -> Self {
+            let mut rates = RateMonitor::default();
+            rates.cadence.reset(fps);
+            let poll = NetworkSample {
+                at: Instant::now(),
+                pictures: 0,
+                fps: fps.into(),
+                packets: 0,
+                repairs: 0,
+                requests: 0,
+                overflows: 0,
+                backlog: 0,
+            };
+            rates.poll_network(poll, None, None, |_| panic!("no demand yet"));
+            let mut counters = VideoCounters::default();
+            counters.capture.target_fps = fps.into();
+            rates.measure(poll.at, counters);
+            Self {
+                rates,
+                poll,
+                elapsed_ms: 0,
+                fps,
+                quality: 100,
+                pacer: AtomicU64::default(),
             }
-            (budget.percent, cadence.target)
-        };
-        for ms in [6, 11, 231, 8, 12, 85, 10] {
-            assert_eq!(tick(ms), (100, 60));
         }
-        assert_eq!(tick(91), (80, 60));
-        assert_eq!(tick(150), (80, 60));
-        assert_eq!(tick(207), (64, 45));
-        for _ in 0..5 {
-            assert_eq!(tick(7), (64, 45));
+
+        fn tick(&mut self, rtt: Option<u32>, loss: Option<f64>) -> (u32, u32) {
+            self.elapsed_ms += 200;
+            self.poll.at += Duration::from_millis(200);
+            self.poll.pictures += 12;
+            self.poll.packets += 400;
+            self.poll.fps = self.fps.into();
+            self.rates.poll_network(self.poll, rtt, loss, |percent| {
+                self.quality = percent;
+                Ok(())
+            });
+            if self.elapsed_ms.is_multiple_of(1000) {
+                let mut b = self.rates.recent.map(|(_, v)| v).unwrap_or_default();
+                b.capture.target_fps = self.poll.fps;
+                b.capture.screen_frames = self.poll.pictures;
+                b.capture.encoded += self.poll.fps;
+                b.capture.encode_time_us += self.poll.fps * 9000;
+                b.sent += self.poll.fps;
+                let Some((a, elapsed)) = self.rates.measure(self.poll.at, b) else {
+                    return (self.quality, self.fps);
+                };
+                if let Some((next, reason)) = self.rates.adjust(a, b, self.poll.at, elapsed) {
+                    self.rates.set_cadence(next, reason, &self.pacer, |fps| {
+                        self.fps = fps;
+                        Ok(())
+                    });
+                    assert_eq!(self.pacer.swap(0, Ordering::Relaxed), pacing_bps(self.fps));
+                } else {
+                    self.rates.restore_quality(|percent| {
+                        self.quality = percent;
+                        Ok(())
+                    });
+                }
+            }
+            (self.quality, self.fps)
         }
-        assert_eq!(tick(9), (74, 45));
-        assert_eq!(tick(9), (74, 45));
-        assert_eq!(tick(9), (74, 60));
+
+        fn second(&mut self, first: u32, second: u32) -> (u32, u32) {
+            for rtt in [None, None, Some(first), None] {
+                self.tick(rtt, None);
+            }
+            self.tick(Some(second), None)
+        }
     }
 
     #[test]
-    fn input_pressure_ignores_expired_missing_and_idle_windows() {
-        let now = Instant::now();
-        let mut budget = VideoBudget::default();
-        let base = VideoCounters::default();
-        let active = motion(60, 60, 0);
-        budget.input.update(now, Some(191), None);
-        budget.input.update(now + FEEDBACK_WINDOW, Some(237), None);
-        let later = now + FEEDBACK_WINDOW + MEASUREMENT_EXPIRY + FEEDBACK_WINDOW;
-        assert_eq!(budget.observe(base, active, later), None);
-        budget.input.update(later, None, Some(2.5));
-        budget.input.update(later + FEEDBACK_WINDOW, None, Some(f64::NAN));
-        assert_eq!(budget.observe(base, active, later + FEEDBACK_WINDOW), None);
-        for i in 2..=4 {
-            let at = later + FEEDBACK_WINDOW * i;
-            budget.input.update(at, Some(120), Some(3.));
-            assert_eq!(budget.observe(base, motion(0, 4, 0), at), None);
+    fn paired_mac_trace_cuts_on_second_pong_and_recovers_cadence_before_quality() {
+        let mut replay = Replay::new(60);
+        for (first, second) in [(5, 12), (8, 231), (9, 6), (85, 10), (6, 11)] {
+            assert_eq!(replay.second(first, second), (100, 60));
         }
-        let at = later + FEEDBACK_WINDOW * 5;
-        budget.input.update(at, None, Some(3.));
-        assert_eq!(budget.observe(base, active, at), None);
-        budget.input.update(at + FEEDBACK_WINDOW, None, Some(3.));
-        assert_eq!(budget.observe(base, active, at + FEEDBACK_WINDOW), Some(80));
-        assert_eq!(budget.observe(base, active, at + FEEDBACK_WINDOW * 2), None);
-        assert!(!budget.congested);
+        // Real sequence, normalized to the heartbeat clock (not measured
+        // arrival times). The old 1 Hz reader would have seen only 63, 455,
+        // 251 on this phase, qualifying for its first cut at 2 s, not 1 s.
+        for rtt in [None, None, Some(26), None] {
+            assert_eq!(replay.tick(rtt, None), (100, 60));
+        }
+        assert_eq!(replay.tick(Some(63), None), (80, 60));
+        assert_eq!(replay.second(25, 455), (51, 60));
+        assert_eq!(replay.second(1259, 251), (50, 45));
+        assert_eq!(replay.second(8, 7), (50, 45)); // mixed interval
+        assert_eq!(replay.second(9, 8), (50, 45));
+        assert_eq!(replay.second(8, 10), (50, 60)); // two clean windows, formerly eight
+        assert_eq!(replay.second(7, 8), (50, 60)); // mixed interval
+        for prior in [50, 60, 70, 80, 90] {
+            assert_eq!(replay.second(7, 9), (prior, 60));
+            assert_eq!(replay.second(10, 8), (prior, 60));
+            assert_eq!(replay.second(6, 7), (prior + 10, 60));
+        }
+    }
+
+    #[test]
+    fn severe_single_sample_and_interval_loss_do_not_replay_as_cadence_pressure() {
+        for fps in [30, 60] {
+            let mut replay = Replay::new(fps);
+            assert_eq!(replay.tick(Some(455), None), (64, fps));
+            for _ in 0..25 {
+                assert_eq!(replay.tick(None, None), (64, fps));
+            }
+            for _ in 0..4 {
+                replay.second(7, 9);
+            }
+            assert_eq!((replay.quality, replay.fps), (74, fps));
+        }
+        let mut replay = Replay::new(60);
+        assert_eq!(replay.tick(None, Some(2.5)), (100, 60));
+        assert_eq!(replay.tick(None, None), (100, 60));
+        assert_eq!(replay.tick(Some(8), Some(f64::NAN)), (100, 60));
+        assert_eq!(replay.tick(None, Some(3.)), (80, 60));
+        assert_eq!(replay.tick(Some(6), Some(0.)), (80, 60));
+        assert_eq!(replay.second(85, 90), (64, 60));
+        assert_eq!(replay.second(85, 90), (51, 45));
+        assert_eq!(replay.second(85, 90), (50, 45));
+        for _ in 0..8 {
+            replay.second(85, 90);
+        }
+        assert_eq!((replay.quality, replay.fps), (50, 30));
+    }
+
+    #[test]
+    fn recovery_before_cadence_tick_cancels_a_late_downshift() {
+        let mut replay = Replay::new(60);
+        assert_eq!(replay.second(8, 455), (64, 60));
+        assert_eq!(replay.second(1259, 8), (64, 60));
+        for _ in 0..2 {
+            assert_eq!(replay.second(7, 9), (64, 60));
+        }
+        assert_eq!(replay.second(7, 9), (74, 60));
+    }
+
+    #[test]
+    fn sustained_queues_recover_each_step_only_under_clean_active_load() {
+        let mut replay = Replay::new(60);
+        for _ in 0..9 {
+            replay.second(85, 110);
+        }
+        assert_eq!((replay.quality, replay.fps), (50, 30));
+        for _ in 0..15 {
+            replay.poll.pictures -= 12;
+            assert_eq!(replay.tick(Some(8), None), (50, 30));
+        }
+        assert_eq!(replay.second(8, 9), (50, 30));
+        assert_eq!(replay.second(9, 7), (50, 45));
+        assert_eq!(replay.second(8, 7), (50, 45));
+        assert_eq!(replay.second(8, 7), (50, 45));
+        assert_eq!(replay.second(8, 7), (50, 60));
+    }
+
+    #[test]
+    fn no_pre_pause_idle_or_resize_evidence_survives_into_motion() {
+        let mut replay = Replay::new(60);
+        replay.tick(Some(90), None);
+        replay.poll.at += Duration::from_secs(3);
+        assert_eq!(replay.tick(Some(900), Some(20.)), (100, 60));
+        assert_eq!(replay.tick(Some(90), None), (100, 60));
+        replay.poll.pictures -= 12;
+        assert_eq!(replay.tick(Some(900), Some(20.)), (100, 60));
+        assert_eq!(replay.tick(Some(90), None), (100, 60));
+        replay.rates.clear_measurements();
+        assert_eq!(replay.tick(Some(900), Some(20.)), (100, 60));
+        assert_eq!(replay.tick(Some(90), None), (100, 60));
+        replay.poll.pictures = 0;
+        assert_eq!(replay.tick(Some(900), Some(20.)), (100, 60));
+        assert_eq!(replay.tick(Some(90), None), (100, 60));
     }
 
     #[test]
@@ -2801,43 +3102,32 @@ mod tests {
     }
 
     #[test]
-    fn desktop_bitrate_tracks_sustained_recovery_and_returns_to_full_quality() {
-        let mut budget = VideoBudget::default();
-        let now = Instant::now();
-        let base = VideoCounters::default();
-        let clean = VideoCounters {
-            packets: 2500,
-            repairs: 1,
-            ..base
-        };
-        let damaged = VideoCounters {
-            keyframe_requests: 1,
-            ..clean
-        };
-        assert_eq!(budget.observe(base, damaged, now), None);
-        assert_eq!(budget.observe(base, clean, now), None);
-        assert_eq!(budget.observe(base, damaged, now), None);
-        assert_eq!(budget.observe(base, damaged, now), Some(80));
-        let loss = VideoCounters { repairs: 35, ..clean };
-        assert_eq!(budget.observe(base, loss, now), None);
-        assert_eq!(budget.observe(base, loss, now), Some(64));
-        let burst = VideoCounters {
-            keyframe_requests: 3,
-            ..clean
-        };
-        assert_eq!(budget.observe(base, burst, now), Some(51));
-        assert_eq!(budget.observe(base, burst, now), Some(50));
-        assert_eq!(budget.observe(base, burst, now), None);
-        for _ in 0..5 {
-            assert_eq!(budget.observe(base, clean, now), None);
+    fn growing_media_queues_and_repeated_repairs_cut_without_a_control_link() {
+        let mut replay = Replay::new(60);
+        replay.poll.requests = 2; // duplicate FIR for one picture
+        replay.poll.repairs += 1;
+        assert_eq!(replay.tick(None, None), (100, 60));
+        for _ in 0..7 {
+            assert_eq!(replay.tick(None, None), (100, 60));
         }
-        assert_eq!(budget.observe(base, clean, now), Some(60));
-        for _ in 0..24 {
-            budget.observe(base, clean, now);
+        replay.poll.backlog = 1;
+        assert_eq!(replay.tick(None, None), (100, 60));
+        replay.poll.backlog = 2;
+        assert_eq!(replay.tick(None, None), (80, 60));
+        replay.poll.backlog = 0;
+        for _ in 0..7 {
+            assert_eq!(replay.tick(None, None), (80, 60));
         }
-        assert_eq!(budget.percent, 100);
-        // Negotiation with no media never cuts the initial picture budget.
-        assert_eq!(budget.observe(base, VideoCounters { overflows: 3, ..base }, now), None);
+        replay.poll.repairs += 10;
+        assert_eq!(replay.tick(None, None), (80, 60));
+        replay.poll.repairs += 10;
+        assert_eq!(replay.tick(None, None), (64, 60));
+        // No more repairs: the same cumulative count contributes nothing.
+        assert_eq!(replay.tick(None, None), (64, 60));
+
+        let mut overflow = Replay::new(60);
+        overflow.poll.overflows += 2;
+        assert_eq!(overflow.tick(None, None), (64, 60));
     }
 
     fn cursor_geometry() -> WindowGeometry {

@@ -1,5 +1,5 @@
-//! W0 is a paired, capability-gated reliable control lane. Closing either direction
-//! retires its sessions; old input and old SDP are never replayed on a new stream.
+//! W0 is a paired, capability-gated reliable control lane. Retire old input
+//! and SDP on either half-close. Only transport loss permits a fresh handshake.
 use super::{
     StreamModule,
     machine::{Admit, InboundOrdinal},
@@ -20,6 +20,25 @@ use oink_protocol::{
 use std::{collections::HashMap, sync::Arc};
 
 pub const KINDS: &[StreamKind] = &[StreamKind::WindowShare];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LaneLoss {
+    Interrupted,
+    Rejected,
+}
+
+impl From<StreamClosed> for LaneLoss {
+    fn from(reason: StreamClosed) -> Self {
+        match reason {
+            StreamClosed::LinkLost
+            | StreamClosed::Peer(
+                StreamCode::NotReady | StreamCode::Resend | StreamCode::Cancelled | StreamCode::StaleOrdinal,
+            ) => Self::Interrupted,
+            StreamClosed::Local | StreamClosed::Peer(_) => Self::Rejected,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Peer {
     link: LinkId,
@@ -34,7 +53,7 @@ pub(crate) struct WindowStreams {
     config: ConfigModule,
     peers: HashMap<DeviceId, Peer>,
     wake: Arc<tokio::sync::Notify>,
-    closed: Vec<DeviceId>,
+    closed: Vec<(DeviceId, LaneLoss)>,
     paused: bool,
 }
 impl WindowStreams {
@@ -109,6 +128,12 @@ impl WindowStreams {
     pub fn continuity(&self, peer: DeviceId) -> bool {
         self.adaptive(peer) && self.agreed(peer, Some(oink_foundation::window_share::CONTINUITY_CAPABILITY))
     }
+    pub fn timing_diagnostics(&self, peer: DeviceId) -> bool {
+        self.continuity(peer) && self.agreed(peer, Some(oink_foundation::window_share::TIMING_DIAGNOSTICS_CAPABILITY))
+    }
+    pub fn rejoin_ack(&self, peer: DeviceId) -> bool {
+        self.continuity(peer) && self.agreed(peer, Some(oink_foundation::window_share::REJOIN_ACK_CAPABILITY))
+    }
     pub fn active_link(&self, peer: DeviceId) -> Option<LinkId> {
         self.peers.get(&peer).map(|state| state.link)
     }
@@ -134,6 +159,8 @@ impl WindowStreams {
             Action::RequestDisplay { .. } => self.display_request(peer),
             Action::Control { .. } | Action::ViewerState { .. } | Action::Dock { .. } => self.workspace(peer),
             Action::Encoder { .. } | Action::Playback { .. } => self.adaptive(peer),
+            Action::RejoinAck { .. } => self.rejoin_ack(peer),
+            Action::Trace { trace, .. } if trace.requires_diagnostics() => self.timing_diagnostics(peer),
             Action::Rejoin { .. } | Action::Reoffer { .. } | Action::Reanswer { .. } | Action::Trace { .. } => {
                 self.continuity(peer)
             }
@@ -197,7 +224,14 @@ impl WindowStreams {
             if let Some(tx) = state.tx.take() {
                 self.links.close_stream(tx.id(), StreamCode::Cancelled);
             }
-            self.closed.push(peer);
+            self.closed.push((
+                peer,
+                if result == Err(PostError::TooLarge) {
+                    LaneLoss::Rejected
+                } else {
+                    LaneLoss::Interrupted
+                },
+            ));
         }
         result
     }
@@ -224,10 +258,10 @@ impl WindowStreams {
                             }
                         },
                         Ok(None) => break,
-                        Err(_) => {
-                            fault = Some((rx.id(), StreamCode::Cancelled));
-                            break;
-                        }
+                        // A queue observes teardown before its module event.
+                        // Preserve the handle until StreamClosed/LinkLost so
+                        // its actual reason, not a guessed Cancelled, wins.
+                        Err(_) => break,
                     }
                     if index == 31 {
                         self.wake.notify_one();
@@ -237,7 +271,7 @@ impl WindowStreams {
             if let Some((id, code)) = fault {
                 self.links.close_stream(id, code);
                 state.rx = None;
-                self.closed.push(peer);
+                self.closed.push((peer, LaneLoss::Rejected));
                 delivered.retain(|(p, _)| *p != peer);
             }
         }
@@ -246,15 +280,23 @@ impl WindowStreams {
         delivered.retain(|(peer, action)| self.permits(*peer, action));
         delivered
     }
-    pub fn take_closed(&mut self) -> Vec<DeviceId> {
-        std::mem::take(&mut self.closed)
+    /// A single session can own W0. Consume all lane events even while idle,
+    /// and never downgrade a protocol rejection to a transient interruption.
+    pub fn take_loss(&mut self, peer: Option<DeviceId>) -> Option<LaneLoss> {
+        self.closed
+            .drain(..)
+            .filter_map(|(id, loss)| (Some(id) == peer).then_some(loss))
+            .max()
     }
 }
 impl StreamModule for WindowStreams {
     const KINDS: &'static [StreamKind] = KINDS;
     fn link_ready(&mut self, link: LinkId, peer: DeviceId) {
-        if self.peers.contains_key(&peer) {
-            self.closed.push(peer);
+        if let Some(current) = self.peers.get(&peer) {
+            if current.link == link {
+                return;
+            }
+            self.closed.push((peer, LaneLoss::Interrupted));
         }
         self.peers.insert(
             peer,
@@ -270,25 +312,38 @@ impl StreamModule for WindowStreams {
     fn link_lost(&mut self, link: LinkId, peer: DeviceId, _: LinkLost) {
         if self.peers.get(&peer).is_some_and(|p| p.link == link) {
             self.peers.remove(&peer);
-            self.closed.push(peer);
+            self.closed.push((peer, LaneLoss::Interrupted));
         }
     }
     fn inbound(&mut self, stream: InboundStream) {
-        if !self.extends(stream.peer) || stream.tag.kind != StreamKind::WindowShare {
+        if stream.tag.kind != StreamKind::WindowShare {
             stream.reject(StreamCode::Unsupported);
             return;
         }
-        let Some(state) = self.peers.get_mut(&stream.peer).filter(|p| p.link == stream.link) else {
+        // Admission and module readiness are distinct events. An early W0
+        // opening is not evidence that the paired app lacks this capability.
+        if self.active_link(stream.peer) != Some(stream.link)
+            || self
+                .links
+                .links()
+                .by_peer(stream.peer)
+                .is_none_or(|l| l.state != oink_network::link::LinkState::Ready || l.link != stream.link)
+        {
             stream.reject(StreamCode::NotReady);
             return;
-        };
+        }
+        if !self.extends(stream.peer) {
+            stream.reject(StreamCode::Unsupported);
+            return;
+        }
+        let state = self.peers.get_mut(&stream.peer).expect("checked W0 owner");
         if matches!(state.inbound.admit(stream.tag.ordinal), Admit::Stale) {
             stream.reject(StreamCode::StaleOrdinal);
             return;
         }
         if let Some(old) = state.rx.take() {
             self.links.close_stream(old.id(), StreamCode::Cancelled);
-            self.closed.push(stream.peer);
+            self.closed.push((stream.peer, LaneLoss::Interrupted));
         }
         let (mut rx, _) = stream.accept(
             QueueSpec::reliable(StreamKind::WindowShare).1,
@@ -302,7 +357,7 @@ impl StreamModule for WindowStreams {
     fn inbound_low(&mut self, mut operation: InboundLow) {
         operation.stream.cancel();
     }
-    fn stream_closed(&mut self, stream: StreamId, _: StreamClosed) {
+    fn stream_closed(&mut self, stream: StreamId, reason: StreamClosed) {
         let Some((peer, state)) = self.peers.iter_mut().find(|(_, p)| p.link == stream.link) else {
             return;
         };
@@ -318,7 +373,7 @@ impl StreamModule for WindowStreams {
             _ => false,
         };
         if matched {
-            self.closed.push(*peer);
+            self.closed.push((*peer, reason.into()));
         }
     }
     fn pause_changed(&mut self, paused: bool) {
@@ -331,13 +386,13 @@ impl StreamModule for WindowStreams {
                 if let Some(tx) = state.tx.take() {
                     self.links.close_stream(tx.id(), StreamCode::Cancelled);
                 }
-                self.closed.push(peer);
+                self.closed.push((peer, LaneLoss::Rejected));
             }
         }
     }
     fn facts_changed(&mut self, peer: DeviceId, capabilities_changed: bool) {
         if capabilities_changed && !self.extends(peer) {
-            self.closed.push(peer);
+            self.closed.push((peer, LaneLoss::Interrupted));
         }
     }
 }

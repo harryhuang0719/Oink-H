@@ -14,6 +14,8 @@ With 0.9, a visible session can exchange bounded performance readings (frame rat
 
 With 0.9.1 on both ends, timing samples also correlate input sequence numbers, monotonic timestamps and video frame identifiers with the native Windows presentation. These short-lived measurements do not contain key values, pointer coordinates or images. A brief transport loss suspends media and input while reserving the original desktop for up to eight seconds. Only the same still-running paired apps can agree to resume over a direct connection. Stop or pause sharing to end the session instead.
 
+With 0.9.2 on both ends, the active pair also exchanges recent aggregate counts of input, delivery, capture, presentation and timing matches, plus flags such as whether pointer activity occurred outside the extended display. These diagnostics contain no coordinates or input contents. Counts expire and reset when the viewer is hidden, resized or reconnected. Reconnection retries exchange only session control messages; they do not replay old keyboard or pointer events.
+
 Only the person at the Mac can move a foreground window with the local button, menu or shortcut. For Mac-initiated sessions, Oink-H keeps a small local history of window numbers, process identities and positions, not titles or documents. A later local start to the same paired device may move eligible open windows back onto the shared display automatically. To prevent this, move those windows back to the Mac before stopping. A Windows-initiated request does not read or replace that history.
 
 ## Original Oink reporting and services notice

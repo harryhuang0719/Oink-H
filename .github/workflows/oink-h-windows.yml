@@ -69,7 +69,8 @@ jobs:
             window_share window_dock display_dock docked_ desktop_presets display_access:: extension_access:: \
             hotkeys::tests:: native_observation_is_visible_before_an_unrelated_publication \
             dock_publication_ workspace_binding_ minimizing_quarantines_ display_measurements_ saved_modes_ \
-            recovery_dock_ recovery_inventory_ dock_1280ms_ undocked_hold_ dock_recovery_ threads::input::display::
+            recovery_dock_ recovery_inventory_ dock_1280ms_ undocked_hold_ dock_recovery_ threads::input::display:: \
+            display_timing_links_only_physical_w0_to_accepted_native_delivery
           cargo test --locked -p oink-video -p oink-present --lib
           cargo test --locked -p oink-ui --lib -- viewer native_controls --test-threads=1
       - name: Copy a file and a folder via Shell from a private Cloud Files root

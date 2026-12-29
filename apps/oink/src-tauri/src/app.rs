@@ -590,9 +590,7 @@ pub fn run() {
                         // Reattach only to already-authorized, live sessions.
                         if let Ok(sessions) = remote.window_share_sessions() {
                              crate::native_controls::display(&connected, sessions.first());
-                            for session in sessions {
-                                crate::viewer::update(&connected, &session);
-                            }
+                            crate::viewer::resync(&connected, &sessions);
                         }
                         match remote.report_status() {
                             Ok(status) => apply_report_status(&connected, &status),
@@ -621,11 +619,13 @@ pub fn run() {
                             }
                         },
                         |_| {
-                            // Events were lost while the subscription was down.
-                            // The new one is already open, so a reload reads
-                            // current state and misses nothing after it.
+                            // The new subscription is open. Reconcile viewers in place:
+                            // reloading destroys page RTC and abandons in-flight answers.
                             seed();
                             for window in connected.webview_windows().values() {
+                                if window.label().starts_with("viewer-") {
+                                    continue;
+                                }
                                 if let Err(error) = window.eval("window.location.reload()") {
                                     tracing::warn!(%error, label = window.label(), "view reload after resubscribe failed");
                                 }

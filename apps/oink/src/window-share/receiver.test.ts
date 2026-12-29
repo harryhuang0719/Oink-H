@@ -55,6 +55,32 @@ it('stops a retired video track and ignores a queued track callback after abort'
   expect(stream).toHaveBeenCalledOnce();
 });
 
+it('reports only the current remote track ending, once across connection failure and teardown', async () => {
+  vi.stubGlobal('RTCPeerConnection', Peer);
+  const failure = vi.fn(), controller = new AbortController();
+  const receiving = receiveWindow('offer', controller.signal, vi.fn(), failure, async () => {});
+  await ready(); Peer.last.complete(); await receiving;
+  const sendTrack = () => {
+    const track = { kind: 'video', stop: vi.fn(), onended: null as (() => void) | null };
+    Peer.last.ontrack!({ track, streams: [{}] } as unknown as RTCTrackEvent);
+    return track;
+  };
+  const previous = sendTrack();
+  const stale = previous.onended!;
+  const current = sendTrack();
+  const terminal = Peer.last.onconnectionstatechange!;
+  stale();
+  expect(failure).not.toHaveBeenCalled();
+  expect(previous.stop).toHaveBeenCalledOnce();
+  current.onended!();
+  Peer.last.connectionState = 'failed';
+  terminal();
+  controller.abort();
+  expect(current.stop).toHaveBeenCalledOnce();
+  expect(failure).toHaveBeenCalledOnce();
+  expect(Peer.last.close).toHaveBeenCalledOnce();
+});
+
 it('a failed connection releases the peer and reports a single failure', async () => {
   vi.stubGlobal('RTCPeerConnection', Peer);
   const failure = vi.fn(), controller = new AbortController();

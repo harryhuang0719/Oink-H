@@ -14,7 +14,7 @@ const native = vi.hoisted(() => ({
   picture: null as null | ((event: { payload: NativeStatus }) => void),
   toolbar: null as null | ((event: { payload: boolean }) => void),
   resolution: null as null | ((event: { payload: ResolutionRequest }) => void),
-  rate: null as null | ((event: { payload: [number, number] }) => void),
+  rate: null as null | ((event: { payload: [number, number, number] }) => void),
 }));
 vi.mock('./api', () => ({ viewer: native }));
 vi.mock('../api/client', () => ({ shell: { ready: native.ready, close: native.close } }));
@@ -25,7 +25,7 @@ vi.mock('@tauri-apps/api/webviewWindow', () => ({
     if (name === 'viewer-native') native.picture = callback as (event: { payload: NativeStatus }) => void;
     if (name === 'viewer-toolbar') native.toolbar = callback as (event: { payload: boolean }) => void;
     if (name === 'viewer-resolution') native.resolution = callback as (event: { payload: ResolutionRequest }) => void;
-    if (name === 'viewer-rate') native.rate = callback as (event: { payload: [number, number] }) => void;
+    if (name === 'viewer-rate') native.rate = callback as (event: { payload: [number, number, number] }) => void;
     return native.unlisten;
   } }),
 }));
@@ -387,6 +387,76 @@ it('retires the native picture and ignores stale status, deadlines and offers th
   expect(Peer.instances).toHaveLength(0);
 });
 
+it('rejoins an already answered native epoch after missing both the hold and the offer while minimized', async () => {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 800, height: 600 } as DOMRect);
+  native.attach.mockResolvedValueOnce({ session: capable(1, 'ready'), language: 'en', control_epoch: 1,
+    native: { ...waiting, transport_epoch: 1, playing: true, presented_revision: 1 } });
+  native.attach.mockResolvedValueOnce({ session: capable(3, 'ready', false), language: 'en', control_epoch: 5,
+    native: { ...waiting, transport_epoch: 3, playing: true, presented_revision: 0 } });
+  const view = await openViewer();
+  const latest = () => native.bounds.mock.calls.at(-1)?.[0];
+  fireEvent.keyDown(window, { key: 'F8' });
+  await publishPicture({ transport_epoch: 1, transport_error: true, playing: false, presented_revision: 0, error: 'ice' });
+  await publishSession(capable(3, 'ready', false));
+  await publishSession(capable(3, 'connecting'));
+  await publishSession(capable(2, 'failed'));
+  await publishPicture({ transport_epoch: 1, sequence: 99, playing: true, presented_revision: 3, error: null });
+  await act(async () => { await vi.advanceTimersByTimeAsync(35_000); });
+  expect(native.attach).toHaveBeenCalledTimes(2);
+  expect(native.minimize).toHaveBeenCalledOnce();
+  expect(native.fullscreen).not.toHaveBeenCalled();
+  expect(native.stop).not.toHaveBeenCalled();
+  expect(Peer.instances).toHaveLength(0);
+  expect(latest().media_ready).toBe(false);
+  await publishSession(capable(3, 'ready'));
+  expect(latest().media_ready).toBe(false);
+  await publishPicture({ transport_epoch: 3, playing: true, presented_revision: 3, error: null });
+  expect(latest()).toMatchObject({ media_ready: true, geometry_revision: 3, control_epoch: 5 });
+  const stale = capable(3, 'ready');
+  await publishSession({ ...stale, geometry: { ...stale.geometry, rtp_timestamp: null } });
+  act(() => native.rate?.({ payload: [3, 9, 1] }));
+  expect(view.queryByText('9 fps')).toBeNull();
+  act(() => native.rate?.({ payload: [3, 59, 3] }));
+  expect(view.getByText('59 fps')).toBeTruthy();
+  expect(latest().media_ready).toBe(true);
+});
+
+it('does not stop the retained window for an ungranted attachment and can still take the next offer', async () => {
+  native.attach.mockResolvedValueOnce({ session: capable(1, 'ready'), language: 'en', control_epoch: 1,
+    native: { ...waiting, transport_epoch: 1, playing: true, presented_revision: 1 } });
+  native.attach.mockRejectedValueOnce(new Error('superseded'));
+  native.attach.mockResolvedValueOnce({ session: capable(3, 'connecting'), language: 'en', control_epoch: 5 });
+  native.answer.mockResolvedValue(undefined);
+  await openViewer();
+  await publishSession(capable(2, 'connecting'));
+  expect(native.stop).not.toHaveBeenCalled();
+  await publishSession({ ...capable(3, 'connecting'), offer_sdp: null });
+  await publishSession(capable(3, 'connecting'));
+  await publishSession(capable(3, 'connecting'));
+  expect(native.attach).toHaveBeenCalledTimes(3);
+  expect(native.answer).toHaveBeenCalledExactlyOnceWith('receiver-answer', 3);
+  expect(Peer.instances).toHaveLength(1);
+});
+
+it('lets a fresh snapshot reclaim an ungranted offer once without a second answer while joining', async () => {
+  native.attach.mockResolvedValueOnce({ session: capable(1, 'ready'), language: 'en', control_epoch: 1,
+    native: { ...waiting, transport_epoch: 1, playing: true, presented_revision: 1 } });
+  native.attach.mockRejectedValueOnce(new Error('attachment superseded'));
+  native.attach.mockImplementationOnce(async () => {
+    native.session?.({ payload: capable(2, 'connecting') });
+    return { session: capable(2, 'connecting'), language: 'en', control_epoch: 4 };
+  });
+  native.answer.mockResolvedValue(undefined);
+  const view = await openViewer();
+  await publishSession(capable(2, 'connecting'));
+  await publishSession(capable(2, 'connecting'));
+  await publishSession(capable(2, 'ready'));
+  expect(view.queryByRole('alert')).toBeNull();
+  expect(native.stop).not.toHaveBeenCalled();
+  expect(native.attach).toHaveBeenCalledTimes(3);
+  expect(native.answer).toHaveBeenCalledExactlyOnceWith('receiver-answer', 2);
+});
+
 it('never lets a late attach or an old frame claim a newer page receiver', async () => {
   native.attach.mockResolvedValueOnce({ session: capable(1, 'connecting'), language: 'en', control_epoch: 1 });
   native.answer.mockResolvedValue(undefined);
@@ -454,6 +524,12 @@ it('withdraws page input until the replacement actually presents its own first m
     expect(latest().media_ready).toBe(false);
     act(() => frame(2, picture));
     expect(latest()).toMatchObject({ geometry_revision: 2, control_epoch: 3, media_ready: true });
+    await publishSession(capable(2, 'ready', false));
+    act(() => frame(3, picture));
+    await publishSession(capable(2, 'ready'));
+    expect(latest().media_ready).toBe(false);
+    act(() => frame(4, { ...picture, presentedFrames: 3, rtpTimestamp: 3 }));
+    expect(latest().media_ready).toBe(true);
   } finally {
     cleanup();
     delete (HTMLVideoElement.prototype as Partial<HTMLVideoElement>).requestVideoFrameCallback;
@@ -741,14 +817,14 @@ it('leaves a natively presented stream to the window: no page receiver, no secon
     media_ready: true, geometry_revision: 1, rect: { x: 0, y: 0, width: 800, height: 600 },
   });
   expect(view.getByText('800 × 600')).toBeTruthy();
-  act(() => native.rate?.({ payload: [1, 28] }));
+  act(() => native.rate?.({ payload: [1, 28, 0] }));
   expect(view.getByText('28 fps')).toBeTruthy();
   // The source resized: the picture of the previous geometry no longer admits input.
   const resized = { ...session().geometry, revision: 2, width: 1600, height: 900, rtp_timestamp: 9000 };
   await publishSession({ ...session(), state: 'ready', offer_sdp: null, geometry: resized });
   expect(native.bounds.mock.calls.at(-1)?.[0]).toMatchObject({ media_ready: false, geometry_revision: 2 });
   await publishPicture({ playing: true, presented_revision: 2, error: null });
-  act(() => native.rate?.({ payload: [1, 28] }));
+  act(() => native.rate?.({ payload: [1, 28, 0] }));
   expect(view.queryByText('28 fps')).toBeNull();
   expect(native.bounds.mock.calls.at(-1)?.[0]).toMatchObject({ media_ready: true, geometry_revision: 2 });
   await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });

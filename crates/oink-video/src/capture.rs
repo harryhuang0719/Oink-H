@@ -751,8 +751,9 @@ mod platform {
         {
             return;
         }
-        // SAFETY: Native stop waits for this callback before releasing context;
-        // the byte buffers belong to this callback's native stack scope.
+        // SAFETY: Native stop waits for this callback before releasing context.
+        // The sample and any flattened storage are borrowed only until return;
+        // annex_b copies the payload into the owned frame sent downstream.
         let state = unsafe { &*context.cast::<CallbackContext>() };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: Length and pointers were checked above; native promises
@@ -1233,9 +1234,37 @@ mod tests {
     }
     #[cfg(target_os = "macos")]
     #[test]
+    fn a_downshift_waits_for_the_aligned_refresh_without_delaying_an_early_new_picture() {
+        unsafe extern "C" {
+            fn oink_video_retry_interval(clock: u32, fps: u32, previous: u64, submitted: u64) -> u64;
+            fn oink_video_fresh_slot(now: u64, previous: u64, fps: u32) -> u64;
+        }
+        // SAFETY: Pure timing arithmetic; no capture or display is opened.
+        unsafe {
+            for (clock, fps) in [(60, 30), (120, 60), (144, 48)] {
+                let last = 1_000_000;
+                let deadline = last + 1_000_000 / u64::from(fps);
+                let intermediate = last + 1_000_000 / u64::from(clock);
+                assert_eq!(oink_video_fresh_slot(intermediate, last, fps), 0);
+                assert_eq!(last + oink_video_retry_interval(clock, fps, last, last), deadline);
+                assert_eq!(oink_video_fresh_slot(deadline - 1000, last, fps), deadline);
+                // A final intermediate picture still gets a slot if motion stops.
+                assert_eq!(oink_video_fresh_slot(deadline, last, fps), deadline);
+            }
+            for (clock, fps) in [(60, 60), (60, 45), (144, 60)] {
+                let at = 1_000_000 + oink_video_retry_interval(clock, fps, 1_000_000, 1_000_000);
+                assert_eq!(oink_video_fresh_slot(at - 1, 1_000_000, fps), 0);
+                assert_ne!(oink_video_fresh_slot(at, 1_000_000, fps), 0);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn late_drag_callbacks_do_not_move_the_next_refresh_deadline() {
         unsafe extern "C" {
             fn oink_video_fresh_slot(pts_us: u64, previous_slot_us: u64, fps: u32) -> u64;
+            fn oink_video_retry_interval(clock: u32, fps: u32, previous: u64, submitted: u64) -> u64;
         }
         // SAFETY: Pure timing logic.
         let reserve = |now, previous| unsafe { oink_video_fresh_slot(now, previous, 60) };
@@ -1245,6 +1274,17 @@ mod tests {
             previous = reserve(at, previous);
             assert_ne!(previous, 0, "missed refresh {i}");
         }
+        // A 13 ms stall must not turn into a permanent 8 ms phase shift.
+        // Space the next submission out, then catch the following refresh.
+        let stalled = previous + 16_666 + 13_000;
+        let slot = reserve(stalled, previous);
+        assert_eq!(slot, previous + 16_666);
+        // SAFETY: Pure timing arithmetic on the two separate clocks.
+        let retry = slot + unsafe { oink_video_retry_interval(60, 60, slot, stalled) };
+        assert_eq!(retry - stalled, 9166);
+        let next = reserve(retry, slot);
+        assert_eq!(next, slot + 16_666);
+        assert_eq!(reserve(next + 16_666, next), next + 16_666);
         let after_idle = previous + 250_000;
         assert_eq!(reserve(after_idle, previous), after_idle);
         assert_eq!(reserve(after_idle + 8333, after_idle), 0);

@@ -65,6 +65,7 @@ fn geometry() -> WindowGeometry {
 
 struct Link {
     sender: Sender,
+    geometry: WindowGeometry,
     input: EncodedInput,
     receiver: Receiver,
     received: Arc<Mutex<Vec<ReceivedFrame>>>,
@@ -109,6 +110,7 @@ async fn connect_with_cursor(
     sender.answer(answer).await?;
     Ok(Link {
         sender,
+        geometry: geometry(),
         input,
         receiver,
         received,
@@ -241,7 +243,7 @@ impl Link {
                     // Leave the first delta of each GOP untimed, as for a retained
                     // surface: its RTP must not consume the next fresh point.
                     captured_us: (index % frames.len() != 1).then_some((index as u32).wrapping_mul(16_667)),
-                    geometry: geometry(),
+                    geometry: self.geometry,
                 })
                 .expect("the sender accepts frames");
             sent.push(now);
@@ -306,6 +308,48 @@ async fn minimizing_suppresses_video_and_restores_the_same_connection_on_an_idr(
     link.sender.drain_presentations(&mut points);
     ensure!(points.is_empty(), "hidden viewer retained presentation history");
     link.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_transport_starts_with_a_new_keyframe_and_revision_after_retiring_the_writer() -> Result<()> {
+    let frames = fixture_frames();
+    let old = connect().await?;
+    old.play(&frames, Duration::from_secs(4), |l| l.count() >= 3).await;
+    ensure!(old.count() >= 3, "initial session did not present pictures");
+    let stale = old.input.clone();
+    old.sender.set_viewer_visible(false)?;
+    old.close().await?;
+    let mut current = connect().await?;
+    current.geometry.revision = 2;
+    ensure!(
+        stale
+            .push(EncodedFrame {
+                data: frames[0].clone(),
+                duration: FRAME,
+                timestamp: Instant::now(),
+                captured_us: Some(233),
+                geometry: geometry()
+            })
+            .is_err(),
+        "a retired encoder must not be reusable"
+    );
+    current.play(&frames, Duration::from_secs(4), |l| l.count() >= 3).await;
+    let mut points = Vec::new();
+    current.sender.drain_presentations(&mut points);
+    {
+        let received = current.received.lock().unwrap();
+        let first = received.first().context("no replacement picture")?;
+        ensure!(
+            received.len() >= 3 && first.keyframe && picture_units(&first.data) == picture_units(&frames[0]),
+            "fresh decoder did not start on an intact IDR"
+        );
+        ensure!(
+            points.first().is_some_and(|p| p.rtp_timestamp == first.rtp_timestamp)
+                && points.iter().all(|p| p.revision == 2),
+            "replacement reused the old timing revision"
+        );
+    }
+    current.close().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

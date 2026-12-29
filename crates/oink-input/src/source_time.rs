@@ -19,8 +19,9 @@ pub fn injection_source() -> Option<InjectionSource> {
 pub fn capture_time() -> CaptureTime {
     CAPTURE.get().unwrap_or_else(now)
 }
-/// Fallback for recovery/synthetic events, in the same clock as native capture.
-fn now() -> CaptureTime {
+/// Current platform clock, even inside a native capture scope. Use this to
+/// fence delivery separately from the (potentially earlier) event timestamp.
+pub fn now() -> CaptureTime {
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {

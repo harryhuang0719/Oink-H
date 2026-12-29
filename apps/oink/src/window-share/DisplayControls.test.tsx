@@ -10,7 +10,7 @@ import { setLanguage } from '../i18n';
 import { viewer, windowShare } from './api';
 import { DisplayMonitor } from './DisplayMonitor';
 import { DisplayPreview } from './DisplayPreview';
-import type { DisplayPerformance, WindowSession } from './types';
+import type { DisplayPerformance, TimingDiagnostics, WindowSession } from './types';
 import { useDisplayWorkspace } from './useDisplayWorkspace';
 
 const mac: Device = {
@@ -163,18 +163,97 @@ const measured: DisplayPerformance = {
   ...sample, latency: { revision: 1, source: 'source', samples: 23, input_to_present_us: 24700, uncertainty_us: 1246 },
 };
 
-it.each([false, true])('shows the measured input origin and clock bound on the device card (Windows=%s)', async windows => {
+const progress: TimingDiagnostics = {
+  revision: 1, stage: 'waiting_presentation', mac_inputs: 0, windows_inputs: 27, delivered_inputs: 25,
+  fresh_frames: 38, presented_frames: null, matched_samples: 0,
+};
+
+it.each([false, true])('shows the measured input origin and clock uncertainty on a 0.9.1 device card (Windows=%s)', async windows => {
   const current = { ...(windows ? incoming : session), workspace: capable };
   vi.mocked(windowShare.sessions).mockResolvedValue([current]);
   vi.spyOn(windowShare, 'performance').mockResolvedValue(measured);
   render(<Cards windows={windows}/>);
   fireEvent.click(await screen.findByRole('button', { name: '扩展屏性能' }));
   const latency = await screen.findByText('24.7 ms');
-  expect(latency.previousElementSibling?.textContent).toBe('输入到下一帧呈现');
-  expect(latency.parentElement?.title).toContain('不含屏幕发光时间');
-  expect(latency.parentElement?.title).toContain('不记录输入内容');
+  expect(latency.previousElementSibling?.textContent).toBe('输入到下一帧呈现（平均）');
+  fireEvent.click(screen.getByText('测量详情'));
+  expect(screen.getByText(/不含屏幕发光时间/).textContent).toContain('不记录输入内容');
+  expect(screen.queryByText('匹配的样本')).toBeNull();
   expect(screen.getByText('Mac · 23')).toBeTruthy();
   expect(screen.getByText('±1.246 ms')).toBeTruthy();
+});
+
+it('shows actionable stage guidance on the paired card and distinguishes unavailable counters from zero', async () => {
+  vi.mocked(windowShare.sessions).mockResolvedValue([{ ...session, workspace: capable }]);
+  const query = vi.spyOn(windowShare, 'performance').mockResolvedValue({ ...sample, timing: progress });
+  render(<Cards/>);
+  fireEvent.click(await screen.findByRole('button', { name: '扩展屏性能' }));
+  const panel = within(await screen.findByRole('region', { name: '扩展屏性能' }));
+  await panel.findByText('暂无样本');
+  expect(panel.getByRole('status').textContent).toContain('请检查扩展屏是否在更新');
+  const summary = panel.getByText('测量详情');
+  expect(summary.closest('details')?.open).toBe(false);
+  fireEvent.click(summary);
+  expect(summary.closest('details')?.open).toBe(true);
+  for (const [label, value] of [
+    ['Mac 输入', '0'], ['Windows 输入', '27'], ['Mac 已注入的 Windows 输入', '25'],
+    ['Mac 捕获的新帧', '38'], ['Windows 呈现帧', '—'], ['匹配的样本', '0'],
+  ]) expect(panel.getByText(label).nextElementSibling?.textContent).toBe(value);
+  fireEvent.keyDown(summary, { key: 'Escape' });
+  expect(summary.closest('details')?.open).toBe(false);
+  expect(query).toHaveBeenCalledExactlyOnceWith(session.id);
+});
+
+it('updates toolbar guidance in place, without inventing a sample from a stage or reusing stale counts', async () => {
+  vi.useFakeTimers();
+  const current = { ...incoming, workspace: capable };
+  const query = vi.spyOn(viewer, 'performance').mockResolvedValue({ ...sample, timing: progress });
+  const { rerender } = render(<DisplayMonitor session={current} viewer/>);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '扩展屏性能' })); });
+  fireEvent.click(screen.getByText('测量详情'));
+  const stages = [
+    ['waiting_input', '还没检测到输入'], ['outside_display', '移入扩展屏'], ['waiting_delivery', '输入送达 Mac'],
+    ['waiting_capture', '输入后的新帧'], ['clock_uncertain', '时钟偏差'], ['unmatched', '未匹配'],
+    ['waiting_peer', '另一台设备'], ['waiting_anchor', '首帧'], ['measuring', '正在匹配'],
+  ] as const;
+  for (const [stage, text] of stages) {
+    query.mockResolvedValueOnce({ ...sample, timing: { ...progress, stage } });
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(screen.getByRole('status').textContent).toContain(text);
+    expect(screen.getByText('暂无样本')).toBeTruthy();
+    expect(screen.queryByText('同一时钟')).toBeNull();
+  }
+  expect(query).toHaveBeenCalledTimes(stages.length + 1);
+  const resized = { ...current, geometry: { ...current.geometry, revision: 2 } };
+  await act(async () => { rerender(<DisplayMonitor session={resized} viewer/>); });
+  expect(screen.getByRole('status').textContent).toContain('画面尺寸已变');
+  expect(screen.queryByText('Windows 输入')).toBeNull();
+  expect(screen.getByText('测量详情').closest('details')?.open).toBe(true);
+  query.mockResolvedValueOnce({ ...sample, timing: { ...progress, revision: 2, matched_samples: 7, stage: 'measuring' },
+    latency: { revision: 2, source: 'viewer', samples: 7, input_to_present_us: 36400, uncertainty_us: 0 } });
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(screen.getByText('36.4 ms')).toBeTruthy();
+  expect(screen.getByText('匹配的样本').nextElementSibling?.textContent).toBe('7');
+  expect(screen.queryByRole('status')).toBeNull();
+});
+
+it('does not restart polling for a closed request after reopening', async () => {
+  vi.useFakeTimers();
+  const query = vi.spyOn(viewer, 'performance')
+    .mockResolvedValueOnce({ ...measured, timing: progress })
+    .mockResolvedValue({ ...sample, timing: { ...progress, windows_inputs: 0, stage: 'waiting_input' } });
+  render(<DisplayMonitor session={{ ...incoming, workspace: capable }} viewer/>);
+  const button = screen.getByRole('button', { name: '扩展屏性能' });
+  fireEvent.click(button);
+  expect(screen.getByRole('status').textContent).toContain('正在读取');
+  fireEvent.click(button);
+  await act(async () => { fireEvent.click(button); });
+  fireEvent.click(screen.getByText('测量详情'));
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(screen.getByRole('status').textContent).toContain('还没检测到输入');
+  expect(screen.getByText('Windows 输入').nextElementSibling?.textContent).toBe('0');
+  expect(screen.queryByText('24.7 ms')).toBeNull();
+  expect(query).toHaveBeenCalledTimes(3);
 });
 
 it('discards late toolbar measurements across reconnect, revision, and idle periods', async () => {
@@ -194,7 +273,7 @@ it('discards late toolbar measurements across reconnect, revision, and idle peri
   expect(screen.getByText('同一时钟')).toBeTruthy();
   expect(screen.queryByText('24.7 ms')).toBeNull();
   await act(() => vi.advanceTimersByTimeAsync(500));
-  expect(screen.getByText('暂无样本').parentElement?.title).toContain('滚动页面');
+  expect(screen.getByRole('status').textContent).toContain('滚动页面');
   expect(screen.queryByText('36.4 ms')).toBeNull();
   expect(screen.queryByText('同一时钟')).toBeNull();
   query.mockResolvedValueOnce(measured);
@@ -308,7 +387,8 @@ it.each([false, true])('samples only an expanded, visible, enhanced device sessi
     expect(panel.getByText(text)).toBeTruthy();
   }
   expect(panel.getByText('平均解码').nextElementSibling?.textContent).toBe('—');
-  expect(panel.queryByText('输入到下一帧呈现')).toBeNull();
+  expect(panel.queryByText(/输入到下一帧呈现/)).toBeNull();
+  expect(panel.queryByText('测量详情')).toBeNull();
   act(() => agent.receive({ type: 'window_share', data: { session: { ...current, workspace: { ...workspace, visible: false } } } }));
   expect(screen.queryByRole('button', { name: '扩展屏性能' })).toBeNull();
   expect(screen.queryByRole('button', { name: '移动前台窗口' })).toBeNull();

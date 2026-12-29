@@ -31,7 +31,7 @@ enum OutputOrigin<'a> {
     PointerShortcut,
     Captured {
         local_motion: bool,
-        event: &'a CapturedEvent,
+        event: Option<&'a CapturedEvent>,
         time: CaptureTime,
     },
     Viewer {
@@ -107,6 +107,8 @@ pub(super) struct Driver {
     heartbeat_refreshes: usize,
     window_share_output: Option<tokio::sync::mpsc::Sender<(DeviceId, oink_foundation::window_share::WindowInput)>>,
     display_tap: std::sync::Weak<display::Tap>,
+    display_surface: Option<oink_foundation::window_share::WindowRect>,
+    capture_active: bool,
     backlog_sequence: u64,
     backlog_check: Instant,
     resume_hotkey: Option<oink_input::capture_loop::ResumeHotkey>,
@@ -295,6 +297,8 @@ impl Driver {
             heartbeat_refreshes: 0,
             window_share_output: None,
             display_tap: Default::default(),
+            display_surface: None,
+            capture_active: false,
             backlog_sequence: 0,
             backlog_check: now,
             resume_hotkey: None,
@@ -390,7 +394,11 @@ impl Driver {
     }
     fn refresh(&mut self) {
         if let Some(tap) = self.shared.display_tap.pop() {
+            self.display_surface = None;
             self.display_tap = tap;
+            if let Some(tap) = self.display_tap.upgrade() {
+                tap.set_observing(self.capture_active);
+            }
         }
         self.adapter
             .router_mut()
@@ -973,6 +981,7 @@ impl Driver {
                 }
             }
             InputCommand::WindowShareSurface { peer, surface } => {
+                self.display_surface = self.display_tap.upgrade().and_then(|tap| tap.surface(peer, &surface));
                 self.adapter.router_mut().set_window_share_surface(peer, surface)
             }
             InputCommand::WindowShareSource {
@@ -997,11 +1006,12 @@ impl Driver {
                         input.event,
                         WindowInputEvent::Pointer { .. } | WindowInputEvent::Button { pressed: true, .. }
                     ),
-                    admission: self.display_tap.upgrade().and_then(|tap| tap.admission(&input)),
+                    admission: self.display_observer().and_then(|tap| tap.admission(&input)),
                 };
                 self.adapter.router_mut().window_share_input(input);
             }
             InputCommand::WindowShareRelease { session_id } => {
+                self.display_surface = None;
                 self.adapter.router_mut().release_window_share(&session_id)
             }
             InputCommand::ReceiveEmergency { reply } => {
@@ -2177,6 +2187,18 @@ impl Driver {
     fn outputs_at(&mut self, from: Option<DeviceId>, dispatch: ModeDispatch) {
         self.outputs_with_origin(from, dispatch, OutputOrigin::Other);
     }
+    fn display_observer(&self) -> Option<Arc<display::Tap>> {
+        if self.paused
+            || self.session_locked == Some(true)
+            || self.environment.login_desktop
+            || (self.environment.require_unlocked_session && self.session_locked.is_none())
+            || self.environment.secure_input
+            || self.update_hold.is_some()
+        {
+            return None;
+        }
+        self.display_tap.upgrade()
+    }
     fn outputs_with_origin(&mut self, from: Option<DeviceId>, dispatch: ModeDispatch, origin: OutputOrigin<'_>) {
         if (self.paused || self.update_hold.is_some() || self.session_locked != Some(true))
             && let Some((allowed, _)) = &self.local_unlock_admission
@@ -2367,17 +2389,26 @@ impl Driver {
             self.status_dirty |= matches!(output, Output::Status(_));
             match output {
                 Output::WindowInput { peer, input } => {
-                    if input.origin.device_id == self.local
-                        && let OutputOrigin::Captured { event, time, .. } = origin
-                        && let Some(tap) = self.display_tap.upgrade()
-                    {
-                        tap.viewer(peer, &input, event, time.0);
-                    }
+                    let stamp = match origin {
+                        OutputOrigin::Captured {
+                            event: Some(event),
+                            time,
+                            ..
+                        } if input.origin.device_id == self.local => self
+                            .display_observer()
+                            .filter(|tap| tap.viewer(peer, &input, event))
+                            .map(|tap| (tap, input.sequence, time.0)),
+                        _ => None,
+                    };
                     let delivered = self
                         .window_share_output
                         .as_ref()
                         .is_some_and(|sender| sender.try_send((peer, input)).is_ok());
-                    if !delivered {
+                    if delivered {
+                        if let Some((tap, sequence, at_us)) = stamp {
+                            tap.routed(sequence, at_us);
+                        }
+                    } else {
                         // Closing the sole sender notifies the owner to stop the
                         // session; no input is retried or delivered out of order.
                         self.window_share_output = None;
@@ -3081,6 +3112,10 @@ impl CaptureLoop for Driver {
         self.scheduler.applied = oink_foundation::realtime::read_back().ok();
     }
     fn capture_available(&mut self, available: bool) {
+        self.capture_active = available;
+        if let Some(tap) = self.display_tap.upgrade() {
+            tap.set_observing(available);
+        }
         self.capture_fault = Some(if available {
             oink_protocol::v1::dto::ResourceFaultCode::None
         } else {
@@ -3097,6 +3132,10 @@ impl CaptureLoop for Driver {
         self.wake_if_earlier();
     }
     fn capture_detached(&mut self) {
+        self.capture_active = false;
+        if let Some(tap) = self.display_tap.upgrade() {
+            tap.set_observing(false);
+        }
         // Withdrawal is an intentional source boundary, not an attachment error.
         // A completed withdrawal is an observed nonfault, not missing evidence.
         // None would make the keyboard card unknown throughout pause; unlike the
@@ -3159,6 +3198,14 @@ impl CaptureLoop for Driver {
         }
         let router = self.adapter.router();
         let claim = router.focus_claim();
+        // The LL hook can see zero delta after absolute readback has caught
+        // up. Compare against the router's preceding position, not another
+        // native query or a retained cursor history. Ignore stationary repeats.
+        let physical = event.physical
+            && !matches!(event.event,
+                oink_foundation::input::InputEvent::PointerDelta { dx, dy }
+                    if dx == 0. && dy == 0. && event.cursor == router.local_pointer()
+            );
         let local_motion = motion
             && !self.pairs.is_empty()
             && claim.1 == self.local
@@ -3190,14 +3237,18 @@ impl CaptureLoop for Driver {
         let router = self.adapter.router();
         let stable_pointer =
             disposition == Disposition::Pass && router.has_pointer_focus() && router.focus_claim() == claim;
-        if stable_pointer
-            && claim.1 == self.local
+        // A physical callback can itself finish the handoff. The final local
+        // disposition and real cursor location are what prove acceptance.
+        if physical
+            && event.cursor.is_some()
+            && disposition == Disposition::Pass
+            && router.has_pointer_focus()
+            && router.focus_claim().1 == self.local
             && !router.paused()
-            && self.session_locked != Some(true)
-            && !self.environment.secure_input
-            && let Some(tap) = self.display_tap.upgrade()
+            && !router.mouse_disabled()
+            && let Some(tap) = self.display_observer()
         {
-            tap.local(event, source_time.0);
+            tap.local(event, source_time.0, self.display_surface);
         }
         self.input_time = Some(source_time);
         self.outputs_with_origin(
@@ -3205,7 +3256,7 @@ impl CaptureLoop for Driver {
             ModeDispatch::Callback,
             OutputOrigin::Captured {
                 local_motion: local_motion && stable_pointer,
-                event,
+                event: physical.then_some(event),
                 time: source_time,
             },
         );

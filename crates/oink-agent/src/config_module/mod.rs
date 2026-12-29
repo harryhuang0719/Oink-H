@@ -294,8 +294,13 @@ impl ConfigModule {
         self.shared.retired_display_members.load().is_empty()
     }
     pub(crate) fn display_member_current(&self, peer: DeviceId) -> bool {
+        let local = self.links.id();
         let retired = self.shared.retired_display_members.load();
-        !retired.contains(&peer) && !retired.contains(&self.links.id()) && self.applied().members.contains(&peer)
+        let state = self.applied();
+        !retired.contains(&peer)
+            && !retired.contains(&local)
+            && state.members.contains(&local)
+            && state.members.contains(&peer)
     }
     pub fn members(&self) -> Arc<MemberTable> {
         self.shared.members.load()
@@ -335,36 +340,65 @@ impl ConfigModule {
         (boot.device_id == peer && self.display_workspace_status(boot) == DockStatus::Current).then_some(boot)
     }
 
-    /// A seamless C0 replacement may retain the old Boot's facts until the
-    /// new link sends its own. Never use those, or offline drawing metadata,
-    /// as proof that the viewer is still on the same physical panel.
     pub(crate) fn display_workspace_status(&self, boot: Boot) -> DockStatus {
-        use oink_foundation::window_share::{DISPLAY_CAPABILITY, DISPLAY_KEY_CAPABILITY, WORKSPACE_CAPABILITY};
+        self.display_workspace_link(boot)
+            .map_or_else(|status| status, |_| DockStatus::Current)
+    }
+
+    /// Return the actual link that supplied the proof. A same-Boot replacement
+    /// can happen between this call and W0 looking up its own active lane.
+    pub(crate) fn display_workspace_link(&self, boot: Boot) -> Result<oink_network::link::LinkId, DockStatus> {
+        use oink_foundation::window_share::{
+            CAPABILITY, DISPLAY_CAPABILITY, DISPLAY_KEY_CAPABILITY, WORKSPACE_CAPABILITY,
+        };
         use oink_network::link::{LinkPath, LinkState};
         let peer = boot.device_id;
         if !self.display_member_current(peer) {
-            return DockStatus::Revoked;
+            return Err(DockStatus::Revoked);
         }
         let links = self.links.links();
-        let Some(link) = links.by_peer(peer) else {
-            return DockStatus::Waiting;
-        };
+        let link = links.by_peer(peer).ok_or(DockStatus::Waiting)?;
         if link.peer_boot != boot || link.path != LinkPath::Direct {
-            return DockStatus::Revoked;
+            return Err(DockStatus::Revoked);
         }
         if link.state != LinkState::Ready {
-            return DockStatus::Waiting;
+            return Err(DockStatus::Waiting);
         }
-        if ![DISPLAY_CAPABILITY, DISPLAY_KEY_CAPABILITY, WORKSPACE_CAPABILITY]
-            .into_iter()
-            .all(|c| link.agreement.contains(c))
+        if ![
+            CAPABILITY,
+            DISPLAY_CAPABILITY,
+            DISPLAY_KEY_CAPABILITY,
+            WORKSPACE_CAPABILITY,
+        ]
+        .into_iter()
+        .all(|c| link.agreement.contains(c))
         {
-            return DockStatus::Revoked;
+            return Err(DockStatus::Revoked);
         }
-        if crate::node::lock(&self.shared.display_fact_links).get(&peer) != Some(&link.link) {
-            return DockStatus::Waiting;
+        let (observed, sequence) = crate::node::lock(&self.shared.display_fact_links)
+            .get(&peer)
+            .copied()
+            .ok_or(DockStatus::Waiting)?;
+        if observed != link.link {
+            return Err(DockStatus::Waiting);
         }
-        DockStatus::Current
+        // Facts may arrive while native projection is deferred. Wait for
+        // that publication, not another periodic packet. An online row can
+        // still contain only the neutral historical DTO just after Ready.
+        let members = self.members();
+        let facts = members
+            .members
+            .iter()
+            .find(|m| m.device == peer && m.online && !m.is_self)
+            .and_then(|m| m.facts.as_ref())
+            .ok_or(DockStatus::Waiting)?;
+        if !facts.fact_sequence().is_ok_and(|current| current >= sequence)
+            || facts.boot().and_then(|b| oink_network::wire_identity::read_boot(&b)) != Ok(boot)
+            || facts.group().map(|g| g.0) != Ok(self.applied().group.0)
+        {
+            return Err(DockStatus::Waiting);
+        }
+        Ok(observed)
     }
     pub fn peer_boot(&self, device: DeviceId) -> Option<Boot> {
         self.links

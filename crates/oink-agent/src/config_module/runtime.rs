@@ -84,8 +84,8 @@ pub(super) struct Shared {
     // contain a removed member. W0 must not rely on that stale authority.
     pub retired_display_members: Snapshot<Vec<DeviceId>>,
     pub display_dock: Mutex<Option<Arc<DisplayDock>>>,
-    // Only a ConfigFacts received on this exact C0 attests a live display.
-    pub display_fact_links: Mutex<BTreeMap<DeviceId, LinkId>>,
+    // Exact C0 and minimum published sequence for live display evidence.
+    pub display_fact_links: Mutex<BTreeMap<DeviceId, (LinkId, u64)>>,
     pub members: Snapshot<MemberTable>,
     pub applied: Snapshot<AppliedState>,
     pub displays: Snapshot<LocalDisplays>,
@@ -302,6 +302,8 @@ pub(super) struct Owner {
     pub(super) hold_facts: bool,
     #[cfg(test)]
     held_config_states: Option<Vec<(LinkId, dto::GroupState)>>,
+    #[cfg(test)]
+    held_config_facts: Option<Vec<(LinkId, Vec<u8>)>>,
     last_state: Instant,
     displays: Vec<DisplayInfo>,
     displays_observed: bool,
@@ -650,6 +652,8 @@ impl Owner {
             hold_facts: false,
             #[cfg(test)]
             held_config_states: None,
+            #[cfg(test)]
+            held_config_facts: None,
             last_state: Instant::now(),
             displays: vec![],
             displays_observed: false,
@@ -1144,7 +1148,7 @@ impl Owner {
     fn drop_link(&mut self, id: LinkId) {
         if let Some(link) = self.sessions.remove(&id) {
             link.reader.abort();
-            crate::node::lock(&self.shared.display_fact_links).retain(|_, current| *current != id);
+            crate::node::lock(&self.shared.display_fact_links).retain(|_, (current, _)| *current != id);
             self.repair_link_lost(id);
             self.transactions.drop_link(id.0);
             self.proof_objects.drop_link(id.0);
@@ -1478,13 +1482,29 @@ impl Owner {
                 if !self.sessions[&id].ready || facts.group()?.0 != self.state.roster().anchor().group.0 {
                     return Err(v1::ErrorCode::AuthenticationFailed.into());
                 }
+                // A final queued frame on a retired C0 cannot update the
+                // member table behind a newer link's proof.
+                if self.peer_link(peer) != Some(id) {
+                    return Ok(());
+                }
+                #[cfg(test)]
+                if let Some(held) = &mut self.held_config_facts {
+                    held.push((id, bytes.to_vec()));
+                    return Ok(());
+                }
+                let sequence = facts.fact_sequence()?;
                 let old = self.facts.get(&peer.device_id);
-                if old.is_some_and(|old| old.fact_sequence().unwrap_or(u64::MAX) >= facts.fact_sequence().unwrap_or(0))
+                if let Some(old) = old
+                    && old.fact_sequence()? >= sequence
                 {
-                    // ready() sends the current facts even when their sequence
-                    // did not change during a same-Boot transport replacement.
-                    if !self.needs_apply && old.is_some_and(|old| **old == facts) {
-                        self.observe_display_link(peer, id);
+                    // A seamless replacement can resend identical Facts.
+                    // Wake W0 once when that proves a new link, even though
+                    // neither the member table nor capabilities changed.
+                    if **old == facts && self.observe_display_link(peer, id, sequence) {
+                        self.shared.emit(ConfigChange::Facts {
+                            device: peer.device_id,
+                            capabilities_changed: false,
+                        });
                     }
                     return Ok(());
                 }
@@ -1507,8 +1527,8 @@ impl Owner {
                     } else {
                         self.publish().map_err(|_| v1::ErrorCode::StateConflict)?;
                     }
-                    self.observe_display_link(peer, id);
                 }
+                self.observe_display_link(peer, id, sequence);
                 self.shared.emit(ConfigChange::Facts {
                     device: peer.device_id,
                     capabilities_changed: changed,
@@ -1886,10 +1906,10 @@ impl Owner {
             }
         }
     }
-    fn observe_display_link(&self, peer: Boot, id: LinkId) {
-        if self.peer_link(peer) == Some(id) {
-            crate::node::lock(&self.shared.display_fact_links).insert(peer.device_id, id);
-        }
+    fn observe_display_link(&self, peer: Boot, id: LinkId, sequence: u64) -> bool {
+        crate::node::lock(&self.shared.display_fact_links)
+            .insert(peer.device_id, (id, sequence))
+            .is_none_or(|(previous, _)| previous != id)
     }
 
     fn ready(&mut self, id: LinkId) -> v1::Result<()> {

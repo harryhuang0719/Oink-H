@@ -27,10 +27,12 @@ function retainOffer(previous: WindowSession | null, next: WindowSession): Windo
     || terminal(previous) || (epoch !== 0 && epoch < before))) return previous;
   if (terminal(next)) return { ...next, offer_sdp: null };
   if (previous && ((before === 0) !== (epoch === 0)
+    || next.geometry.revision < previous.geometry.revision
     || (next.state === 'reconnecting' && (epoch === 0 || (before === epoch && previous.state !== 'reconnecting')))
     || (next.state === 'connecting' && before === epoch && previous.state === 'ready')
-    || (next.state === 'ready' && (before !== epoch || previous.state === 'reconnecting'
-      || next.geometry.revision < previous.geometry.revision)))) return previous;
+    || (next.state === 'ready' && previous.state === 'ready' && before === epoch
+      && next.geometry.revision === previous.geometry.revision && previous.geometry.rtp_timestamp != null
+      && next.geometry.rtp_timestamp !== previous.geometry.rtp_timestamp))) return previous;
   if (next.state === 'reconnecting') return { ...next, offer_sdp: null };
   // Ready clears SDP. Keep the offer only within this receiver's epoch.
   return previous?.offer_sdp && before === epoch ? { ...next, offer_sdp: previous.offer_sdp } : next;
@@ -78,7 +80,9 @@ export function ViewerApp() {
   const native = receiver === 'native';
   const waiting = session?.state === 'reconnecting' || interrupted || (native && !!nativeStatus?.transport_error && epoch !== 0);
   const showing = !waiting && (native ? !!nativeStatus?.playing && !nativeStatus.error : playing);
-  const reconnecting = !ended && !error && (waiting || (epoch > 1 && (session?.state !== 'ready' || !showing)));
+  const shownRevision = native ? nativeStatus?.presented_revision ?? 0 : presentedRevision;
+  const reconnecting = !ended && !error && (waiting || (epoch > 1 && (session?.state !== 'ready' || !showing
+    || ((native || inputCompatible) && shownRevision !== session.geometry.revision))));
   const video = useRef<HTMLVideoElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const changeFullscreen = useCallback((next: boolean) => {
@@ -87,7 +91,6 @@ export function ViewerApp() {
   const { toolbar, overlay, setControls, focusProps } = useToolbar(fullscreen, receiver === 'native',
     ended || reconnecting || !!error || switchFailed, changeFullscreen);
   const lastFrame = useRef<{ width: number; height: number; rtpTimestamp?: number } | null>(null);
-  const shownRevision = native ? nativeStatus?.presented_revision ?? 0 : presentedRevision;
   const state = useRef({ session, playing: showing, error, presentedRevision: shownRevision, choice, native, overlay });
   state.current = { session, playing: showing, error, presentedRevision: shownRevision, choice, native, overlay };
 
@@ -110,7 +113,7 @@ export function ViewerApp() {
         && document.visibilityState === 'visible' && current.workspace?.visible !== false
         && revision === current.geometry.revision && current.state === 'ready'
         // A native picture reports its revision only for a picture of the geometry's size.
-        && (nativePicture || (element.videoWidth === current.geometry.width
+        && (nativePicture || (lastFrame.current !== null && element.videoWidth === current.geometry.width
           && element.videoHeight === current.geometry.height)),
       stage_width: area.width, stage_height: area.height, transport: selected.value,
       control_epoch: selected.epoch, sequence: ++sequence.current,
@@ -149,6 +152,7 @@ export function ViewerApp() {
     const pending: { request?: ResolutionRequest } = {};
     let status: NativeStatus | null = null;
     let controlEpoch = 0;
+    let attaching: number | undefined;
     const { __OINK_WINDOW_GENERATION__: generation, __OINK_VIEWER_PEER__: peer } = window as Window & {
       __OINK_WINDOW_GENERATION__?: number;
       __OINK_VIEWER_PEER__?: string;
@@ -173,13 +177,18 @@ export function ViewerApp() {
       if (current) setNativeStatus(status);
     };
     const attach = async (expected?: number) => {
+      if (expected && (attaching === expected || mediaEpoch.current === expected)) return;
+      attaching = expected;
       // A resumed transport reuses this window's live choice, even when the
       // WebView could not save it. Never reveal or focus the HWND again.
       const initial = state.current.choice?.value ?? (peer ? savedResolution(peer) : undefined);
       const attached = await (expected ? viewer.attach(initial, expected) : viewer.attach(initial)).catch(() => {
         if (stopped || closing.current || (expected && (expected !== transportEpoch(current) || terminal(current)))) return;
+        // No attachment was granted. A late or superseded attach must
+        // never stop the receiver which actually owns this epoch. A fresh
+        // agent snapshot may authorize another attempt.
+        attaching = undefined;
         setError(tr('无法打开共享窗口'));
-        if (expected) void viewer.stop(false, expected).catch(() => {});
       });
       if (!attached || stopped || closing.current) return;
       if (expected && (expected !== transportEpoch(current) || terminal(current) || !current
@@ -190,16 +199,19 @@ export function ViewerApp() {
       if (!current) {
         current = pendingSession ? retainOffer(snapshot, pendingSession) : snapshot;
         pendingSession = null;
+      } else if (snapshot.state === 'ready' && current.state !== 'ready') {
+        current = retainOffer(current, snapshot);
       }
       setSession(current);
       if (terminal(current)) return;
       const epoch = transportEpoch(current);
       if (epoch !== transportEpoch(snapshot) || (snapshot.state === 'reconnecting' && current.state !== 'reconnecting')) {
-        if (current.state === 'connecting' && current.offer_sdp) void attach(epoch);
+        if ((current.state === 'connecting' && current.offer_sdp) || current.state === 'ready') void attach(epoch);
         return;
       }
       if (current.state !== 'reconnecting') {
         mediaEpoch.current = epoch;
+        setError(null);
         if (attached.native) picture(attached.native);
         setReceiver(attached.native ? 'native' : 'page');
       }
@@ -228,8 +240,17 @@ export function ViewerApp() {
         pending.request = undefined;
         if (!terminal(current)) setError(null);
       }
+      if (current.workspace?.visible === false) {
+        lastFrame.current = null;
+        setPresentedRevision(0);
+        setRate(null);
+      }
       setSession(current);
-      if (current.state === 'connecting' && current.offer_sdp && (replaced || previous.state === 'reconnecting')) {
+      // A minimized native receiver can answer before JS wakes. In that
+      // case Ready itself is the first observed snapshot of the new epoch;
+      // only the owning HWND may supply the already-running receiver.
+      if (transportEpoch(current) > 1 && !terminal(current)
+        && ((current.state === 'connecting' && current.offer_sdp) || current.state === 'ready')) {
         void attach(transportEpoch(current));
       }
     };
@@ -243,8 +264,9 @@ export function ViewerApp() {
       await Promise.all([
         listen<WindowSession>('viewer-session', changed),
         listen<NativeStatus>('viewer-native', picture),
-        listen<[number, number]>('viewer-rate', ([revision, fps]) => {
-          if (current?.geometry.revision === revision) setRate({ revision, fps });
+        listen<[number, number, number]>('viewer-rate', ([revision, fps, epoch]) => {
+          if (!document.hidden && current?.state === 'ready' && current.workspace?.visible !== false
+            && current.geometry.revision === revision && mediaEpoch.current === epoch) setRate({ revision, fps });
         }),
         listen<boolean>('viewer-toolbar', setControls),
         listen<ResolutionRequest>('viewer-resolution', request => {
@@ -307,14 +329,15 @@ export function ViewerApp() {
       if (stopped || mediaEpoch.current !== epoch) return;
       const current = state.current.session;
       const frame = metadata;
-      const revision = current && frameMatchesGeometry(current.geometry, frame) ? current.geometry.revision : 0;
-      if (document.hidden || current?.workspace?.visible === false || (enhanced && !revision)) {
+      const visible = !document.hidden && current?.workspace?.visible !== false;
+      const revision = visible && current && frameMatchesGeometry(current.geometry, frame) ? current.geometry.revision : 0;
+      if (!visible || (enhanced && !revision)) {
         sampler.reset();
       } else {
         sampler.frame(now, frame.presentedFrames, element.getVideoPlaybackQuality?.().droppedVideoFrames ?? 0,
           frame.width, frame.height);
       }
-      lastFrame.current = { width: frame.width, height: frame.height, rtpTimestamp: frame.rtpTimestamp };
+      lastFrame.current = visible ? { width: frame.width, height: frame.height, rtpTimestamp: frame.rtpTimestamp } : null;
       setInputCompatible(frame.rtpTimestamp !== undefined);
       setPresentedRevision(revision);
       callback = element.requestVideoFrameCallback(presented);
@@ -372,7 +395,11 @@ export function ViewerApp() {
     window.addEventListener('resize', publishBounds);
     const visibility = () => {
       setHidden(document.hidden);
-      if (document.hidden) setRate(null);
+      if (document.hidden) {
+        lastFrame.current = null;
+        setPresentedRevision(0);
+        setRate(null);
+      }
       publishBounds();
     };
     document.addEventListener('visibilitychange', visibility);

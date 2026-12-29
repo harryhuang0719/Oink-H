@@ -19,22 +19,32 @@ export async function receiveWindow(
     signal.removeEventListener('abort', close);
     peer.ontrack = null;
     peer.onconnectionstatechange = null;
-    video?.stop();
+    if (video) {
+      video.onended = null;
+      video.stop();
+    }
     peer.close();
+  };
+  const lost = () => {
+    if (closed) return;
+    close();
+    onFailure(new Error('connection_failed'));
   };
   if (signal.aborted) { close(); throw new DOMException('Cancelled', 'AbortError'); }
   signal.addEventListener('abort', close, { once: true });
   peer.ontrack = event => {
     if (closed || event.track.kind !== 'video') return;
-    if (video && video !== event.track) video.stop();
-    video = event.track;
+    if (video && video !== event.track) {
+      video.onended = null;
+      video.stop();
+    }
+    const track = event.track;
+    video = track;
+    track.onended = () => { if (video === track) lost(); };
     onStream(event.streams[0] ?? new MediaStream([event.track]));
   };
   peer.onconnectionstatechange = () => {
-    if (!closed && peer.connectionState === 'failed') {
-      onFailure(new Error('connection_failed'));
-      close();
-    }
+    if (peer.connectionState === 'failed' || peer.connectionState === 'closed') lost();
   };
   try {
     await peer.setRemoteDescription({ type: 'offer', sdp: offer });

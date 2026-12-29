@@ -347,11 +347,14 @@ async fn read(rx: &mut RecvStream) -> Message {
 
 #[test]
 fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disconnect() {
-    use super::{diagnostics::DiagnosticsStreams, window_share::WindowStreams};
-    use crate::window_share::wire::Action;
+    use super::{
+        diagnostics::DiagnosticsStreams,
+        window_share::{LaneLoss, WindowStreams},
+    };
+    use crate::window_share::{timing::Trace, wire::Action};
     use oink_foundation::window_share::{
         ADAPTIVE_DISPLAY_CAPABILITY, CONTINUITY_CAPABILITY, DISPLAY_CAPABILITY, DISPLAY_REQUEST_CAPABILITY,
-        DisplayCommand, EncoderSample, WORKSPACE_CAPABILITY,
+        DisplayCommand, EncoderSample, REJOIN_ACK_CAPABILITY, TIMING_DIAGNOSTICS_CAPABILITY, WORKSPACE_CAPABILITY,
     };
 
     crate::test_watchdog::run(module_path!(), "window_share_link_authority", Some(4), async {
@@ -377,8 +380,23 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
             id: request.id().to_owned(),
             epoch: 2,
         };
+        let ack = Action::RejoinAck {
+            id: request.id().to_owned(),
+            epoch: 2,
+        };
+        let progress = Action::Trace {
+            id: request.id().to_owned(),
+            revision: 2,
+            trace: Trace::Poll {
+                sent_us: 123,
+                progress: Default::default(),
+                report: None,
+            },
+        };
         for omitted in [
             None,
+            Some(REJOIN_ACK_CAPABILITY),
+            Some(TIMING_DIAGNOSTICS_CAPABILITY),
             Some(CONTINUITY_CAPABILITY),
             Some(DISPLAY_CAPABILITY),
             Some(DISPLAY_REQUEST_CAPABILITY),
@@ -391,7 +409,18 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
             let peer = fixture.peer;
             let mut sender = WindowStreams::new(links, config);
             sender.link_ready(fixture.link, peer);
-            if omitted == Some(CONTINUITY_CAPABILITY) {
+            if omitted == Some(REJOIN_ACK_CAPABILITY) {
+                assert_eq!(sender.send(peer, &ack), Err(PostError::Closed));
+                assert!(sender.send(peer, &rejoin).is_ok(), "0.9.1 still uses a symmetric join");
+            } else if omitted == Some(TIMING_DIAGNOSTICS_CAPABILITY) {
+                assert_eq!(sender.send(peer, &progress), Err(PostError::Closed));
+                assert!(
+                    sender.send(peer, &rejoin).is_ok(),
+                    "missing diagnostics must not disable recovery"
+                );
+            } else if omitted == Some(CONTINUITY_CAPABILITY) {
+                assert_eq!(sender.send(peer, &progress), Err(PostError::Closed));
+                assert_eq!(sender.send(peer, &ack), Err(PostError::Closed));
                 let workspace = sender.workspace_state(peer).unwrap();
                 assert!(workspace.enhanced);
                 assert_eq!(workspace.transport_epoch, 0);
@@ -418,7 +447,7 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
                 receiver.link_ready(fixture.remote_link, local);
                 assert!(sender.workspace_state(peer).unwrap().enhanced);
                 assert_eq!(sender.send(peer, &metrics), Err(PostError::Full));
-                assert!(sender.take_closed().is_empty());
+                assert_eq!(sender.take_loss(Some(peer)), None);
                 sender.send(peer, &request).unwrap();
                 receiver.inbound(fixture.remote_inbound(StreamKind::WindowShare).await);
                 let wake = receiver.wake();
@@ -478,11 +507,11 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
                 assert_eq!(sender.send(peer, &rejoin), Err(PostError::Closed));
                 assert_eq!(sender.send(peer, &metrics), Err(PostError::Closed));
                 assert_eq!(sender.send(peer, &switch), Err(PostError::Closed));
-                assert_eq!(sender.take_closed(), [peer]);
+                assert_eq!(sender.take_loss(Some(peer)), Some(LaneLoss::Rejected));
                 assert_eq!(sender.send(peer, &request), Err(PostError::Closed));
                 sender.pause_changed(false);
                 sender.link_lost(fixture.link, peer, LinkLost::ConnectionLost);
-                assert_eq!(sender.take_closed(), [peer]);
+                assert_eq!(sender.take_loss(Some(peer)), Some(LaneLoss::Interrupted));
                 assert_eq!(sender.send(peer, &request), Err(PostError::Closed));
             }
             drop(sender);
@@ -502,6 +531,8 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
         assert_eq!(sender.send(fixture.peer, &switch), Err(PostError::Closed));
         assert_eq!(sender.send(fixture.peer, &metrics), Err(PostError::Closed));
         assert_eq!(sender.send(fixture.peer, &rejoin), Err(PostError::Closed));
+        assert_eq!(sender.send(fixture.peer, &ack), Err(PostError::Closed));
+        assert_eq!(sender.send(fixture.peer, &progress), Err(PostError::Closed));
         drop(sender);
         fixture.stop().await;
     });

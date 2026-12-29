@@ -60,6 +60,12 @@ pub(crate) enum Action {
         id: String,
         epoch: u32,
     },
+    /// Viewer → source only, in response to the source's current Rejoin. Not
+    /// interchangeable with observing the peer's independent loss notification.
+    RejoinAck {
+        id: String,
+        epoch: u32,
+    },
     Reoffer {
         id: String,
         epoch: u32,
@@ -101,6 +107,7 @@ impl Action {
             | Self::Encoder { id, .. }
             | Self::Playback { id, .. }
             | Self::Rejoin { id, .. }
+            | Self::RejoinAck { id, .. }
             | Self::Reoffer { id, .. }
             | Self::Reanswer { id, .. }
             | Self::Trace { id, .. }
@@ -124,7 +131,7 @@ impl Action {
                     window, geometry, sdp, ..
                 } => window.valid() && geometry.valid() && valid_sdp(sdp),
                 Self::Answer { sdp, .. } => valid_sdp(sdp),
-                Self::Rejoin { epoch, .. } => *epoch > 1,
+                Self::Rejoin { epoch, .. } | Self::RejoinAck { epoch, .. } => *epoch > 1,
                 Self::Reoffer {
                     epoch, geometry, sdp, ..
                 } => *epoch > 1 && geometry.valid() && geometry.rtp_timestamp.is_none() && valid_sdp(sdp),
@@ -190,6 +197,10 @@ mod tests {
                 id: id.clone(),
                 epoch: 2,
             },
+            Action::RejoinAck {
+                id: id.clone(),
+                epoch: 2,
+            },
             Action::Reoffer {
                 id: id.clone(),
                 epoch: 2,
@@ -206,6 +217,7 @@ mod tests {
         }
         for epoch in [0, 1] {
             assert!(encode(&Action::Rejoin { id: id.clone(), epoch }).is_err());
+            assert!(encode(&Action::RejoinAck { id: id.clone(), epoch }).is_err());
         }
         assert!(
             encode(&Action::Reoffer {
@@ -228,6 +240,8 @@ mod tests {
             .is_err()
         );
         assert!(!v1::registry::BASELINE.contains(&CONTINUITY_CAPABILITY));
+        assert!(!v1::registry::BASELINE.contains(&REJOIN_ACK_CAPABILITY));
+        assert!(!v1::registry::BASELINE.contains(&TIMING_DIAGNOSTICS_CAPABILITY));
     }
 
     #[test]

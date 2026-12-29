@@ -12,7 +12,8 @@ import { DEFAULT_ACCENT } from '../settings/appearance';
 import { dockHint, fixedResolutions, type DisplayControls } from './extendScreen';
 import type { DisplayWorkspace } from './types';
 
-// Dev-only, isolated from IPC: ?fixture=display&active&dock[&reconnect]
+// Dev-only, isolated from IPC: ?fixture=display&active&dock[&reconnect][&timing=waiting_capture]
+// The viewer fixture uses the same timing query. Use v091 for latency without stage counters.
 const params = new URLSearchParams(location.search);
 setLanguage(params.get('lang') ?? 'zh-Hans');
 const mac: Device = {

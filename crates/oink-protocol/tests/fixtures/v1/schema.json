@@ -70,7 +70,9 @@
     "meldow.display-request/1",
     "oink.display-workspace/1",
     "oink.display-adaptive/1",
-    "oink.display-continuity/1"
+    "oink.display-continuity/1",
+    "oink.display-rejoin-ack/1",
+    "oink.display-timing-diagnostics/1"
   ],
   "diagnostic_events": [
     "protocol-violation/1",

@@ -68,6 +68,8 @@ fn picture_matches(geometry: WindowGeometry, picture: Picture) -> bool {
 struct State {
     geometry: WindowGeometry,
     picture: Option<Picture>,
+    /// Hidden/occluded output can unlock placement, never input or timing.
+    visible_swap: bool,
     /// A replacement receiver always starts with a fresh State.
     error: Option<ReceiverError>,
     cursor: CursorState,
@@ -133,6 +135,7 @@ impl State {
         Self {
             geometry,
             picture: None,
+            visible_swap: false,
             error: None,
             cursor: CursorState::default(),
             status: Status {
@@ -153,6 +156,7 @@ impl State {
         }
         self.visible_since = visible.then(Instant::now);
         if !visible {
+            self.visible_swap = false;
             self.interrupted = true;
             self.points.clear();
         }
@@ -183,12 +187,12 @@ impl State {
             return;
         }
         self.picture = Some(picture);
-        // The initial hidden picture unlocks placement, but is not a measurement.
-        let Some(stamp) = stamp else { return };
-        if self.status.transport_epoch == 0
-            || self.visible_since.is_none_or(|since| stamp.instant < since)
-            || !picture_matches(self.geometry, picture)
-        {
+        // Only a successful swap from this continuous visible interval
+        // authorizes a negotiated receiver, even at the very same size.
+        let swap = stamp.filter(|stamp| self.visible_since.is_some_and(|since| stamp.instant >= since));
+        self.visible_swap = swap.is_some();
+        let Some(stamp) = swap else { return };
+        if self.status.transport_epoch == 0 || !picture_matches(self.geometry, picture) {
             return;
         }
         if self.points.len() == POINT_LIMIT {
@@ -240,6 +244,7 @@ impl State {
             playing: self.picture.is_some(),
             presented_revision: self
                 .picture
+                .filter(|_| self.status.transport_epoch == 0 || self.visible_swap)
                 .filter(|picture| picture_matches(self.geometry, *picture))
                 .map_or(0, |_| self.geometry.revision),
             error: self.error.as_ref().map(ToString::to_string),
@@ -256,6 +261,15 @@ impl State {
             ..status
         };
         true
+    }
+
+    fn presenting(&self, epoch: u32, since: Instant, revision: u64) -> bool {
+        self.armed
+            && !self.closed
+            && self.error.is_none()
+            && self.status.transport_epoch == epoch
+            && self.visible_since == Some(since)
+            && self.status.presented_revision == revision
     }
 
     fn take_revision(&mut self, stats: &Stats) -> Option<u64> {
@@ -489,6 +503,10 @@ impl NativeViewer {
         lock(&self.shared.state).status.clone()
     }
 
+    pub fn presenting(&self, epoch: u32, since: Instant, revision: u64) -> bool {
+        lock(&self.shared.state).presenting(epoch, since, revision)
+    }
+
     pub fn geometry(&self) -> GeometrySink {
         GeometrySink(Arc::clone(&self.shared))
     }
@@ -500,15 +518,20 @@ impl NativeViewer {
     /// Keeps the picture window on `rect` of the viewer's client area, and
     /// visible there if `shown` and a picture exists; hidden, the page's own
     /// status shows through. Without a rectangle it is only hidden.
-    pub fn place(&self, rect: Option<Rect>, shown: bool, toolbar_top: Option<i32>) {
-        let visible = {
+    /// Return any withdrawal for delivery outside the registry lock.
+    pub fn place(&self, rect: Option<Rect>, shown: bool, toolbar_top: Option<i32>) -> Option<Status> {
+        let (visible, withdrawn) = {
             let mut state = lock(&self.shared.state);
             let visible = rect.is_some_and(|rect| rect.width > 0 && rect.height > 0)
                 && shown
                 && state.status.playing
                 && state.status.error.is_none();
-            state.set_visible(visible);
-            visible
+            let withdrawn =
+                visible != state.visible_since.is_some() && state.update(|state| state.set_visible(visible));
+            if withdrawn {
+                self.shared.refresh_cursor(&state);
+            }
+            (visible, withdrawn.then(|| state.status.clone()))
         };
         match rect {
             Some(rect) => {
@@ -520,6 +543,7 @@ impl NativeViewer {
             }
             None => self.presenter.hide(),
         }
+        withdrawn
     }
 
     /// Stops receiving and presenting. Nothing is reported afterwards.
@@ -589,7 +613,7 @@ async fn report(
         else {
             return;
         };
-        let (window, points) = {
+        let (window, points, epoch, since) = {
             let mut state = lock(&shared.state);
             if state.closed || state.error.is_some() {
                 return;
@@ -599,10 +623,16 @@ async fn report(
                 let revision = state.take_revision(&stats);
                 (stats, state.visible_since.is_some(), revision)
             });
-            (window, state.take_points())
+            (
+                window,
+                state.take_points(),
+                state.status.transport_epoch,
+                state.visible_since,
+            )
         };
-        if let Some((revision, points)) = points {
-            crate::viewer::presented(&shared.app, &shared.label, generation, revision, points);
+        let source = since.map(|since| crate::viewer::PlaybackSource::Native { epoch, since });
+        if let (Some((revision, points)), Some(source)) = (points, source) {
+            crate::viewer::presented(&shared.app, &shared.label, generation, source, revision, points);
         }
         let Some((stats, visible, revision)) = window else {
             continue;
@@ -613,21 +643,15 @@ async fn report(
         let received = b.assembly.frames.saturating_sub(a.assembly.frames);
         let overloaded = playback_pressure(&stats, received, seconds, revision.is_some());
         receiver.set_playback_pressure(overloaded);
-        if let Some(revision) = revision {
+        if let (Some(revision), Some(source)) = (revision, source) {
             let sample = measured_sample(&stats, revision, seconds, overloaded);
             let fps = (stats.presented as f64 / seconds).round() as u32;
             let _ = shared.app.emit_to(
                 EventTarget::webview_window(shared.label.clone()),
                 "viewer-rate",
-                (revision, fps),
+                (revision, fps, epoch),
             );
-            crate::viewer::playback(
-                &shared.app,
-                &shared.label,
-                generation,
-                crate::viewer::PlaybackSource::Native,
-                sample,
-            );
+            crate::viewer::playback(&shared.app, &shared.label, generation, source, sample);
         }
         let pair = |mean: f64, max: f64| format!("{mean:.1}/{max:.1}");
         tracing::info!(
@@ -857,6 +881,55 @@ mod tests {
                     at_us: 190
                 }]
             ))
+        );
+    }
+
+    #[test]
+    fn only_a_visible_swap_can_rearm_a_retained_receiver_or_authorize_a_drained_batch() {
+        let mut state = State::new(geometry(8, Some(1)), 3);
+        state.armed = true;
+        state.update(|s| s.presented(picture(1600, 900, 1), None));
+        assert!(state.status.playing, "placement can now reveal the child");
+        assert_eq!(state.status.presented_revision, 0);
+        state.set_visible(true);
+        let since = state.visible_since.unwrap();
+        swap(&mut state, 2, 20);
+        assert!(state.presenting(3, since, 8));
+        assert!(!state.presenting(2, since, 8));
+        assert!(!state.presenting(3, since, 7));
+        assert!(state.take_points().is_some());
+        assert!(state.update(|s| s.set_visible(false)));
+        assert_eq!(state.status.presented_revision, 0);
+        state.set_visible(true);
+        state.visible_since = Some(since + Duration::from_millis(1));
+        state.update(|s| {
+            s.presented(
+                picture(1600, 900, 3),
+                Some(Presentation {
+                    instant: since,
+                    at_us: 30,
+                }),
+            )
+        });
+        assert_eq!(state.status.presented_revision, 0, "late swap before restore");
+        let restored = state.visible_since.unwrap();
+        state.update(|s| {
+            s.presented(
+                picture(1600, 900, 4),
+                Some(Presentation {
+                    instant: restored,
+                    at_us: 40,
+                }),
+            )
+        });
+        assert!(state.presenting(3, restored, 8));
+        assert!(!state.presenting(3, since, 8), "batch drained before minimize");
+        assert_eq!(
+            state.take_points().unwrap().1,
+            vec![PresentedPoint {
+                rtp_timestamp: 4,
+                at_us: 40
+            }]
         );
     }
 

@@ -1122,6 +1122,27 @@ static uint64_t min_frame_us(uint32_t fps) {
     return 1000000 / fps - 150000 / fps;
 }
 
+static uint64_t late_frame_us(uint32_t fps) {
+    return 300000 / fps;
+}
+
+// A late submission followed by an early one is the shortest actual gap
+// allowed by the pacing window (9.166 ms at 60 Hz).
+static uint64_t min_submission_gap_us(uint32_t fps) {
+    return min_frame_us(fps) - late_frame_us(fps);
+}
+
+// At 60 -> 30, retrying the intermediate picture 5 ms early repeatedly
+// beats the next refresh and sends an old picture. At an integer downsample
+// a refresh aligns with every nominal deadline. Leave the early window for
+// new arrivals there; otherwise preserve the first eligible retry.
+uint64_t oink_video_retry_interval(uint32_t clock, uint32_t fps, uint64_t previous, uint64_t submitted) {
+    if (!valid_fps(fps)) return 0;
+    uint64_t interval = clock > fps && clock % fps == 0 ? 1000000 / fps : min_frame_us(fps);
+    if (!previous || submitted <= previous) return interval;
+    return MAX(interval, submitted - previous + min_submission_gap_us(fps));
+}
+
 typedef struct {
     uint32_t targetFps;
     uint32_t captureFps;
@@ -1216,6 +1237,7 @@ typedef struct {
     // has invalidated the hidden picture's timing and requested a new IDR.
     uint64_t readyViewerEpoch;
     atomic_uint inFlight;
+    atomic_bool waitingForSlot;
     atomic_bool failed;
     /// Frames are dropped while the display arrangement changes and until it
     /// is confirmed that the captured display is still a dedicated extended one.
@@ -1256,8 +1278,9 @@ typedef struct {
 @property CMTime lastPTS;
 /// Last reserved slot for a new picture. Keepalives only advance lastPTS.
 @property uint64_t freshSlotUs;
-/// At most one retry can be pending on the serial capture queue.
-@property BOOL retryPending;
+@property uint64_t freshSubmittedUs;
+/// A queued pacing retry only belongs to the slot that scheduled it.
+@property uint64_t retrySlotUs;
 /// The fresh picture was already counted as waiting for the encoder.
 @property BOOL waited;
 @property CGDirectDisplayID displayID;
@@ -1282,6 +1305,13 @@ static void encoded_callback(void *output, void *source, OSStatus status, VTEnco
         [capture encoded:sample status:status flags:flags context:(OinkFrameContext *)source];
         atomic_fetch_sub(&capture->inFlight, 1);
         free(source);
+        // No dispatch in steady state. If a picture was blocked on both slots,
+        // wake it on completion instead of waiting up to another timer period.
+        if (atomic_load(&capture->waitingForSlot) && atomic_exchange(&capture->waitingForSlot, false)) {
+            dispatch_async(capture.queue, ^{
+                if (capture->picture.fresh) [capture encodeLatest];
+            });
+        }
     }
 }
 
@@ -1301,11 +1331,10 @@ uint64_t oink_video_fresh_slot(uint64_t pts_us, uint64_t previous_slot_us, uint3
     // late callback permanently shifts all future deadlines into the next
     // refresh. Never catch up after a genuine pause.
     uint64_t interval = 1000000 / fps;
-    uint64_t late = 300000 / fps;
     uint64_t next = previous_slot_us + interval;
     if (!previous_slot_us || pts_us >= next + interval) return pts_us;
     if (pts_us < previous_slot_us + min_frame_us(fps)) return 0;
-    return pts_us > next + late ? pts_us - late : next;
+    return next;
 }
 
 bool oink_video_repeat_due(uint64_t elapsed_us, uint32_t in_flight, bool keyframe) {
@@ -1350,6 +1379,7 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
     self = [super init];
     if (self) {
         atomic_init(&stopping, false); atomic_init(&forceKeyframe, true); atomic_init(&inFlight, 0); atomic_init(&failed, false);
+        atomic_init(&waitingForSlot, false);
         // Held until the display is confirmed dedicated after the reconfiguration
         // callback is registered; no sample reaches the encoder before that.
         atomic_init(&held, true); atomic_init(&checking, false);
@@ -1404,6 +1434,7 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
     oink_video_picture_reset(&picture, mach_absolute_time());
     self.lastPTS = kCMTimeInvalid;
     self.freshSlotUs = 0;
+    self.retrySlotUs = 0;
     atomic_store(&forceKeyframe, true);
 }
 - (void)clearEncoder {
@@ -1578,6 +1609,7 @@ static OSStatus set_burst_limit(VTCompressionSessionRef encoder, int64_t bitrate
     }
     atomic_store(&targetFps, fps);
     self.freshSlotUs = 0;
+    self.retrySlotUs = 0;
     [self scheduleTimer:fps];
     // With no new picture after a rate change, the retained surface must
     // still be available for the replacement encoder's first IDR.
@@ -1590,6 +1622,16 @@ static OSStatus set_burst_limit(VTCompressionSessionRef encoder, int64_t bitrate
     }
     return nil;
 }
+// Switching cursor compositing invalidates pictures, not the codec. Drain
+// while callbacks are gated, then start the new mode with the forced IDR from
+// pauseFrames. Never reuse an encoder across a size change or a failed drain.
+- (void)pauseForFormatChange:(BOOL)sizeChanged {
+    [self pauseFrames];
+    if (sizeChanged || (self.encoder && atomic_load(&inFlight)
+        && VTCompressionSessionCompleteFrames(self.encoder, kCMTimeInvalid) != noErr)) {
+        [self clearEncoder];
+    }
+}
 // Configuration queue only. Wait outside the capture queue so it can continue
 // discarding old samples until ScreenCaptureKit has applied the change.
 - (NSString *)configureGeometry:(const OinkVideoGeometry *)geometry embeddedCursor:(NSNumber *)embeddedCursor fps:(uint32_t)fps {
@@ -1601,7 +1643,8 @@ static OSStatus set_burst_limit(VTCompressionSessionRef encoder, int64_t bitrate
         OinkVideoGeometry next = geometry ? *geometry : current;
         BOOL showsCursor = embeddedCursor ? embeddedCursor.boolValue : self.configuration.showsCursor;
         BOOL cursorChanged = showsCursor != self.configuration.showsCursor;
-        BOOL formatChanged = cursorChanged || current.width != next.width || current.height != next.height;
+        BOOL sizeChanged = current.width != next.width || current.height != next.height;
+        BOOL formatChanged = cursorChanged || sizeChanged;
         if (fps) self.requestedFps = fps;
         OinkCapturePlan plan = oink_video_capture_plan(next.width, next.height, self.requestedFps,
                                                       self.captureFps, formatChanged);
@@ -1618,10 +1661,7 @@ static OSStatus set_burst_limit(VTCompressionSessionRef encoder, int64_t bitrate
         }
         atomic_store(&self->changingFormat, formatChanged);
         atomic_store(&self->configuring, true);
-        if (formatChanged) {
-            [self pauseFrames];
-            [self clearEncoder];
-        }
+        if (formatChanged) [self pauseForFormatChange:sizeChanged];
         SCStreamConfiguration *configuration = stream_configuration(next, plan.captureFps, showsCursor);
         done = dispatch_semaphore_create(0);
         [self.stream updateConfiguration:configuration completionHandler:^(NSError *failure) {
@@ -1673,28 +1713,48 @@ static OSStatus set_burst_limit(VTCompressionSessionRef encoder, int64_t bitrate
         // static screen must not have to wait for the next keepalive.
         if (!oink_video_repeat_due(pts_us - previous_us, atomic_load(&inFlight), atomic_load(&forceKeyframe))) return;
     } else {
-        slot = oink_video_fresh_slot(pts_us, self.freshSlotUs, fps);
-        if (!slot) {
-            // A periodic tick can miss the entire gap between two pictures.
-            // Retry at the first eligible time, without retaining a stale image.
-            if (!self.retryPending) {
-                self.retryPending = YES;
-                uint64_t delayUs = self.freshSlotUs + min_frame_us(fps) - pts_us;
+        uint64_t previous = self.freshSlotUs;
+        uint64_t submittedUs = self.freshSubmittedUs;
+        slot = oink_video_fresh_slot(pts_us, previous, fps);
+        if (!slot || (previous && pts_us < submittedUs + min_submission_gap_us(fps))) {
+            // An arrival may use the slot before the scheduled retry. Never
+            // let that old retry run against a newer slot or a new cadence.
+            if (self.retrySlotUs != previous) {
+                self.retrySlotUs = previous;
+                uint64_t interval = oink_video_retry_interval(self.captureFps, fps, previous, submittedUs);
+                uint64_t delayUs = previous + interval - pts_us;
                 __weak OinkDisplayCapture *weak = self;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayUs * NSEC_PER_USEC)), self.queue, ^{
                     OinkDisplayCapture *current = weak;
-                    current.retryPending = NO;
-                    if (current && current->picture.fresh) [current encodeLatest];
+                    if (!current || current.retrySlotUs != previous) return;
+                    current.retrySlotUs = 0;
+                    if (current->picture.fresh) [current encodeLatest];
                 });
             }
             return;
         }
     }
-    // A bounded encoder backlog drops raw frames, never a reference P-frame. A
-    // waiting new picture stays fresh; the timer retries it on the next tick.
+    self.retrySlotUs = 0;
+    // Keep only the latest raw picture, never discard a reference P-frame.
+    // Recheck after arming so a concurrent completion cannot lose the wakeup.
     if (atomic_load(&inFlight) >= 2) {
-        if (!repeat && !self.waited) { self.waited = YES; atomic_fetch_add(&encoderBusy, 1); }
-        return;
+        atomic_store(&waitingForSlot, true);
+        if (atomic_load(&inFlight) >= 2) {
+            if (!self.waited) { self.waited = YES; atomic_fetch_add(&encoderBusy, 1); }
+            return;
+        }
+        atomic_store(&waitingForSlot, false);
+    }
+    if (!repeat && !self.freshSlotUs && fps == self.captureFps && picture.pending) {
+        // Applying a live rate change can block the first full-rate sample.
+        // Don't shift every following deadline by that setup delay. Use the
+        // same lateness allowance as for an established cadence, and only
+        // adjust pacing, never the delivered timestamp or encoder duration.
+        CMTime displayed = CMClockMakeHostTimeFromSystemUnits(picture.pending);
+        int64_t displayedUs = CMTimeConvertScale(displayed, 1000000, kCMTimeRoundingMethod_Default).value;
+        if (displayedUs > 0 && (uint64_t)displayedUs < pts_us) {
+            slot -= MIN(pts_us - (uint64_t)displayedUs, late_frame_us(fps));
+        }
     }
     uint64_t duration_us = oink_video_frame_duration(pts_us, previous_us, fps);
     CMTime duration = CMTimeMake((int64_t)duration_us, 1000000);
@@ -1721,7 +1781,10 @@ static OSStatus set_burst_limit(VTCompressionSessionRef encoder, int64_t bitrate
         [self report:[NSString stringWithFormat:@"H.264 frame encoding failed (%d)", (int)status]];
     } else {
         self.lastPTS = pts;
-        if (!repeat) self.freshSlotUs = slot;
+        if (!repeat) {
+            self.freshSlotUs = slot;
+            self.freshSubmittedUs = pts_us;
+        }
         atomic_fetch_add(&submitted, 1);
         if (repeat) atomic_fetch_add(&repeated, 1);
     }
@@ -1763,8 +1826,9 @@ static OSStatus set_burst_limit(VTCompressionSessionRef encoder, int64_t bitrate
     atomic_store(&spsLevel, first[3]);
     NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
     BOOL sync = ![attachments.firstObject[(id)kCMSampleAttachmentKey_NotSync] boolValue];
-    NSMutableData *parameters = [NSMutableData data];
+    NSMutableData *parameters = nil;
     if (sync) {
+        parameters = [NSMutableData data];
         static const uint8_t startCode[] = { 0, 0, 0, 1 };
         if (parameterCount > 16) { [self report:@"invalid H.264 parameter set count"]; return; }
         for (size_t i = 0; i < parameterCount; i++) {
@@ -1780,9 +1844,17 @@ static OSStatus set_burst_limit(VTCompressionSessionRef encoder, int64_t bitrate
     CMBlockBufferRef buffer = CMSampleBufferGetDataBuffer(sample);
     size_t length = buffer ? CMBlockBufferGetDataLength(buffer) : 0;
     if (length == 0 || length > 8 * 1024 * 1024) { [self report:@"invalid H.264 encoded frame size"]; return; }
-    NSMutableData *data = [NSMutableData dataWithLength:length];
-    status = CMBlockBufferCopyDataBytes(buffer, 0, length, data.mutableBytes);
-    if (status != noErr) { [self report:@"could not copy H.264 encoded frame"]; return; }
+    // Rust consumes the AVCC bytes synchronously, copying the NALs into its
+    // owned Annex-B frame before this sample goes out of scope. Only flatten
+    // if the entire access unit cannot be borrowed as one contiguous span.
+    char *bytes = NULL;
+    size_t contiguous = 0;
+    NSMutableData *flattened = nil;
+    if (CMBlockBufferGetDataPointer(buffer, 0, &contiguous, NULL, &bytes) != noErr || contiguous < length) {
+        flattened = [NSMutableData dataWithLength:length];
+        status = CMBlockBufferCopyDataBytes(buffer, 0, length, flattened.mutableBytes);
+        if (status != noErr) { [self report:@"could not copy H.264 encoded frame"]; return; }
+    }
     [self.callbackLock lock];
     if (self.onFrame && !atomic_load(&stopping) && !atomic_load(&failed) && !atomic_load(&held)
         && !atomic_load(&configuring) && atomic_load(&viewerEpoch) == context->viewerEpoch) {
@@ -1790,7 +1862,7 @@ static OSStatus set_burst_limit(VTCompressionSessionRef encoder, int64_t bitrate
             atomic_fetch_add(&encodeTimeUs, (uint64_t)callbackUs - context->pts_us);
         atomic_fetch_add(&encodedFrames, 1);
         self.onFrame(self.callbackContext,
-            data.bytes, data.length, (uint32_t)nalLength, parameters.bytes, parameters.length,
+            flattened ? flattened.bytes : (const uint8_t *)bytes, length, (uint32_t)nalLength, parameters.bytes, parameters.length,
             context->pts_us, context->duration_us, context->captured_us, context->geometry, (uint32_t)atomic_load(&targetFps));
     }
     [self.callbackLock unlock];
@@ -1911,7 +1983,7 @@ void *oink_video_start_display(uint32_t displayID, OinkVideoGeometry geometry, u
             dispatch_source_set_event_handler(capture.timer, ^{
                 OinkDisplayCapture *strong = weakCapture;
                 if (!strong) return;
-                [strong encodeLatest];
+                if (!strong.retrySlotUs || !strong->picture.fresh) [strong encodeLatest];
                 // A safety net beside the reconfiguration callback, about twice a
                 // second; it never releases a hold, only ends a lost display.
                 if (++strong.ticks % (atomic_load(&strong->targetFps) / 2) == 0 && !atomic_exchange(&strong->checking, true)) {
@@ -2021,6 +2093,7 @@ void oink_video_viewer_visible(void *handle, bool visible) {
         if (!visible) return;
         capture.lastPTS = kCMTimeInvalid;
         capture.freshSlotUs = 0;
+        capture.retrySlotUs = 0;
         atomic_store(&capture->forceKeyframe, true);
         [capture encodeLatest];
     });
