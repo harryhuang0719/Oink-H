@@ -1,0 +1,47 @@
+.display-monitor {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  color: var(--ok-text); background: var(--ok-well); border: 0;
+  border-radius: calc(7px * var(--ok-rk)); cursor: pointer;
+  transition: background-color var(--ok-dur-2) var(--ok-ease-out);
+}
+.display-monitor svg {
+  width: 16px; height: 16px; fill: none; stroke: currentColor;
+  stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
+}
+.dev__display > .display-monitor { flex: 1 1 auto; color: var(--ok-text); background: var(--ok-well); }
+.dev__display > .display-monitor[aria-expanded="true"] { color: var(--ok-accent-text); background: var(--ok-accent-soft); }
+.display-metrics {
+  flex: 0 0 100%; box-sizing: border-box; min-width: 0; padding-block: 7px;
+  border-top: 1px solid var(--ok-line-2); color: var(--ok-text-2);
+  font: 450 12px/1.4 var(--ok-font); overflow-wrap: anywhere; white-space: normal;
+  pointer-events: auto; cursor: auto;
+}
+.display-metrics dl { margin: 0; display: grid; gap: 4px 24px; }
+.display-metrics dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.display-metrics dd {
+  margin: 0; text-align: end; font-weight: 550; color: var(--ok-text);
+  font-variant-numeric: tabular-nums; text-wrap: balance;
+}
+
+/* The native picture covers the entire stage. Expand the measured toolbar
+   itself instead of positioning a popup on top of the picture window. */
+.window-viewer__toolbar > .display-monitor {
+  flex: 0 0 32px; min-height: 30px; padding: 0; color: inherit; background: #303237;
+}
+.window-viewer__toolbar > .display-monitor:hover { background: #41444c; }
+.window-viewer__toolbar > .display-monitor[aria-expanded="true"] { background: #344b68; color: #f1f7ff; }
+.window-viewer__toolbar > .display-monitor:active { background: #41618b; }
+.window-viewer__toolbar > .display-monitor:focus-visible { outline: 2px solid #9fcaff; outline-offset: 2px; }
+.window-viewer__toolbar:has(> .display-metrics) {
+  flex-wrap: wrap; padding-top: 6px; row-gap: 6px; max-height: 100%; overflow-y: auto;
+}
+.window-viewer__toolbar > .display-metrics {
+  order: 1; color: #bdc1c9; border-color: #ffffff1c;
+}
+.window-viewer__toolbar .display-metrics dd { color: #f2f2f1; }
+@media (min-width: 500px) {
+  .window-viewer__toolbar .display-metrics dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (min-width: 760px) {
+  .window-viewer__toolbar .display-metrics dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}

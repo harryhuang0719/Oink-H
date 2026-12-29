@@ -2,13 +2,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { OinkProvider, toast } from 'oink-ui';
-import { api } from '../api/client';
+import { api, ApiFailure } from '../api/client';
 import { agent } from '../api/store';
 import { DeviceList } from '../devices/DeviceList';
 import type { Device } from '../devices/types';
 import { setLanguage } from '../i18n';
 import { viewer, windowShare } from './api';
-import type { WindowSession } from './types';
+import { DisplayMonitor } from './DisplayMonitor';
+import type { DisplayPerformance, WindowSession } from './types';
 import { useDisplayWorkspace } from './useDisplayWorkspace';
 
 const mac: Device = {
@@ -49,7 +50,7 @@ beforeEach(() => {
   vi.spyOn(api, 'requestPermission').mockResolvedValue(null);
   vi.spyOn(agent, 'refresh').mockResolvedValue(undefined);
 });
-afterEach(() => { cleanup(); toast.dismiss(); vi.restoreAllMocks(); vi.unstubAllGlobals(); setLanguage('en'); });
+afterEach(() => { cleanup(); toast.dismiss(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); setLanguage('en'); });
 
 it('starts only the targeted PC, keeps old versions disabled and stops by session without granting future requests', async () => {
   const { container } = render(<Cards/>);
@@ -68,6 +69,8 @@ it('starts only the targeted PC, keeps old versions disabled and stops by sessio
   expect(windowShare.stop).toHaveBeenCalledExactlyOnceWith(session.id);
   expect(windowShare.setAccess).not.toHaveBeenCalled();
   expect(card.queryByRole('combobox')).toBeNull();
+  expect(card.queryByRole('button', { name: '移动前台窗口' })).toBeNull();
+  expect(card.queryByRole('button', { name: '扩展屏性能' })).toBeNull();
   expect(card.queryByRole('button', { name: '切回 Windows' })).toBeNull();
   fireEvent.click(permission);
   await waitFor(() => expect(permission.checked).toBe(true));
@@ -116,6 +119,7 @@ it.each([false, true])('controls the existing display only from reported viewer 
     '1280 × 800 · 30 fps', '1600 × 1000 · 30 fps', '1920 × 1200 · 30 fps',
     '2560 × 1600 · HiDPI · 30 fps', '2880 × 1800 · HiDPI · 30 fps', '跟随窗口 · ≤ 60 fps',
   ]);
+  expect(screen.queryByRole('button', { name: '扩展屏性能' })).toBeNull();
   const hide = screen.getByRole('button', { name: '切回 Windows' });
   await act(async () => {
     fireEvent.click(hide);
@@ -143,4 +147,98 @@ it.each([false, true])('controls the existing display only from reported viewer 
   expect(windowShare.request).not.toHaveBeenCalled();
   expect(windowShare.setAccess).not.toHaveBeenCalled();
   expect(viewer.restore).not.toHaveBeenCalled();
+});
+
+const workspace = { visible: true, resolution: 'fixed_1800p', docked_to: 'main', enhanced: true } as const;
+const sample: DisplayPerformance = {
+  encoder: { revision: 1, sent_fps_x10: 439, target_fps: 45, encode_us: 3250, bitrate_kbps: 17080, reason: 'network' },
+  viewer: { revision: 1, presented_fps_x10: 428, decode_us: null, present_us: 800, receive_to_present_us: 11100, dropped: 1, overloaded: false },
+  rtt_ms: 3,
+};
+
+it.each([false, true])('samples only an expanded, visible, enhanced device session (Windows=%s)', async windows => {
+  const current = { ...(windows ? incoming : session), workspace };
+  const query = vi.spyOn(windowShare, 'performance').mockResolvedValue(sample);
+  const localViewer = vi.spyOn(viewer, 'performance');
+  vi.mocked(windowShare.sessions).mockResolvedValue([current]);
+  render(<Cards windows={windows}/>);
+  const toggle = await screen.findByRole('button', { name: '扩展屏性能' });
+  expect(screen.getByRole('option', { name: '2880 × 1800 · HiDPI · ≤ 60 fps' })).toBeTruthy();
+  if (windows) expect(screen.queryByRole('button', { name: '移动前台窗口' })).toBeNull();
+  expect(query).not.toHaveBeenCalled();
+  await act(async () => { fireEvent.click(toggle); });
+  expect(query).toHaveBeenCalledExactlyOnceWith(current.id);
+  expect(localViewer).not.toHaveBeenCalled();
+  const panel = within(screen.getByRole('region', { name: '扩展屏性能' }));
+  for (const text of ['42.8 fps', '43.9 / 45 fps', '17.08 Mbps', '3.3 ms', '0.8 ms', '11.1 ms', '3 ms', '网络受限']) {
+    expect(panel.getByText(text)).toBeTruthy();
+  }
+  expect(panel.getByText('平均解码').nextElementSibling?.textContent).toBe('—');
+  act(() => agent.receive({ type: 'window_share', data: { session: { ...current, workspace: { ...workspace, visible: false } } } }));
+  expect(screen.queryByRole('button', { name: '扩展屏性能' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '移动前台窗口' })).toBeNull();
+  expect(screen.queryByText('42.8 fps')).toBeNull();
+});
+
+it('moves only a bound visible Mac display, with actionable permission errors and no remote commands', async () => {
+  const current = { ...session, workspace: { ...workspace, enhanced: false } };
+  vi.mocked(windowShare.sessions).mockResolvedValue([{ ...current, source_display_key: null }]);
+  const move = vi.spyOn(windowShare, 'moveActive').mockRejectedValueOnce(new ApiFailure({
+    code: 'unavailable', message: 'accessibility_permission_required',
+    problem: { code: 'local_service_unavailable', unknownCode: null, nativeCode: null, retryAfterMs: null },
+  })).mockResolvedValueOnce('sent').mockResolvedValueOnce('returned');
+  const failure = vi.spyOn(toast, 'danger'), success = vi.spyOn(toast, 'success');
+  render(<Cards/>);
+  await screen.findByRole('button', { name: '切回 Windows' });
+  expect(screen.queryByRole('button', { name: '移动前台窗口' })).toBeNull();
+  act(() => agent.receive({ type: 'window_share', data: { session: current } }));
+  const button = screen.getByRole('button', { name: '移动前台窗口' });
+  await act(async () => { fireEvent.click(button); });
+  expect(move).toHaveBeenCalledExactlyOnceWith(current.id);
+  expect(failure).toHaveBeenCalledWith(expect.objectContaining({ description: '缺少辅助功能权限' }));
+  expect(success).not.toHaveBeenCalled();
+  await act(async () => { fireEvent.click(button); });
+  expect(success).toHaveBeenLastCalledWith(expect.objectContaining({ title: '窗口已移到扩展屏', description: expect.stringContaining('仍打开且位置未变') }));
+  await act(async () => { fireEvent.click(button); });
+  expect(success).toHaveBeenLastCalledWith(expect.objectContaining({ title: '窗口已移回 Mac' }));
+  expect(windowShare.control).not.toHaveBeenCalled();
+  expect(windowShare.setAccess).not.toHaveBeenCalled();
+});
+
+it('drops late viewer results, filters mismatched stages and stops timers on hide and close', async () => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+  const query = vi.spyOn(viewer, 'performance').mockImplementationOnce(() =>
+    new Promise(resolve => setTimeout(() => resolve(sample), 3500)))
+    .mockResolvedValue({ ...sample, viewer: { ...sample.viewer!, revision: 2, presented_fps_x10: 0 } });
+  const current = { ...incoming, workspace };
+  const { rerender } = render(<DisplayMonitor session={current} viewer/>);
+  const button = screen.getByRole('button', { name: '扩展屏性能' });
+  fireEvent.click(button);
+  await act(() => vi.advanceTimersByTimeAsync(3000));
+  expect(query).toHaveBeenCalledTimes(1);
+  const resized = { ...current, geometry: { ...current.geometry, revision: 2 } };
+  await act(async () => { rerender(<DisplayMonitor session={resized} viewer/>); });
+  await act(() => vi.advanceTimersByTimeAsync(500));
+  expect(screen.getByText('0.0 fps')).toBeTruthy();
+  expect(screen.queryByText('42.8 fps')).toBeNull();
+  expect(screen.getByText('实际码率').nextElementSibling?.textContent).toBe('—');
+  hidden.mockReturnValue(true);
+  fireEvent(document, new Event('visibilitychange'));
+  expect(screen.queryByText('0.0 fps')).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(3000));
+  expect(query).toHaveBeenCalledTimes(2);
+  query.mockRejectedValueOnce(new Error('unavailable'));
+  hidden.mockReturnValue(false);
+  await act(async () => { fireEvent(document, new Event('visibilitychange')); });
+  expect(screen.getByRole('status').textContent).toBe('性能数据暂不可用');
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(screen.getByText('0.0 fps')).toBeTruthy();
+  fireEvent.click(button);
+  await act(() => vi.advanceTimersByTimeAsync(3000));
+  expect(query).toHaveBeenCalledTimes(4);
+  expect(screen.queryByRole('region')).toBeNull();
+  fireEvent.click(button);
+  rerender(<DisplayMonitor session={{ ...current, id: 'replacement' }} viewer/>);
+  expect(screen.queryByRole('region')).toBeNull();
 });

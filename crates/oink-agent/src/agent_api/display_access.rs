@@ -50,6 +50,22 @@ fn edit(entries: &mut [DisplayAccess], peer: DeviceKey, expected: &str, allowed:
 }
 
 impl Node {
+    /// An opaque local storage key, not an authorization. Do not use a device
+    /// name or a reused computer ID to resurrect a previous pairing's desktop.
+    pub(crate) fn display_session_scope(&self, peer: DeviceId) -> Option<String> {
+        let config = self.link_config().ok()?;
+        if !config.display_member_current(peer) || self.id() == peer {
+            return None;
+        }
+        let table = config.members();
+        let source = table.members.iter().find(|m| m.is_self && m.device == self.id())?;
+        let viewer = table
+            .members
+            .iter()
+            .find(|m| !m.is_self && m.device == peer && parse_os(&m.os) == Os::Windows)?;
+        Some(scope(config.applied().group, source, viewer))
+    }
+
     pub(super) fn display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
         if !cfg!(target_os = "macos") {
             return Ok(vec![]);

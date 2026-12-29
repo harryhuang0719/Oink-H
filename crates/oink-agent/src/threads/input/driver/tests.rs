@@ -2017,6 +2017,28 @@ fn another_computers_mouse_takes_the_extended_display_pointer_back_from_the_view
         "the next motion of that mouse shows the Mac cursor again"
     );
     assert_eq!(h.driver.adapter.router().focus().holder, h.driver.local);
+
+    // Returning the device holder also returns the overlay, even without a
+    // new physical motion and even when W0 Release trails I0 FocusEnter.
+    h.driver.command(InputCommand::MovePointerTo(peer()));
+    assert_eq!(h.driver.adapter.router().focus().holder, peer());
+    viewer_moves(&mut h, 3);
+    assert!(viewer_pointer.load(Ordering::Acquire));
+    let entry = oink_foundation::Point::new(14., 65.);
+    h.driver.message(
+        peer(),
+        Message::Control(ControlMsg::FocusEnter {
+            epoch: h.driver.adapter.router().focus().epoch + 1,
+            display: "screen".into(),
+            pos: entry,
+            scope: Some(input_scope(&h.driver)),
+            pointer_source: Some(peer()),
+        }),
+    );
+    assert!(!viewer_pointer.load(Ordering::Acquire));
+    viewer_moves(&mut h, 4);
+    assert!(!viewer_pointer.load(Ordering::Acquire));
+    assert_eq!(h.driver.adapter.router().local_pointer(), Some(entry));
 }
 
 #[test]

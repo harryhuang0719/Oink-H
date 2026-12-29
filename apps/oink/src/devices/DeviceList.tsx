@@ -12,6 +12,7 @@ import { PermissionHint, type PermissionHintKind } from '../permissions/Permissi
 import './devices.css';
 import { useCardLatency } from './useCardLatency';
 import { displayAction, resolutionOptions, type DisplayControls } from '../window-share/extendScreen';
+import { DisplayMonitor } from '../window-share/DisplayMonitor';
 import type { ViewerTransport } from '../window-share/types';
 import { applyPlacement, placementFor, slotAt, stepPlacement, type Placement } from './reorder';
 type Tone = 'accent' | 'muted' | 'good' | 'bad' | 'warn';
@@ -298,7 +299,7 @@ export interface DeviceListProps {
 // native file drop (installer packages) owns OS drags, and HTML drags would
 // also start from the row's own buttons and icons.
 const DRAG_THRESHOLD = 5;
-const NOT_DRAGGABLE = 'button:not(.dev__hit), [role="slider"], input, select, a';
+const NOT_DRAGGABLE = 'button:not(.dev__hit), [role="slider"], input, select, a, .display-metrics';
 function useReorder(online: Device[], enabled: boolean, onReorder: DeviceListProps['onReorder']) {
     const [pending, setPending] = useState<{ base: string; ids: string[] } | null>(null);
     const [drag, setDrag] = useState<{ id: string; slot: number } | null>(null);
@@ -455,7 +456,7 @@ export function DeviceItem({ d, display, now, selected, collapsed, exitName = nu
         <MetaLine onGrantPermission={onGrantPermission} onSelect={selected ? () => {} : onSelect} onSpeaker={onSpeaker} onMicrophone={onMicrophone} d={d} now={now} onToggle={onToggle} interactive={!collapsed} tabbable exitName={exitName}/>
       </span>
       <Connection d={d}/>
-      {action && <div className="dev__display">
+      {action && <div className="dev__display" data-workspace={action.resolution ? '' : undefined}>
         {action.connecting && <span role="status">{tr('正在连接扩展屏…')}</span>}
         {action.switchDesktop ? <>
           <button type="button" className="dev__desktop ok-focusable" onClick={action.switchDesktop.run}>
@@ -472,8 +473,18 @@ export function DeviceItem({ d, display, now, selected, collapsed, exitName = nu
         {action.resolution && <select className="dev__resolution ok-focusable" aria-label={tr('传输分辨率')}
           title={tr('传输分辨率')} value={action.resolution.value}
           onChange={event => action.resolution?.change(event.currentTarget.value as ViewerTransport)}>
-          {resolutionOptions().map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+          {resolutionOptions(action.resolution.enhanced).map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
         </select>}
+        {action.move && <Tooltip interactive={false} placement="right" content={<>
+          {tr('将其他应用的前台窗口移到扩展屏，或移回 Mac。')}<br/>
+          {tr('下次从这台 Mac 开启扩展屏时，只恢复仍打开且位置未变的窗口。')}
+        </>}>
+          <button type="button" className="dev__move-window ok-focusable" disabled={action.move.disabled} onClick={action.move.run}>
+            <svg viewBox="0 0 16 16" aria-hidden><path d="M2 5h12m-3-3 3 3-3 3M14 11H2m3-3-3 3 3 3"/></svg>
+            {action.move.label}
+          </button>
+        </Tooltip>}
+        {action.session && <DisplayMonitor session={action.session} preview={display?.preview}/>}
         {grant && display && <span className="dev__grant-display">
           <Switch aria-label={tr('允许这台设备发起扩展屏并回传键鼠')} checked={grant.allowed}
             disabled={!!display.saving} onChange={() => display.setAccess(grant)}/>

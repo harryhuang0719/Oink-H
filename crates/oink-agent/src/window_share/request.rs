@@ -196,7 +196,7 @@ impl Owner {
         }
         let id = session_id()?;
         let mut view = placeholder(peer, id.clone(), &self.node.device_name(peer), WindowDirection::Viewer);
-        view.workspace = self.streams.workspace(peer).then(DisplayWorkspace::default);
+        view.workspace = self.streams.workspace_state(peer);
         self.streams
             .send(peer, &Action::RequestDisplay { id })
             .map_err(|_| unavailable(INTERRUPTED))?;

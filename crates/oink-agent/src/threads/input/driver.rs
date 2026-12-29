@@ -896,7 +896,9 @@ impl Driver {
         let origin = match command {
             InputCommand::MovePointerTo(_) => OutputOrigin::PointerShortcut,
             InputCommand::WindowShareInput(oink_foundation::window_share::WindowInput {
-                event: oink_foundation::window_share::WindowInputEvent::Pointer { .. },
+                event:
+                    oink_foundation::window_share::WindowInputEvent::Pointer { .. }
+                    | oink_foundation::window_share::WindowInputEvent::Button { pressed: true, .. },
                 ..
             }) => OutputOrigin::ViewerPointer,
             _ => OutputOrigin::Other,
@@ -2288,6 +2290,12 @@ impl Driver {
                 Output::RestoreLocal { at } => (InjectItem::RestoreLocal { at }, Some(at), false),
                 _ => continue,
             };
+            // A mode return can precede W0 Release, and RestoreLocal is not
+            // an Inject(MoveTo). Retire the echo suppression on the boundary
+            // itself even if no physical motion follows (including peer loss).
+            if !remote {
+                self.shared.viewer_pointer.store(false, Ordering::Release);
+            }
             self.inject.crossing(self.adapter.router().focus().epoch, false);
             if oink_input::native_lifecycle::lifecycle_enabled() {
                 let focus = self.adapter.router().focus();
@@ -2372,14 +2380,12 @@ impl Driver {
                     // stale pointer discarded by the terminal or a drag guard.
                     if origin == OutputOrigin::ViewerPointer && matches!(event, InjectEvent::MoveTo { .. }) {
                         self.shared.viewer_pointer.store(true, Ordering::Release);
-                    } else if from.is_some()
-                        && matches!(
-                            event,
-                            InjectEvent::MoveTo { .. }
-                                | InjectEvent::MoveToWithDelta { .. }
-                                | InjectEvent::MoveRelative { .. }
-                        )
-                        && self.shared.viewer_pointer.load(Ordering::Relaxed)
+                    } else if matches!(
+                        event,
+                        InjectEvent::MoveTo { .. }
+                            | InjectEvent::MoveToWithDelta { .. }
+                            | InjectEvent::MoveRelative { .. }
+                    ) && self.shared.viewer_pointer.load(Ordering::Relaxed)
                     {
                         self.shared.viewer_pointer.store(false, Ordering::Release);
                     }

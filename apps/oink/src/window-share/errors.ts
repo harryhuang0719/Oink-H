@@ -2,6 +2,10 @@ import { tr, type MessageKey } from '../i18n';
 
 /** Native failures that a person can act on; anything else is shown as reported. */
 const KNOWN: ReadonlyArray<readonly [string, MessageKey]> = [
+  ['accessibility_permission_required', '缺少辅助功能权限'],
+  ['window_unavailable', '请先切到其他应用的普通窗口'],
+  ['window_not_controllable', '请选用可移动的窗口，先退出全屏或取消最小化'],
+  ['window_move_failed', '无法移动窗口'],
   ['extended_display_in_use_by_other_app', '其他应用正在使用扩展屏，请先在该应用中停止扩展'],
   ['display_source_paused', '桌面来源已暂停共享。恢复共享后即可重新开启扩展屏。'],
   ['display_peer_changed', '设备状态已变化，请重试'],

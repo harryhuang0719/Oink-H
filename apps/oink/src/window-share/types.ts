@@ -57,13 +57,38 @@ export interface NativeStatus {
   /** Why presentation ended. */
   error: string | null;
 }
-/** The default stays at 1920×1200/30. Follow negotiates the window and DPI up to 60 fps. */
+/** First use: 1920×1200/30. Adaptive 1800p and Follow have a 60 fps ceiling. */
 export type ViewerTransport = 'fixed_800p' | 'fixed_1000p' | 'fixed_1200p' | 'fixed_1600p' | 'fixed_1800p' | 'follow';
 export type DisplayCommand = { kind: 'show'; visible: boolean } | { kind: 'resolution'; resolution: ViewerTransport };
 export interface DisplayWorkspace {
+  enhanced?: boolean;
   visible: boolean;
   resolution: ViewerTransport;
   docked_to: string | null;
+}
+export type WindowTransfer = 'sent' | 'returned';
+export type DisplayPace = 'steady' | 'idle' | 'network' | 'viewer' | 'encoder';
+export interface EncoderSample {
+  revision: number;
+  sent_fps_x10: number;
+  target_fps: number;
+  encode_us: number | null;
+  bitrate_kbps: number;
+  reason: DisplayPace;
+}
+export interface ViewerSample {
+  revision: number;
+  presented_fps_x10: number;
+  decode_us: number | null;
+  present_us: number | null;
+  receive_to_present_us: number | null;
+  dropped: number;
+  overloaded: boolean;
+}
+export interface DisplayPerformance {
+  encoder: EncoderSample | null;
+  viewer: ViewerSample | null;
+  rtt_ms: number | null;
 }
 export type WindowShareEvent = { type: 'window_share'; data: { session: WindowSession } };
 

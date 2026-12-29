@@ -288,6 +288,16 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
     } else {
         None
     };
+    // The page needs its own storage key before native playback answers.
+    // Never put the peer key into the URL, title or navigation history.
+    let peer = if session.display && session.workspace.as_ref().is_some_and(|workspace| workspace.enhanced) {
+        format!(
+            "Object.defineProperty(window, '__OINK_VIEWER_PEER__', {{value: '{}'}});",
+            session.peer
+        )
+    } else {
+        String::new()
+    };
     let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(VIEWER_PAGE.into()))
         .on_navigation(move |url| viewer_navigation(url, dev_url.as_ref()))
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
@@ -302,7 +312,7 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
         .initialization_script(crate::app::ERROR_REPORTER)
         .initialization_script(crate::system_locale::initialization_script())
         .initialization_script(format!(
-            "Object.defineProperty(window, '__OINK_WINDOW_GENERATION__', {{value: {generation}}});"
+            "Object.defineProperty(window, '__OINK_WINDOW_GENERATION__', {{value: {generation}}});{peer}"
         ));
     #[cfg(windows)]
     let builder = builder.data_directory(oink_foundation::paths::data_dir().join("WebView2"));

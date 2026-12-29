@@ -23,6 +23,8 @@ pub const DISPLAY_KEY_CAPABILITY: &str = "meldow.display-key/1";
 pub const DISPLAY_REQUEST_CAPABILITY: &str = "meldow.display-request/1";
 /// Live desktop switching and panel docking, never implied by pairing or W0.
 pub const WORKSPACE_CAPABILITY: &str = "oink.display-workspace/1";
+/// Optional bidirectional measurements and adaptive native-density transport.
+pub const ADAPTIVE_DISPLAY_CAPABILITY: &str = "oink.display-adaptive/1";
 pub const DEFAULT_VIDEO_FPS: u32 = 30;
 pub const MAX_VIDEO_FPS: u32 = 240;
 pub const MAX_VIDEO_EDGE: u32 = 4096;
@@ -297,6 +299,9 @@ pub enum DisplayCommand {
 /// reports actual visibility; only the source grants a docked position.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayWorkspace {
+    /// Set locally only after negotiating both ends of the live direct link.
+    #[serde(default)]
+    pub enhanced: bool,
     pub visible: bool,
     pub resolution: DisplayResolution,
     pub docked_to: Option<String>,
@@ -305,11 +310,87 @@ pub struct DisplayWorkspace {
 impl Default for DisplayWorkspace {
     fn default() -> Self {
         Self {
+            enhanced: false,
             visible: true,
             resolution: DisplayResolution::default(),
             docked_to: None,
         }
     }
+}
+
+/// Local Mac action result. Window identity and contents never travel over W0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowTransfer {
+    Sent,
+    Returned,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayPace {
+    #[default]
+    Steady,
+    Idle,
+    Network,
+    Viewer,
+    Encoder,
+}
+
+/// Per-interval counters use fixed units. None means no measured pictures,
+/// not a claim of zero latency. Revisions fence late pre-resize observations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncoderSample {
+    pub revision: u64,
+    pub sent_fps_x10: u32,
+    pub target_fps: u32,
+    pub encode_us: Option<u32>,
+    pub bitrate_kbps: u32,
+    pub reason: DisplayPace,
+}
+
+impl EncoderSample {
+    pub fn valid(self) -> bool {
+        self.revision != 0
+            && self.sent_fps_x10 <= 10_000
+            && self.target_fps <= MAX_VIDEO_FPS
+            && self.bitrate_kbps <= 10_000_000
+            && self.encode_us.is_none_or(|v| v <= 60_000_000)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewerSample {
+    pub revision: u64,
+    pub presented_fps_x10: u32,
+    pub decode_us: Option<u32>,
+    pub present_us: Option<u32>,
+    /// First video packet at the receiver to presentation, not input-to-photon.
+    pub receive_to_present_us: Option<u32>,
+    pub dropped: u32,
+    pub overloaded: bool,
+}
+
+impl ViewerSample {
+    pub fn valid(self) -> bool {
+        self.revision != 0
+            && self.presented_fps_x10 <= 10_000
+            && self.dropped <= 1_000_000
+            && [self.decode_us, self.present_us, self.receive_to_present_us]
+                .into_iter()
+                .flatten()
+                .all(|v| v <= 60_000_000)
+    }
+}
+
+/// Read-only local IPC view. Each endpoint supplies its own heartbeat RTT.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayPerformance {
+    pub encoder: Option<EncoderSample>,
+    pub viewer: Option<ViewerSample>,
+    pub rtt_ms: Option<u32>,
 }
 
 /// The two identities sharing one slot in the input topology. Never stored

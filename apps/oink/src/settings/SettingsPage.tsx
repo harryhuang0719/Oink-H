@@ -26,7 +26,8 @@ import { useGrant } from './useGrant';
 import { UninstallControl } from './UninstallControl';
 import { AutoUnlockControl } from './AutoUnlock';
 import { UpdateChannel, UpdateCheck, UpdatePreferences, manualUpdates } from './UpdatePreferences';
-import { SHORTCUTS, deviceShortcuts, ShortcutRecorder, spokenKeys } from './Shortcuts';
+import { SHORTCUTS, deviceShortcuts, shortcutId, ShortcutRecorder, spokenKeys } from './Shortcuts';
+import { hotkeyName } from '../arrange/profileHotkeys';
 import type { ShortcutId } from './Shortcuts';
 import type { LogLevel, PermissionId, Prefs, PrefsApi } from './prefs';
 import { foldText, searchSections, sectionsFor, text } from './schema';
@@ -554,12 +555,30 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
             const clash = !readOnly && sc.on && sc.keys ? shortcuts.find((o) => o.id !== id && prefs.shortcuts[o.id]?.on && prefs.shortcuts[o.id]?.keys === sc.keys) : undefined;
             const err = scError?.id === id ? scError.text : clash ? tr('和「{0}」的快捷键重复', clash.label) : null;
             const setSc = (patch: Partial<typeof sc>) => set('shortcuts', { ...prefs.shortcuts, [id]: { ...sc, ...patch } });
+            const record = (value: string) => {
+                const input = agentState.input;
+                if (value && input) {
+                    // Disabled assignments and layout shortcuts reserve their chords, too.
+                    const keys = value.split('+').map(key => key === 'Control' ? 'Ctrl' : key);
+                    const matches = (other: string[]) => other.length === keys.length && keys.every(key => other.includes(key));
+                    const conflict = input.hotkeys.find(h => shortcutId(h) !== id && matches(h.keys));
+                    const name = matches(input.keyboard_release_keys) ? tr('解除本机键盘和鼠标禁用')
+                        : conflict && hotkeyName(conflict, agentState.layoutProfiles?.profiles ?? [], agentState.cards?.cards ?? []);
+                    if (name) {
+                        setScError({ id, text: tr('和「{0}」的快捷键重复', name) });
+                        return;
+                    }
+                }
+                setScError(null);
+                setSc({ keys: value });
+                onLog(tr('快捷键「{0}」→ {1}', label, value ? spokenKeys(platform, value) : tr('未设置')));
+            };
             return {
                 desc: err
                     ? <span className="setp__sc-err"><Icon name="alert"/>{err}</span>
                     : hl(text(item.desc, platform), query),
                 node: (<span className="setp__sc">
-            <ShortcutRecorder singleKey={id === 'lockEscape'} clearable={id === 'displayDesktop'} platform={platform} label={label} value={sc.keys} disabled={readOnly || !sc.on} invalid={!!clash} onChange={(v) => { setScError(null); setSc({ keys: v }); onLog(tr('快捷键「{0}」→ {1}', label, v ? spokenKeys(platform, v) : tr('未设置'))); }} onReject={(reason) => setScError({ id, text: reason })}/>
+            <ShortcutRecorder singleKey={id === 'lockEscape'} clearable={id === 'displayDesktop' || id === 'moveActiveWindow'} platform={platform} label={label} value={sc.keys} disabled={readOnly || !sc.on} invalid={!!err} onChange={record} onReject={(reason) => setScError({ id, text: reason })}/>
             <Switch disabled={readOnly} aria-label={tr('启用「{0}」快捷键', label)} checked={sc.on} onChange={readOnly ? undefined : (v) => { setSc({ on: v }); onLog(tr('快捷键「{0}」：{1}', label, v ? tr('开') : tr('关'))); }}/>
           </span>),
             };

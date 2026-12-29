@@ -946,6 +946,8 @@ pub enum HotkeyAction {
     ToggleMicrophoneMute,
     /// Toggle an already-open extended desktop; never starts screen sharing.
     ToggleDisplayDesktop,
+    /// Send the focused Mac window to an existing display, or bring it back.
+    MoveActiveWindow,
     /// Jump to the device identified by Hotkey.device.
     MovePointerTo,
     /// Load the group layout identified by Hotkey.profile. Local binding only.
@@ -969,6 +971,7 @@ impl HotkeyAction {
         HotkeyAction::ToggleGameMode,
         HotkeyAction::ToggleMicrophoneMute,
         HotkeyAction::ToggleDisplayDesktop,
+        HotkeyAction::MoveActiveWindow,
         HotkeyAction::MovePointerTo,
         HotkeyAction::SwitchLayout,
         HotkeyAction::LockEscape,
@@ -987,6 +990,7 @@ impl HotkeyAction {
             HotkeyAction::ToggleGameMode => "toggle_game_mode",
             HotkeyAction::ToggleMicrophoneMute => "toggle_microphone_mute",
             HotkeyAction::ToggleDisplayDesktop => "toggle_display_desktop",
+            HotkeyAction::MoveActiveWindow => "move_active_window",
             HotkeyAction::MovePointerTo => "move_pointer_to",
             HotkeyAction::SwitchLayout => "switch_layout",
             HotkeyAction::LockEscape => "lock_escape",
@@ -1945,6 +1949,29 @@ pub trait AgentApi: Send + Sync {
             message: "Viewer state unavailable".into(),
         })
     }
+    fn window_display_performance(
+        &self,
+        _session_id: String,
+    ) -> ApiResult<oink_foundation::window_share::DisplayPerformance> {
+        Err(ApiError::Unsupported {
+            message: "Display performance unavailable".into(),
+        })
+    }
+    fn window_display_playback(
+        &self,
+        _session_id: String,
+        _sample: oink_foundation::window_share::ViewerSample,
+    ) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "Display reporting unavailable".into(),
+        })
+    }
+    /// Local Mac action. Neither a W0 viewer nor the display request grant can invoke it.
+    fn window_move_active(&self, _session_id: String) -> ApiResult<oink_foundation::window_share::WindowTransfer> {
+        Err(ApiError::Unsupported {
+            message: "Moving windows requires a Mac source".into(),
+        })
+    }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         Ok(Vec::new())
     }
@@ -2340,6 +2367,16 @@ pub enum Request {
         visible: bool,
         resolution: oink_foundation::window_share::DisplayResolution,
     },
+    WindowDisplayPerformance {
+        session_id: String,
+    },
+    WindowDisplayPlayback {
+        session_id: String,
+        sample: oink_foundation::window_share::ViewerSample,
+    },
+    WindowMoveActive {
+        session_id: String,
+    },
     WindowShareSessions,
     WindowShareAnswer {
         session_id: String,
@@ -2694,6 +2731,8 @@ pub enum Reply {
     WindowSharePeers(Vec<DeviceKey>),
     WindowShareSession(oink_foundation::window_share::WindowSession),
     WindowShareSessions(Vec<oink_foundation::window_share::WindowSession>),
+    DisplayPerformance(oink_foundation::window_share::DisplayPerformance),
+    WindowTransfer(oink_foundation::window_share::WindowTransfer),
     AutoUnlockStatus(crate::auto_unlock::Status),
     LayoutProfile(serde_json::Value),
     ConnectionQuality(ConnectionQuality),
@@ -2770,6 +2809,11 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
             visible,
             resolution,
         } => unit(api.window_display_report(session_id, visible, resolution)),
+        R::WindowDisplayPerformance { session_id } => api
+            .window_display_performance(session_id)
+            .map(Reply::DisplayPerformance),
+        R::WindowDisplayPlayback { session_id, sample } => unit(api.window_display_playback(session_id, sample)),
+        R::WindowMoveActive { session_id } => api.window_move_active(session_id).map(Reply::WindowTransfer),
         R::WindowShareSessions => api.window_share_sessions().map(Reply::WindowShareSessions),
         R::WindowShareAnswer { session_id, sdp } => unit(api.window_share_answer(session_id, sdp)),
         R::WindowShareSurface { surface } => unit(api.window_share_surface(surface)),

@@ -26,8 +26,8 @@
 //! **回到本机时光标沿旧位置接着走**（用户报告「回到本机后光标走得比预期远得多」，macOS 实测：硬件输入
 //! 4/21 次、合成输入 1/11 次）：远程期间按旧位置算好、warp 之后才被放行的事件把光标带回旧位置（见
 //! `macos/tap.rs` 的 `restore_to`）。调用方在 warp 与关联做完的那一刻登记 warp，并吞掉时间戳更早的
-//! 移动事件（[`WarpDeltaFix::predates_warp`]）；之后第一个事件若仍离进入点很远、位移字段里又没有
-//! warp，只记一条警告（[`WarpDeltaFix::take_mismatch`]），不改变行为。
+//! 移动事件（[`WarpDeltaFix::predates_warp`]）。若刚返回的普通物理移动仍从旧屏出发，tap 在有界
+//! 窗口内拦截旧坐标；拖拽和不能证实为旧位置的事件仍按原有规则处理（[`WarpDeltaFix::take_mismatch`]）。
 //!
 //! 时间戳早于 warp 的事件不是 warp 之后的事件：原样使用，不消耗待修正的 warp。
 //! 自己注入（post）的移动事件会重新确定位移基准：清除待修正的 warp。
@@ -84,6 +84,8 @@ pub const NUDGE_PT: f64 = 4.0;
 #[derive(Clone, Copy, Debug)]
 struct Warp {
     to: Point,
+    #[cfg(any(target_os = "macos", test))]
+    from: Option<Point>,
     /// warp（与重新关联）做完的时刻（与事件时间戳同一时钟，纳秒）。
     at_ns: u64,
     /// warp 之后已经送到、但判断为 warp 还没生效的事件数。
@@ -145,7 +147,41 @@ impl WarpDeltaFix {
     pub fn warped(&mut self, to: Point, at_ns: u64) {
         self.fold = None;
         self.drop_next = false;
-        self.warp = Some(Warp { to, at_ns, seen: 0 });
+        self.warp = Some(Warp {
+            to,
+            #[cfg(any(target_os = "macos", test))]
+            from: None,
+            at_ns,
+            seen: 0,
+        });
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn warped_from(&mut self, to: Point, at_ns: u64, from: Option<Point>) {
+        self.warped(to, at_ns);
+        self.warp.as_mut().unwrap().from = from;
+    }
+
+    /// A post-warp timestamp alone does not guarantee a fresh absolute base.
+    /// Reject only an ordinary step still anchored at the old native desktop,
+    /// for at most the existing two pending samples and one 30 Hz frame.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn stale_return(&self, raw: (f64, f64), at: Point, ts_ns: u64) -> bool {
+        let Some(Warp {
+            to,
+            from: Some(from),
+            at_ns,
+            ..
+        }) = self.warp
+        else {
+            return false;
+        };
+        if !matches!(ts_ns.checked_sub(at_ns), Some(0..=33_333_333)) {
+            return false;
+        }
+        let step = raw.0.hypot(raw.1);
+        (at.x - to.x).hypot(at.y - to.y) > MISMATCH_PT + step
+            && (at.x - from.x).hypot(at.y - from.y) <= step + FOLD_CHECK_PT
     }
 
     /// 截获回调按顺序看到了自己投递、目标为 `to` 的那个移动事件（边缘停留结束时挪出感应区，见模块说明）：
@@ -741,6 +777,27 @@ mod tests {
         // 下一个事件 warp 已生效：位移字段多出「进入点 − 旧位置」= (17, −99)。
         assert_eq!(f.motion((14.0, -99.0), p(-3.0, 770.0), 1_020, true), (-3.0, 0.0));
         assert!(!f.pending());
+    }
+
+    #[test]
+    fn quick_return_rejects_only_the_bounded_old_desktop_tail() {
+        let mut fix = WarpDeltaFix::new();
+        let entry = Point::new(14., 65.);
+        let old = Point::new(-1401., 677.);
+        let delayed = Point::new(-1399., 678.);
+        fix.warped_from(entry, 100, Some(old));
+        assert!(!fix.stale_return((2., 1.), delayed, 99));
+        assert!(!fix.stale_return((2., 1.), delayed, 40_000_100));
+        assert!(!fix.stale_return((2., 1.), Point::new(-600., 500.), 101));
+        assert!(!fix.stale_return((1417., -611.), Point::new(16., 66.), 101));
+        for t in 101..=102 {
+            assert!(fix.stale_return((2., 1.), delayed, t));
+            fix.motion((2., 1.), delayed, t, true);
+        }
+        assert!(!fix.stale_return((2., 1.), delayed, 103));
+        fix.warped_from(entry, 200, Some(old));
+        fix.native_absolute_motion(old, 202);
+        assert!(!fix.stale_return((2., 1.), delayed, 203));
     }
 
     /// 选了位移字段之后，warp 最多再等 [`MAX_PENDING_EVENTS`] 个事件。

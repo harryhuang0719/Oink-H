@@ -472,6 +472,22 @@ impl AgentApi for RemoteApi {
             resolution,
         })
     }
+    fn window_display_performance(
+        &self,
+        session_id: String,
+    ) -> ApiResult<oink_foundation::window_share::DisplayPerformance> {
+        self.call(Request::WindowDisplayPerformance { session_id })
+    }
+    fn window_display_playback(
+        &self,
+        session_id: String,
+        sample: oink_foundation::window_share::ViewerSample,
+    ) -> ApiResult<()> {
+        self.call(Request::WindowDisplayPlayback { session_id, sample })
+    }
+    fn window_move_active(&self, session_id: String) -> ApiResult<oink_foundation::window_share::WindowTransfer> {
+        self.call(Request::WindowMoveActive { session_id })
+    }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         self.call(Request::WindowShareSessions)
     }

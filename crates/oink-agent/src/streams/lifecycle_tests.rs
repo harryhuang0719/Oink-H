@@ -350,7 +350,8 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
     use super::{diagnostics::DiagnosticsStreams, window_share::WindowStreams};
     use crate::window_share::wire::Action;
     use oink_foundation::window_share::{
-        DISPLAY_CAPABILITY, DISPLAY_REQUEST_CAPABILITY, DisplayCommand, WORKSPACE_CAPABILITY,
+        ADAPTIVE_DISPLAY_CAPABILITY, DISPLAY_CAPABILITY, DISPLAY_REQUEST_CAPABILITY, DisplayCommand, EncoderSample,
+        WORKSPACE_CAPABILITY,
     };
 
     crate::test_watchdog::run(module_path!(), "window_share_link_authority", Some(4), async {
@@ -363,11 +364,21 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
             id: request.id().to_string(),
             command: DisplayCommand::Show { visible: false },
         };
+        let metrics = Action::Encoder {
+            id: request.id().to_owned(),
+            sample: EncoderSample {
+                revision: 2,
+                target_fps: 60,
+                sent_fps_x10: 592,
+                ..Default::default()
+            },
+        };
         for omitted in [
             None,
             Some(DISPLAY_CAPABILITY),
             Some(DISPLAY_REQUEST_CAPABILITY),
             Some(WORKSPACE_CAPABILITY),
+            Some(ADAPTIVE_DISPLAY_CAPABILITY),
         ] {
             let mut fixture = Fixture::<DiagnosticsStreams>::start_profile(2, omitted).await;
             let (links, config) = fixture.context(0);
@@ -375,7 +386,11 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
             let peer = fixture.peer;
             let mut sender = WindowStreams::new(links, config);
             sender.link_ready(fixture.link, peer);
-            if omitted == Some(WORKSPACE_CAPABILITY) {
+            if omitted == Some(ADAPTIVE_DISPLAY_CAPABILITY) {
+                assert!(!sender.workspace_state(peer).unwrap().enhanced);
+                assert_eq!(sender.send(peer, &metrics), Err(PostError::Closed));
+                assert!(sender.send(peer, &switch).is_ok(), "0.8 controls stay available");
+            } else if omitted == Some(WORKSPACE_CAPABILITY) {
                 assert_eq!(sender.send(peer, &switch), Err(PostError::Closed));
                 assert!(
                     sender.send(peer, &request).is_ok(),
@@ -390,6 +405,9 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
                 let (links, config) = fixture.context(1);
                 let mut receiver = WindowStreams::new(links, config);
                 receiver.link_ready(fixture.remote_link, local);
+                assert!(sender.workspace_state(peer).unwrap().enhanced);
+                assert_eq!(sender.send(peer, &metrics), Err(PostError::Full));
+                assert!(sender.take_closed().is_empty());
                 sender.send(peer, &request).unwrap();
                 receiver.inbound(fixture.remote_inbound(StreamKind::WindowShare).await);
                 let wake = receiver.wake();
@@ -418,7 +436,21 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
                 .await
                 .unwrap();
                 assert_eq!(commands, [(local, switch.clone())]);
+                sender.send(peer, &metrics).unwrap();
+                let rates = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let rates = receiver.poll();
+                        if !rates.is_empty() {
+                            return rates;
+                        }
+                        wake.notified().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(rates, [(local, metrics.clone())]);
                 sender.pause_changed(true);
+                assert_eq!(sender.send(peer, &metrics), Err(PostError::Closed));
                 assert_eq!(sender.send(peer, &switch), Err(PostError::Closed));
                 assert_eq!(sender.take_closed(), [peer]);
                 assert_eq!(sender.send(peer, &request), Err(PostError::Closed));
@@ -442,6 +474,7 @@ fn window_share_requires_a_direct_display_agreement_and_retires_on_pause_or_disc
         assert_eq!(sender.send(fixture.peer, &request), Err(PostError::Closed));
         assert_eq!(sender.send(fixture.peer, &close), Err(PostError::Closed));
         assert_eq!(sender.send(fixture.peer, &switch), Err(PostError::Closed));
+        assert_eq!(sender.send(fixture.peer, &metrics), Err(PostError::Closed));
         drop(sender);
         fixture.stop().await;
     });

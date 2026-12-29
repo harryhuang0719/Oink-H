@@ -1,13 +1,19 @@
-/** Length of one presented-frame sampling window. */
+/** Keep legacy diagnostics infrequent; enhanced feedback follows the native interval. */
 export const PRESENTED_WINDOW_MS = 10_000;
+export const PLAYBACK_WINDOW_MS = 2_000;
 
 /** Frames the viewer actually presented during one window, measured by the page clock. */
-export interface PresentedRate {
+interface PresentedCounts {
   window_ms: number;
   presented_frames: number;
   dropped_frames: number;
   width: number;
   height: number;
+}
+
+export interface PresentedRate extends PresentedCounts {
+  revision: number;
+  control_epoch: number;
 }
 
 /**
@@ -25,7 +31,8 @@ export function presentedSampler() {
       latest = { presented: presentedFrames ?? callbacks, dropped, width, height };
       base ??= { at, presented: latest.presented, dropped };
     },
-    flush(at: number): PresentedRate | null {
+    reset() { base = null; },
+    flush(at: number): PresentedCounts | null {
       if (!base || at <= base.at) return null;
       const rate = {
         window_ms: at - base.at,

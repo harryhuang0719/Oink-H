@@ -148,24 +148,24 @@ mod platform {
             error: *mut *mut c_char,
         ) -> *mut c_char;
         fn oink_window_restore(window: u32, expected_pid: i32, x: f64, y: f64, width: f64, height: f64) -> bool;
-        fn oink_vdisplay_create(
+        fn oink_vdisplay_alloc(
             serial: u32,
             width: u32,
             height: u32,
             display_id: *mut u32,
             error: *mut *mut c_char,
         ) -> *mut c_void;
-        fn oink_vdisplay_resize(
+        fn oink_vdisplay_set_mode(
             handle: *mut c_void,
             width: u32,
             height: u32,
             density: u32,
             refresh_hz: u32,
             error: *mut *mut c_char,
-        ) -> u32;
+        ) -> i32;
+        fn oink_vdisplay_source_hz(fps: u32) -> u32;
         fn oink_vdisplay_bounds(display: u32) -> NativeRect;
-        fn oink_vdisplay_host_mode(display: u32, width: u32, height: u32, refresh: bool) -> bool;
-        fn oink_vdisplay_refresh_rate(handle: *mut c_void) -> u32;
+        fn oink_vdisplay_host_mode(display: u32, width: u32, height: u32, density: u32, hz: u32, refresh: bool) -> i32;
         fn oink_vdisplay_keeps_awake(handle: *mut c_void) -> bool;
         fn oink_vdisplay_destroy(handle: *mut c_void);
         fn oink_vdisplay_is_dedicated(display: u32) -> bool;
@@ -542,32 +542,69 @@ mod platform {
         }
     }
     impl VirtualDisplay {
-        /// Blocking: the owner and the host must both see the requested mode
-        /// before the capture and input paths receive its display ID.
+        /// Create a 1× display at the default video rate.
         pub fn create(serial: u32, points: (u32, u32)) -> Result<Self> {
-            let (owner, id) = holder::Owner::create(serial, points)?;
+            Self::create_with_refresh(serial, points, 1, oink_foundation::window_share::DEFAULT_VIDEO_FPS)
+                .map(|(display, _)| display)
+        }
+
+        /// Blocking: apply the requested mode as the very first settings.
+        /// Return the verified panel clock (the legacy 30 fps ceiling when
+        /// unknown), not a new target for the sender.
+        pub fn create_with_refresh(serial: u32, points: (u32, u32), density: u32, hz: u32) -> Result<(Self, u32)> {
+            let requested = holder::Mode { points, density, hz };
+            let (owner, id, actual) = holder::Owner::create(serial, requested)?;
             let display = Self {
                 owner: Mutex::new(owner),
                 id,
             };
-            display.wait_for_mode(points)?;
-            Ok(display)
+            let clock = display.wait_for_mode(requested, actual)?;
+            Ok((display, clock))
         }
 
-        fn wait_for_mode(&self, (width, height): (u32, u32)) -> Result<()> {
+        fn host_mode(&self, mode: holder::Mode, publish: bool) -> i32 {
+            // SAFETY: Plain values only. Quartz verifies dedication, logical
+            // dimensions, backing pixels and clock in the same main-loop turn.
+            unsafe { oink_vdisplay_host_mode(self.id, mode.points.0, mode.points.1, mode.density, mode.hz, publish) }
+        }
+
+        /// Read-only check for the hardware probe, which requires an exact
+        /// match even when a fallback would be usable in production.
+        #[cfg(feature = "test-support")]
+        pub fn has_mode(&self, points: (u32, u32), density: u32, hz: u32) -> bool {
+            hz > 0 && u32::try_from(self.host_mode(holder::Mode { points, density, hz }, false)) == Ok(hz)
+        }
+
+        fn wait_for_mode(&self, requested: holder::Mode, actual: holder::Mode) -> Result<u32> {
             let deadline = Instant::now() + Duration::from_secs(1);
             let mut publish = true;
             loop {
                 let bounds = self.bounds();
                 if bounds.is_some() {
-                    // SAFETY: A live owner and its verified resize dimensions.
-                    if unsafe { oink_vdisplay_host_mode(self.id, width, height, publish) } {
-                        return Ok(());
+                    if let Ok(clock) = u32::try_from(self.host_mode(actual, publish)) {
+                        tracing::info!(
+                            display = self.id,
+                            requested_hz = requested.hz,
+                            actual_hz = clock,
+                            requested_density = requested.density,
+                            actual_density = actual.density,
+                            backing_width = actual.points.0 * actual.density,
+                            backing_height = actual.points.1 * actual.density,
+                            "extended display mode verified"
+                        );
+                        // Quartz permits a standard 60 Hz panel with an unknown
+                        // clock. Keep it usable, but never promote the stream to
+                        // 60 fps without observing that rate.
+                        return Ok(if clock == 0 {
+                            oink_foundation::window_share::DEFAULT_VIDEO_FPS
+                        } else {
+                            clock
+                        });
                     }
                     publish = false;
                 }
                 if Instant::now() >= deadline {
-                    bail!("extended_display_busy: the host did not observe {width}x{height}, last bounds: {bounds:?}");
+                    bail!("extended_display_busy: the host did not observe {actual:?}, last bounds: {bounds:?}");
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -586,27 +623,15 @@ mod platform {
             self.resize_with_refresh(points, density, oink_foundation::window_share::DEFAULT_VIDEO_FPS)
                 .map(|_| ())
         }
-        /// Apply a display mode and return its verified integer refresh rate.
+        /// Apply a display mode and return its verified integer refresh rate
+        /// or the legacy 30 fps ceiling if Quartz reports no clock.
         /// The virtual clock can exceed the requested stream rate. The sender
         /// must use the lower of the requested rate and the verified clock.
-        pub fn resize_with_refresh(&self, points: (u32, u32), density: u32, refresh_hz: u32) -> Result<u32> {
-            if !(30..=240).contains(&refresh_hz) {
-                bail!("extended display refresh must be between 30 and 240 Hz");
-            }
+        pub fn resize_with_refresh(&self, points: (u32, u32), density: u32, hz: u32) -> Result<u32> {
+            let requested = holder::Mode { points, density, hz };
             let mut owner = self.owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (actual, actual_hz) = owner.resize(points, density, refresh_hz)?;
-            self.wait_for_mode(points)?;
-            tracing::info!(
-                display = self.id,
-                requested_hz = refresh_hz,
-                actual_hz,
-                requested_density = density,
-                actual_density = actual,
-                backing_width = points.0 * actual,
-                backing_height = points.1 * actual,
-                "extended display mode verified"
-            );
-            Ok(actual_hz)
+            let actual = owner.resize(requested)?;
+            self.wait_for_mode(requested, actual)
         }
         /// The display's current global rectangle in points.
         pub fn bounds(&self) -> Option<WindowRect> {
@@ -786,6 +811,72 @@ mod platform {
             });
         }));
     }
+
+    #[cfg(test)]
+    #[test]
+    fn first_retina_callback_preserves_points_pixels_and_cadence_and_rejects_stale_pts() {
+        let (frames, output) = std::sync::mpsc::channel();
+        let (errors, faults) = std::sync::mpsc::channel();
+        let mut state = CallbackContext {
+            on_frame: Arc::new(move |frame| {
+                frames.send(frame).unwrap();
+            }),
+            on_error: Arc::new(move |error| {
+                errors.send(error).unwrap();
+            }),
+            clock: Mutex::new(None),
+        };
+        let geometry = WindowGeometry {
+            revision: 1,
+            rtp_timestamp: None,
+            rect: WindowRect {
+                x: -1440.,
+                y: 0.,
+                width: 1440.,
+                height: 900.,
+            },
+            width: 2880,
+            height: 1800,
+        };
+        let data = [0, 0, 0, 2, 0x65, 0x88];
+        let mut deliver = |geometry, pts, duration| {
+            // SAFETY: The callback is synchronous; its context and AVCC data
+            // are live throughout and no parameter buffer is supplied.
+            unsafe {
+                frame_callback(
+                    (&mut state as *mut CallbackContext).cast(),
+                    data.as_ptr(),
+                    data.len(),
+                    4,
+                    std::ptr::null(),
+                    0,
+                    pts,
+                    duration,
+                    native_geometry(geometry),
+                    60,
+                );
+            }
+        };
+        deliver(geometry, 100_000, 16_666);
+        let first = output.try_recv().unwrap();
+        assert_eq!(first.geometry, geometry);
+        assert_eq!(first.duration, Duration::from_micros(16_666));
+        assert_eq!(first.data, [0, 0, 0, 1, 0x65, 0x88]);
+        deliver(geometry, 99_999, 16_666);
+        assert!(output.try_recv().is_err());
+        assert!(faults.try_recv().is_err());
+        deliver(
+            WindowGeometry {
+                revision: 0,
+                ..geometry
+            },
+            116_666,
+            16_666,
+        );
+        deliver(geometry, 133_332, 0);
+        assert_eq!(faults.try_iter().count(), 2);
+        assert!(output.try_recv().is_err());
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -851,6 +942,9 @@ mod unavailable {
     pub struct VirtualDisplay;
     impl VirtualDisplay {
         pub fn create(_: u32, _: (u32, u32)) -> Result<Self> {
+            bail!("extended displays are available on macOS only")
+        }
+        pub fn create_with_refresh(_: u32, _: (u32, u32), _: u32, _: u32) -> Result<(Self, u32)> {
             bail!("extended displays are available on macOS only")
         }
         pub fn id(&self) -> u32 {
@@ -960,6 +1054,7 @@ mod tests {
             assert_eq!(oink_video_capped_fps(2560, 1440, 165), 144);
             assert_eq!(oink_video_capped_fps(3840, 2160, 144), 64);
             assert_eq!(oink_video_capped_fps(3840, 2160, 60), 60);
+            assert_eq!(oink_video_capped_fps(2880, 1800, 60), 60);
             assert_eq!(oink_video_capped_fps(1920, 1080, 240), 240);
             assert_eq!(oink_video_capped_fps(1920, 1080, 29), 0);
             for fps in [30, 50, 59, 60, 75, 120, 144, 165, 240] {
@@ -1084,6 +1179,7 @@ mod tests {
             assert_eq!(oink_video_bitrate(1280, 720, 100, 60), 6_912_000);
             assert_eq!(oink_video_bitrate(1920, 1080, 100, 60), 15_552_000);
             assert_eq!(oink_video_bitrate(2560, 1384, 100, 60), 26_572_800);
+            assert_eq!(oink_video_bitrate(2880, 1800, 100, 60), 38_880_000);
             assert_eq!(oink_video_bitrate(3840, 2160, 100, 60), 45_000_000);
         }
     }

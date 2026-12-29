@@ -304,6 +304,7 @@ pub(crate) fn display_bounds() -> Vec<oink_foundation::Rect> {
 pub(super) fn restore_at(
     at: Point,
     via: Option<Point>,
+    from: Option<Point>,
     fix: &std::sync::Mutex<crate::warp_delta::WarpDeltaFix>,
 ) -> u64 {
     tracing::debug!(target: "oink_cursor_timing", ?at, ?via, "cursor latency: warp begin");
@@ -322,7 +323,9 @@ pub(super) fn restore_at(
     // native absolute injection (50d073df), the next hardware delta can contain
     // this displacement. hold_motion remains set until this registration ends.
     let done_ns = super::tap::now_event_ns();
-    fix.lock().unwrap_or_else(|e| e.into_inner()).warped(at, done_ns);
+    fix.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .warped_from(at, done_ns, from);
     tracing::debug!(?e0, ?e1, ?e2, dissociated_before = was, "restore_at: CG results");
     done_ns
 }

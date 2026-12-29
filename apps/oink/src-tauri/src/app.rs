@@ -432,6 +432,7 @@ pub fn run() {
                 crate::viewer::viewer_minimize,
                 crate::viewer::viewer_restore,
                 crate::viewer::viewer_stats,
+                crate::viewer::viewer_performance,
                 crate::sponsor::shell_sponsor_list,
                 crate::live_views::live_views,
                 crate::shell::shell_open,

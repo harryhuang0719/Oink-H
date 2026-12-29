@@ -1090,6 +1090,12 @@ impl Router {
         {
             return false;
         }
+        // A FIFO read of the just-withdrawn desktop is not a new edge
+        // crossing. Keep the corrected prediction for this motion instead
+        // of issuing a second wall move and feeding it back into routing.
+        if self.retired_dock_point(pos) {
+            return false;
+        }
         if !self.displays.iter().any(|d| d.bounds.contains(pos)) {
             return false;
         }
@@ -1706,6 +1712,7 @@ impl Router {
     pub fn drain_outputs(&mut self) -> Vec<Output> {
         self.refresh_windows_locks();
         self.sync_entry_protection();
+        self.resume_dock_return();
         // 任何入口都可能改变焦点、按钮、游戏模式或设置：交出输出前统一同步拖尾状态。
         self.gap_sync();
         self.constrain_system_clip_outputs();
@@ -4329,6 +4336,7 @@ impl Router {
         let me = self.me();
         let was_holder = self.holder == me;
         if !was_holder {
+            self.return_terminal_pointer(self.holder);
             self.drop_scroll_remainder();
         }
         self.epoch = epoch;

@@ -51,7 +51,7 @@ it.each([false, true])('can revoke an existing offline viewer grant but cannot a
   const setAccess = vi.fn();
   menu({ target: 'device:remote', devices: [{ ...remote, group: 'offline' }],
     display: { role: 'source', active: new Set(), status: new Map(), pending: null, paused: false, live: { sessions: [] }, control: vi.fn(),
-      needsRecording: false, grants: [grant], saving: null, setAccess, start: vi.fn(), restore: vi.fn(), stop: vi.fn() } });
+      needsRecording: false, grants: [grant], saving: null, setAccess, start: vi.fn(), restore: vi.fn(), stop: vi.fn(), moveActive: vi.fn() } });
   await screen.findByRole('menu');
   const item = screen.queryByRole('menuitemcheckbox', { name: '允许这台设备发起扩展屏并回传键鼠' });
   if (allowed) {
@@ -64,15 +64,37 @@ it.each([false, true])('can revoke an existing offline viewer grant but cannot a
   }
 });
 
+const rect = { x: 0, y: 0, width: 2560, height: 1600 };
+const live = {
+  id: 'open', peer: remote.id, display: true, state: 'ready', source_display_key: 'desktop',
+  geometry: { revision: 1, rect, width: rect.width, height: rect.height }, offer_sdp: null, error: null,
+  source_window: { id: 1, pid: 0, app_name: 'Mac', title: '', rect },
+} as const;
+
+it('moves the active window only from a local Mac, without asking the peer to perform a display command', async () => {
+  setLanguage('zh-Hans');
+  const moveActive = vi.fn(), control = vi.fn();
+  menu({ target: 'device:remote', display: {
+    role: 'source', active: new Set([remote.id]), status: new Map(), pending: null, paused: false,
+    needsRecording: false, grants: [], saving: null, setAccess: vi.fn(), start: vi.fn(), restore: vi.fn(), stop: vi.fn(),
+    moveActive, control, live: { sessions: [{
+      ...live, direction: 'source', workspace: { visible: true, resolution: 'fixed_1600p', docked_to: null },
+    }] },
+  } });
+  fireEvent.click(await screen.findByRole('menuitem', { name: '移动前台窗口' }));
+  expect(moveActive).toHaveBeenCalledExactlyOnceWith(live.id);
+  expect(control).not.toHaveBeenCalled();
+});
+
 it('offers the confirmed mode and sends a new resolution to the live viewer from the peer menu', async () => {
   setLanguage('en');
   const control = vi.fn();
   menu({ target: 'device:remote', devices: [{ ...remote, os: 'mac' }], display: {
     role: 'viewer', active: new Set([remote.id]), status: new Map(), pending: null, paused: false,
     needsRecording: false, grants: [], saving: null, setAccess: vi.fn(), start: vi.fn(), restore: vi.fn(), stop: vi.fn(),
-    control, live: { sessions: [{
-      id: 'open', peer: remote.id, display: true, direction: 'viewer', state: 'ready',
-      workspace: { visible: false, resolution: 'fixed_1600p', docked_to: null },
+    control, moveActive: vi.fn(), live: { sessions: [{
+      ...live, direction: 'viewer',
+      workspace: { visible: false, resolution: 'fixed_1600p', docked_to: null, enhanced: true },
     }] },
   } });
   const resolution = await screen.findByRole('menuitem', { name: 'Stream resolution' });
@@ -81,6 +103,7 @@ it('offers the confirmed mode and sends a new resolution to the live viewer from
   fireEvent.keyDown(resolution, { key: 'ArrowRight' });
   const current = await screen.findByRole('menuitemradio', { name: /2560 × 1600/ });
   expect(current.getAttribute('aria-checked')).toBe('true');
+  expect(screen.getByRole('menuitemradio', { name: /2880 × 1800 · HiDPI · ≤ 60 fps/ })).toBeTruthy();
   fireEvent.click(screen.getByRole('menuitemradio', { name: /Follow window/ }));
   expect(control).toHaveBeenCalledExactlyOnceWith('open', { kind: 'resolution', resolution: 'follow' });
 });

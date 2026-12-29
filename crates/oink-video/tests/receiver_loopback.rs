@@ -431,7 +431,9 @@ async fn a_burst_beyond_the_default_srtp_window_is_repaired_in_place() -> Result
             let received = link.receiver.counters();
             if received.assembly.frames >= 5
                 && received.assembly.frames == sent.sent
-                && sent.sent + sent.skipped == link.pushed.load(Ordering::Relaxed) as u64
+                // Before the track is ready the sender admits no pictures.
+                // Count only admitted frames (including deltas awaiting an IDR).
+                && sent.sent + sent.skipped == sent.queued + sent.skipped_waiting
             {
                 break received;
             }

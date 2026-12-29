@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::InputError;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGEventSourceStateID, CGEventTapLocation, CGEventType};
+use oink_foundation::Point;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -108,11 +109,49 @@ impl NativeButton {
     }
 }
 
+// The device holder and the Mac's absolute pointer have different lifetimes.
+// W0 can legitimately place the latter while the former is still on Windows.
+// Only the current flight can supply a position; a tag or a native read alone
+// is not evidence of ownership.
+#[derive(Clone, Copy, Default)]
+pub(super) struct HiddenPlacement {
+    claimed: bool,
+    pub(super) last: Option<(Point, u64)>,
+    returning: Option<u64>,
+}
+impl HiddenPlacement {
+    fn claim(&mut self, kind: Kind) -> bool {
+        if self.claimed
+            || !matches!(kind, Kind::Hid { .. }) && !matches!(kind, Kind::Cg(ty) if super::tap::is_motion(ty))
+        {
+            return false;
+        }
+        self.claimed = true;
+        true
+    }
+
+    fn delivered(&mut self, started: u64, at: Point) {
+        if self.claimed && at.x.is_finite() && at.y.is_finite() {
+            self.last = Some((at, started));
+        }
+    }
+
+    pub(super) fn returning(self) -> bool {
+        self.returning.is_some()
+    }
+
+    pub(super) fn after_return(self) -> Option<Point> {
+        let boundary = self.returning?;
+        self.last.filter(|(_, started)| *started >= boundary).map(|(at, _)| at)
+    }
+}
+
 #[derive(Default)]
 struct Delivery {
     generation: u64,
     active: bool,
     flight: Option<Flight>,
+    hidden: Option<HiddenPlacement>,
 }
 
 /// Returned only after OS submission, so callers update their button ledger
@@ -143,6 +182,9 @@ impl Receipt<'_> {
 #[derive(Default)]
 pub(super) struct Motion {
     delivery: Mutex<Delivery>,
+    // Serialize the FIRST injected move with panel posts and new input
+    // with a deferred restore. The session callback never waits on this.
+    pub(super) owner_post: Mutex<()>,
     delivered: Condvar,
     warned_range: AtomicBool,
     position_epoch: AtomicU64,
@@ -153,6 +195,7 @@ impl Motion {
         let mut state = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         state.generation += 1;
         state.active = false;
+        state.hidden = None;
         if let Some(f) = state.flight.as_mut() {
             f.cancelled = true;
         }
@@ -167,12 +210,44 @@ impl Motion {
         }
         state.active = active;
         if !active {
+            state.hidden = None;
             if let Some(f) = state.flight.as_mut() {
                 f.cancelled = true;
             }
             self.reset_position_context();
         }
         self.delivered.notify_all();
+    }
+    pub(super) fn freeze(&self) {
+        self.delivery.lock().unwrap_or_else(|e| e.into_inner()).hidden = Some(HiddenPlacement::default());
+    }
+    pub(super) fn reserve_native_drag(&self) {
+        // Held-source CG moves have a separate native ledger. In particular
+        // its last image nudge must never supersede a pending route return.
+        self.delivery.lock().unwrap_or_else(|e| e.into_inner()).hidden = None;
+    }
+    pub(super) fn returning(&self, at: u64) {
+        if let Some(hidden) = &mut self.delivery.lock().unwrap_or_else(|e| e.into_inner()).hidden {
+            hidden.returning = Some(at);
+        }
+    }
+    pub(super) fn hidden_placement(&self) -> HiddenPlacement {
+        self.delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hidden
+            .unwrap_or_default()
+    }
+    pub(super) fn owner_superseded(&self) -> bool {
+        self.hidden_placement().claimed
+    }
+    pub(super) fn finish_freeze(&self) {
+        let mut state = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        // A callback can already have requested the next freeze while the
+        // observer was completing Show. Never retire that next owner's lease.
+        if state.hidden.is_some_and(HiddenPlacement::returning) {
+            state.hidden = None;
+        }
     }
     pub fn invalidate_position(&self) {
         self.position_epoch.fetch_add(1, Ordering::AcqRel);
@@ -204,6 +279,17 @@ impl Motion {
             complete: false,
             cancelled: false,
         });
+        if state
+            .hidden
+            .as_mut()
+            .is_some_and(|hidden| hidden.claim(kind) || hidden.returning())
+        {
+            // The panel may already be inside CGEventPost, which changes the
+            // global cursor even if its later echo is rejected. Let it submit
+            // first. Never wait for the session tap under this barrier.
+            drop(state);
+            drop(self.owner_post.lock().unwrap_or_else(|e| e.into_inner()));
+        }
         Ok(Some(started))
     }
     fn wait(&self, started: u64) -> Result<Option<NonZeroI64>, InputError> {
@@ -491,6 +577,13 @@ impl Motion {
             && f.accepts(false, ty, CGEvent::timestamp(Some(event)))
         {
             f.complete = true;
+            let started = f.started;
+            if let Some(hidden) = &mut state.hidden
+                && super::tap::is_motion(ty)
+            {
+                let at = CGEvent::location(Some(event));
+                hidden.delivered(started, Point::new(at.x, at.y));
+            }
             self.delivered.notify_all();
         }
     }
@@ -531,6 +624,11 @@ impl Motion {
         // dropped, never given a newer movement's metadata. eventNum is rewritten
         // by WindowServer, so it cannot be used as a sequence tag.
         f.complete = true;
+        let started = f.started;
+        if let Some(hidden) = &mut state.hidden {
+            let at = CGEvent::location(Some(event));
+            hidden.delivered(started, Point::new(at.x, at.y));
+        }
         self.delivered.notify_all();
         Some(true)
     }
@@ -913,6 +1011,58 @@ mod tests {
         assert!(!f.accepts(false, CGEventType::KeyDown, 100));
         assert!(f.accepts(false, CGEventType::KeyUp, 100));
     }
+    #[test]
+    fn hidden_placement_tracks_only_delivered_motion_across_a_quick_return() {
+        let mut hidden = HiddenPlacement::default();
+        let on_extension = Point::new(-1401., 677.);
+        assert!(!hidden.claim(Kind::Cg(CGEventType::LeftMouseUp)));
+        assert!(hidden.claim(Kind::Cg(CGEventType::LeftMouseDragged)));
+        assert!(!hidden.claim(Kind::Cg(CGEventType::MouseMoved)));
+        assert_eq!(hidden.last, None, "submission does not prove placement");
+        hidden.returning = Some(20);
+        hidden.delivered(19, on_extension);
+        assert_eq!(hidden.last, Some((on_extension, 19)));
+        assert_eq!(hidden.after_return(), None, "a late ACK cannot undo the return");
+        hidden.delivered(21, Point::new(14., 65.));
+        assert_eq!(hidden.after_return(), Some(Point::new(14., 65.)));
+    }
+
+    #[test]
+    fn held_source_image_nudge_cannot_supersede_the_routed_landing() {
+        let motion = Motion::default();
+        let generation = motion.new_generation();
+        motion.set_active(generation, true);
+        motion.freeze();
+        motion.reserve_native_drag();
+        motion.returning(10);
+        motion.begin(Kind::Cg(CGEventType::LeftMouseDragged)).unwrap();
+        assert!(!motion.owner_superseded());
+        assert_eq!(motion.hidden_placement().after_return(), None);
+    }
+
+    #[test]
+    fn hidden_placement_does_not_survive_withdrawal_or_another_freeze() {
+        let motion = Motion::default();
+        let generation = motion.new_generation();
+        motion.set_active(generation, true);
+        motion.freeze();
+        motion.begin(Kind::Cg(CGEventType::MouseMoved)).unwrap();
+        assert!(motion.owner_superseded());
+        motion.set_active(generation, false);
+        assert!(!motion.owner_superseded());
+        motion.freeze();
+        motion.returning(20);
+        motion.freeze();
+        motion.finish_freeze();
+        assert!(
+            motion.delivery.lock().unwrap().hidden.is_some(),
+            "a quick re-entry has a new lease"
+        );
+        motion.returning(30);
+        motion.finish_freeze();
+        assert!(motion.delivery.lock().unwrap().hidden.is_none());
+    }
+
     #[test]
     fn stopped_generation_cannot_ack_or_disable_its_replacement() {
         let motion = Motion::default();

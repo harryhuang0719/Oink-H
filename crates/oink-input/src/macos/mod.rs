@@ -295,6 +295,12 @@ impl InputBackend for MacInput {
     }
 
     fn cursor_position(&self) -> Result<Point, InputError> {
+        // The FIFO can reach a read barrier while a panel marker is still
+        // draining. A hidden terminal coordinate is not a base for the new
+        // holder's first delta. Let the router keep its predicted entry.
+        if cursor::hidden() && self.injector.motion.hidden_placement().returning() {
+            return Err(InputError::NotStarted);
+        }
         inject::checked_location()
     }
 

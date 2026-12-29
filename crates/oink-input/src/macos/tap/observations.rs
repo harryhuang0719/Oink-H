@@ -60,7 +60,7 @@ impl State {
                 while !s.stop.load(Ordering::Acquire) {
                     let pending = s.pending.fetch_and(PENDING_RECONCILE, Ordering::AcqRel);
                     let remote = s.remote.load(Ordering::Acquire);
-                    if pending & PENDING_APPLY_MODE != 0 || (!remote && s.owner_posts_snapshot().count != 0) {
+                    if pending & PENDING_APPLY_MODE != 0 || s.waiting_for_owner(s.owner_posts_snapshot()) {
                         apply_mode(s);
                     }
                     if pending & PENDING_OWNER_MOVE != 0 {

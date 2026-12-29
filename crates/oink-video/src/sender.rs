@@ -12,7 +12,7 @@ pub use native::EncodedInput;
 #[cfg(not(target_os = "macos"))]
 mod unavailable {
     use anyhow::{Result, bail};
-    use oink_foundation::window_share::WindowGeometry;
+    use oink_foundation::window_share::{EncoderSample, WindowGeometry};
     use std::sync::Arc;
 
     /// This platform can receive extended-display video in its WebView, but cannot
@@ -55,6 +55,12 @@ mod unavailable {
 
         pub fn set_frame_rate(&self, _fps: u32) -> Result<()> {
             bail!("window video capture is supported only on macOS")
+        }
+
+        pub fn update_network(&self, _rtt_ms: Option<u32>, _loss_pct: Option<f64>) {}
+
+        pub fn encoder_sample(&self) -> Option<EncoderSample> {
+            None
         }
 
         pub async fn close(&self) {}

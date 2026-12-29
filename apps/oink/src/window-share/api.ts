@@ -1,7 +1,7 @@
 import { call } from '../api/client';
 import { transport } from '../api/transport';
 import type { PresentedRate } from './presented';
-import type { DisplayCommand, NativeStatus, ViewerBounds, ViewerTransport, WindowSession } from './types';
+import type { DisplayCommand, DisplayPerformance, NativeStatus, ViewerBounds, ViewerTransport, WindowSession, WindowTransfer } from './types';
 
 export interface DisplayAccess { peer: string; scope: string; allowed: boolean }
 export interface ResolutionRequest {
@@ -24,6 +24,8 @@ export const windowShare = {
   startSeparate: (peer: string) => call<WindowSession>('window_share_start_separate', { peer }),
   control: (sessionId: string, command: DisplayCommand) =>
     call<null>('window_display_control', { session_id: sessionId, command }),
+  performance: (sessionId: string) => call<DisplayPerformance>('window_display_performance', { session_id: sessionId }),
+  moveActive: (sessionId: string) => call<WindowTransfer>('window_move_active', { session_id: sessionId }),
   sessions: () => call<WindowSession[]>('window_share_sessions'),
   stop: (sessionId: string) => call<null>('window_share_stop', { session_id: sessionId }),
 };
@@ -31,12 +33,12 @@ export const windowShare = {
 const generation = () => (window as Window & { __OINK_WINDOW_GENERATION__?: number }).__OINK_WINDOW_GENERATION__ ?? 0;
 export const viewer = {
   /** `native` is set when the window shows the stream itself and has already answered the offer. */
-  attach: () => transport.shell<{
+  attach: (initialResolution?: ViewerTransport) => transport.shell<{
     session: WindowSession; language: string; native?: NativeStatus | null;
     control_epoch?: number;
     resolution_request?: ResolutionRequest | null;
   }>(
-    'viewer_attach', { generation: generation() }),
+    'viewer_attach', { generation: generation(), initialResolution }),
   answer: (sdp: string) => transport.shell<void>('viewer_answer', { generation: generation(), sdp }),
   bounds: (bounds: ViewerBounds) => transport.shell<void>('viewer_bounds', { generation: generation(), bounds }),
   stop: (closeWindow = true) => transport.shell<void>('viewer_stop', { generation: generation(), closeWindow }),
@@ -44,4 +46,5 @@ export const viewer = {
   restore: (sessionId: string) => transport.shell<void>('viewer_restore', { sessionId }),
   fullscreen: (fullscreen: boolean) => transport.shell<void>('viewer_fullscreen', { generation: generation(), fullscreen }),
   stats: (rate: PresentedRate) => transport.shell<void>('viewer_stats', { generation: generation(), rate }),
+  performance: () => transport.shell<DisplayPerformance>('viewer_performance', { generation: generation() }),
 };

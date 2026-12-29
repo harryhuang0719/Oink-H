@@ -58,6 +58,11 @@
 }
 .dev__display [data-stop-display] { color: var(--ok-danger); background: color-mix(in srgb, currentColor 9%, transparent); }
 .dev__display > .dev__desktop { flex: 1 1 0; min-width: 0; justify-content: center; color: var(--ok-text); }
+.dev__display[data-workspace] { padding-inline-start: 0; }
+.dev__display > .dev__move-window {
+  flex: 1 1 auto; justify-content: center; color: var(--ok-text); background: var(--ok-well);
+}
+.dev__display > .dev__move-window:disabled { cursor: progress; }
 .dev__resolution {
   box-sizing: border-box; width: 100%; min-width: 0; min-height: 28px; padding: 3px 5px;
   font: 500 11.5px/1.35 var(--ok-font); font-variant-numeric: tabular-nums;

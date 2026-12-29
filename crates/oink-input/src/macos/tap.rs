@@ -121,8 +121,6 @@ pub(crate) struct Shared {
     drag_anchor: Mutex<Option<oink_foundation::dnd::DragAnchor>>,
     owner_move: Mutex<Option<(u64, Point)>>,
     owner_posts: Mutex<OwnerPosts>,
-    /// 路由给的停靠点（参考屏中央）：macOS 不停到这里，只用作「朝屏幕内部」的方向（`nudge_point`）。
-    park: Mutex<Option<Point>>,
     /// `restore_local` 的落点：回到 Local 时先 warp 到这里再显示（见 `apply_mode`）。
     restore_pending: AtomicBool,
     /// 已经离开 Remote、回到本机的 warp 还没做完：吞掉移动事件（见 `apply_mode` 的说明）。
@@ -304,7 +302,6 @@ impl Tap {
             owner_move: Mutex::new(None),
             owner_posts: Mutex::new(OwnerPosts::default()),
             passed_while_frozen: AtomicU64::new(0),
-            park: Mutex::new(None),
             restore_pending: AtomicBool::new(false),
             hold_motion: AtomicBool::new(false),
             restore_x: AtomicU64::new(0),
@@ -384,24 +381,30 @@ impl Tap {
         tracing::debug!(?mode, "gesture lifecycle: capture mode requested");
         // Linearize the contact entry before callbacks can see Remote=true.
         super::contacts::boundary();
-        s.restore_pending.store(false, Ordering::Release);
         let changed = match mode {
             CaptureMode::Local => {
-                s.hold_motion.store(true, Ordering::Release);
-                let changed = s.remote.swap(false, Ordering::AcqRel);
-                if !changed {
-                    s.hold_motion.store(false, Ordering::Release);
+                // A duplicate Local while an ACK is outstanding must not erase
+                // the explicit entry or open its motion barrier early.
+                if s.remote.load(Ordering::Acquire) {
+                    s.hold_motion.store(true, Ordering::Release);
+                    s.motion.returning(now_event_ns());
                 }
-                changed
+                s.remote.swap(false, Ordering::AcqRel)
             }
-            CaptureMode::Remote { park } => {
-                *s.park.lock().unwrap_or_else(|e| e.into_inner()) = Some(park);
-                s.hold_motion.store(false, Ordering::Release);
-                let changed = !s.remote.swap(true, Ordering::AcqRel);
-                if changed && s.owner_generation.load(Ordering::Acquire) == 0 {
+            CaptureMode::Remote { .. } => {
+                s.restore_pending.store(false, Ordering::Release);
+                let changed = !s.remote.load(Ordering::Acquire);
+                if changed {
+                    // Even a coalesced Local → Remote replaces the old AppKit
+                    // work. A delayed marker cannot target a later departure.
                     s.owner_generation
                         .store(cursor::owner::next_generation(), Ordering::Release);
+                    if s.drag_anchor.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                        s.motion.freeze();
+                    }
+                    s.remote.store(true, Ordering::Release);
                 }
+                s.hold_motion.store(false, Ordering::Release);
                 changed
             }
         };
@@ -451,7 +454,11 @@ impl Tap {
             // Clear injection admission under the same native-transition lock.
             // A motion waiting through the hold also has an obsolete epoch.
             injector.clear_source_hold();
-            *s.drag_anchor.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if s.drag_anchor.lock().unwrap_or_else(|e| e.into_inner()).take().is_some()
+                && s.remote.load(Ordering::Acquire)
+            {
+                s.motion.freeze();
+            }
             drop(_guard);
             self.schedule_apply();
         }
@@ -474,6 +481,7 @@ impl Tap {
         let result = injector.freeze_source(generation, cursor::freeze_checked, |anchor| {
             *s.drag_anchor.lock().unwrap_or_else(|e| e.into_inner()) = Some(anchor);
             *s.hidden.lock().unwrap_or_else(|e| e.into_inner()) = HiddenCursor::frozen(anchor.at);
+            s.motion.reserve_native_drag();
             s.warp_fix.lock().unwrap_or_else(|e| e.into_inner()).enter_remote();
             s.motion.reset_position_context();
         });
@@ -599,6 +607,7 @@ impl Tap {
             .unwrap_or_else(|e| e.into_inner())
             .boundary("captured", "restore_local");
         tracing::debug!(?at, in_callback = IN_CALLBACK.with(Cell::get), "restore_local");
+        s.motion.returning(now_event_ns());
         s.restore_x.store(at.x.to_bits(), Ordering::Release);
         s.restore_y.store(at.y.to_bits(), Ordering::Release);
         s.restore_pending.store(true, Ordering::Release);
@@ -707,7 +716,7 @@ fn apply_mode_locked(s: &'static Shared, hidden: &mut HiddenCursor) {
         return;
     }
     let posts = s.owner_posts_snapshot();
-    if (!s.remote.load(Ordering::Acquire) || stop) && posts.count != 0 {
+    if s.waiting_for_owner(posts) {
         // CGEventPost changes the global pointer before even an active HID tap can reject it.
         // Keep the owner alive until our already-posted events reach the session tap, then warp.
         // A disabled tap can lose acknowledgements; never leave Local or stop waiting forever.
@@ -719,10 +728,12 @@ fn apply_mode_locked(s: &'static Shared, hidden: &mut HiddenCursor) {
                 event.count = u64::from(posts.count);
                 handoff_timing::emit(event);
             }
-            s.hold_motion.store(true, Ordering::Release);
+            if !s.remote.load(Ordering::Acquire) {
+                s.hold_motion.store(true, Ordering::Release);
+            }
             tracing::debug!(
                 pending = posts.count,
-                "cursor owner: waiting for posted moves before Local warp"
+                "cursor owner: draining posted moves before changing owner"
             );
             return;
         }
@@ -746,31 +757,52 @@ fn apply_mode_locked(s: &'static Shared, hidden: &mut HiddenCursor) {
             // Re-enter the idempotent preparation so no discarded stage leaves a stalled owner.
             freeze_clear_of_zones(s);
         }
-    } else if s.restore_pending.swap(false, Ordering::AcqRel) && !stop {
-        s.owner_generation.store(0, Ordering::Release);
-        let at = Point::new(
-            f64::from_bits(s.restore_x.load(Ordering::Acquire)),
-            f64::from_bits(s.restore_y.load(Ordering::Acquire)),
-        );
-        *hidden = HiddenCursor::Shown;
-        let cur = current_location();
-        restore_to(s, at, Point::new(cur.x, cur.y));
-    } else if *hidden != HiddenCursor::Shown && !stop {
-        s.owner_generation.store(0, Ordering::Release);
-        // 从远程模式直接回到 Local（关闭共享、紧急暂停等，没有进入点）：光标就在原处出现。冻结期间事件位置
-        // 早已漂走，只关联的话下一个事件会把光标从漂走的位置带着走（实测跳了 37 pt）：同样经 warp 把事件
-        // 位置拉回光标所在处。
-        *hidden = HiddenCursor::Shown;
-        let cur = current_location();
-        let cur = Point::new(cur.x, cur.y);
-        restore_to(s, cur, cur);
     } else {
         s.owner_generation.store(0, Ordering::Release);
-        *hidden = HiddenCursor::Shown;
-        if stop {
-            cursor::source_disabled(false);
+        let requested = s.restore_pending.swap(false, Ordering::AcqRel).then(|| {
+            Point::new(
+                f64::from_bits(s.restore_x.load(Ordering::Acquire)),
+                f64::from_bits(s.restore_y.load(Ordering::Acquire)),
+            )
+        });
+        let frozen = std::mem::replace(hidden, HiddenCursor::Shown);
+        // Injection takes this barrier only on initial takeover or during
+        // return. Do not let a later placement overtake the actual warp.
+        let _post = s.motion.owner_post.lock().unwrap_or_else(|e| e.into_inner());
+        let placement = s.motion.hidden_placement();
+        // An injected move submitted AFTER the return request is the new
+        // owner's first step, not a reason to replay the entry on top of it.
+        // A native drag anchor, if any, already blocked this transition above.
+        if (requested.is_some() || frozen != HiddenCursor::Shown) && placement.after_return().is_none() {
+            let cur = super::inject::checked_location().ok();
+            let released = s
+                .ordinary_buttons
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .state(now_event_ns())
+                == crate::ordinary_motion::Buttons::Released;
+            if let Some((at, via)) = return_plan(
+                requested,
+                frozen,
+                placement.last.map(|(at, _)| at),
+                cur,
+                released,
+                &cursor::display_bounds(),
+            ) {
+                // Native enumeration may have raced a new capture boundary.
+                // Leave its own scheduled apply in charge; never warp an
+                // active replacement owner or a withdrawn session.
+                if !s.capture_permitted() || s.remote.load(Ordering::Acquire) {
+                    *hidden = frozen;
+                    return;
+                }
+                restore_to(s, at, via, cur);
+                s.motion.finish_freeze();
+                return;
+            }
         }
         cursor::restore();
+        s.motion.finish_freeze();
         s.hold_motion.store(false, Ordering::Release);
     }
 }
@@ -792,7 +824,8 @@ fn freeze_clear_of_zones(s: &'static Shared) -> Point {
     cursor::freeze();
     let cur = current_location();
     let cur = Point::new(cur.x, cur.y);
-    if s.drag_anchor.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+    if s.motion.owner_superseded() || s.drag_anchor.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        // An absolute terminal placement supersedes ordinary panel ownership.
         // Clipboard owns the same catcher through hold/return and commits its
         // return through the serialized input transition. That native owner
         // must not be covered by the ordinary Remote owner or relocated.
@@ -877,6 +910,8 @@ impl Shared {
             && self.remote.load(Ordering::Acquire)
             && !self.stop.load(Ordering::Acquire)
             && self.owner_generation.load(Ordering::Acquire) == generation
+            && !self.motion.owner_superseded()
+            && self.drag_anchor.lock().unwrap_or_else(|e| e.into_inner()).is_none()
     }
 
     fn observe_local_pointer<T>(&self, read: impl FnOnce() -> T) -> Option<T> {
@@ -917,8 +952,18 @@ impl Shared {
         *self.owner_posts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn waiting_for_owner(&self, posts: OwnerPosts) -> bool {
+        posts.count != 0
+            && (!self.remote.load(Ordering::Acquire)
+                || self.owner_generation.load(Ordering::Acquire) != posts.generation)
+    }
+
     /// Caller holds cursor_lock; Local cannot overtake the post registration.
     pub(crate) fn owner_post(&self, generation: u64, to: Point) -> bool {
+        let _post = self.motion.owner_post.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.owner_current(generation) {
+            return false;
+        }
         {
             let mut posts = self.owner_posts.lock().unwrap_or_else(|e| e.into_inner());
             if posts.count == 0 {
@@ -949,7 +994,8 @@ impl Shared {
             posts.count -= 1;
             posts.count == 0
         };
-        if last && !self.remote.load(Ordering::Acquire) {
+        if last && (!self.remote.load(Ordering::Acquire) || self.owner_generation.load(Ordering::Acquire) != generation)
+        {
             self.pending.fetch_or(PENDING_APPLY_MODE, Ordering::AcqRel);
             wake(self);
         }
@@ -974,6 +1020,39 @@ fn apply_owner_move(s: &Shared) {
     });
 }
 
+// One placement at the actual native handoff, never a remote polling warp.
+// A disappearance/reconfiguration can invalidate both the saved entry and
+// the freeze point. Do not turn a failed read into (0, 0), nudge into a
+// neighbouring screen, or correct a held pointer without a routed entry.
+fn return_plan(
+    requested: Option<Point>,
+    frozen: HiddenCursor,
+    injected: Option<Point>,
+    current: Option<Point>,
+    released: bool,
+    displays: &[oink_foundation::Rect],
+) -> Option<(Point, Option<Point>)> {
+    if requested.is_none() && !released {
+        return None;
+    }
+    let anchor = match frozen {
+        HiddenCursor::Frozen { at, .. } => Some(at),
+        HiddenCursor::Shown => None,
+    };
+    let (at, screen) = [requested, injected, anchor, current]
+        .into_iter()
+        .flatten()
+        .find_map(|p| displays.iter().find(|d| d.contains(p)).map(|d| (p, d)))?;
+    if !released && current.is_some_and(|cur| !warp_moves_cursor(cur, at)) {
+        return None;
+    }
+    let via = current
+        .filter(|cur| !warp_moves_cursor(*cur, at))
+        .map(|_| nudge_point(at, screen.center()))
+        .filter(|point| screen.contains(*point));
+    Some((at, via))
+}
+
 /// 回到 Local，光标出现在 `at`（`cur`：现在光标所在处）。restore_at 用 warp（不产生事件）把光标放到
 /// `at`：系统把它算进下一个移动事件，那个事件的位移另行修正（`crate::warp_delta`）。warp 到光标已经在
 /// 的点会被系统忽略、事件位置也不重置，这时先 warp 到旁边再回来（`warp_delta::nudge_point`）。
@@ -985,13 +1064,9 @@ fn apply_owner_move(s: &Shared) {
 /// 事件会让光标跟着它走（真机：解耦只有与吞掉一起才能冻结光标）。这个事件若在 warp 之后才被系统
 /// 处理，光标与 HID 指针位置就回到了旧位置 + 一步，warp 等于没做；之后的事件从那里接着累加。
 /// 所以离开 Remote 时先挡住移动事件，warp 与关联做完后，时间戳早于那一刻的事件继续吞掉。
-fn restore_to(s: &Shared, at: Point, cur: Point) {
-    let via = (!warp_moves_cursor(cur, at)).then(|| {
-        let toward = (*s.park.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or(cur);
-        nudge_point(at, toward)
-    });
+fn restore_to(s: &Shared, at: Point, via: Option<Point>, cur: Option<Point>) {
     let at_ns = now_event_ns();
-    let done_ns = cursor::restore_at(at, via, &s.warp_fix);
+    let done_ns = cursor::restore_at(at, via, cur, &s.warp_fix);
     s.pointer_transition
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1035,28 +1110,40 @@ impl FreezeWatch {
     }
 }
 
-/// Remote 模式：核对隐藏的光标是否还在冻结的位置。**只检测、记日志，不改变行为**（不重新解耦、不放回）：
-/// 冻结点为什么会漂还没查清，事后纠正会掩盖原因。每次发现光标离开了
-/// 上一次核对时的位置就记一条警告（限频），带冻结点、上一次与这一次的位置、模式、我们记录的关联状态与
-/// 冻结了多久。由观察线程调用；独立工具在截获线程的回调外调用。
+/// A session-tap-confirmed injection is a new expected position, not a
+/// departure of the physical source. Preserve the original trusted return
+/// anchor. Unexpected movement remains observable but never causes a remote
+/// warp (which would feed another delta back into the session).
 fn check_frozen(s: &Shared, watch: &mut FreezeWatch) {
     let _g = s.cursor_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut hidden = s.hidden.lock().unwrap_or_else(|e| e.into_inner());
     let HiddenCursor::Frozen { at, since, seen } = &mut *hidden else {
         return;
     };
-    if s.owner_posts_snapshot().count != 0 {
+    if !s.capture_permitted()
+        || !s.remote.load(Ordering::Acquire)
+        || s.owner_posts_snapshot().count != 0
+        || s.drag_anchor.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    {
         return;
     }
-    let cur = current_location();
-    let cur = Point::new(cur.x, cur.y);
-    if !left_frozen(cur, *seen) {
+    let before = s.motion.hidden_placement().last;
+    let Ok(cur) = super::inject::checked_location() else {
+        return;
+    };
+    let after = s.motion.hidden_placement().last;
+    if before != after || !left_frozen(cur, *seen) {
         return;
     }
+    let expected = after.map_or(*at, |(pos, _)| pos);
     let prev = std::mem::replace(seen, cur);
+    if !left_frozen(cur, expected) {
+        return;
+    }
     if let Some(count) = watch.failed(Instant::now()) {
         tracing::warn!(
             frozen = ?at,
+            expected = ?expected,
             previous = ?prev,
             found = ?cur,
             count,
@@ -1064,7 +1151,7 @@ fn check_frozen(s: &Shared, watch: &mut FreezeWatch) {
             dissociated = cursor::dissociated(),
             hidden = cursor::hidden(),
             frozen_for_ms = since.elapsed().as_millis() as u64,
-            "remote mode: the hidden cursor moved away from where it was frozen (not corrected)"
+            "remote mode: unexpected hidden cursor displacement; deferring reconciliation to handoff"
         );
     }
 }
@@ -1187,9 +1274,7 @@ fn run(
             }
         }
         let pending = s.pending.swap(0, Ordering::AcqRel);
-        if pending & PENDING_APPLY_MODE != 0
-            || (!s.remote.load(Ordering::Acquire) && s.owner_posts_snapshot().count != 0)
-        {
+        if pending & PENDING_APPLY_MODE != 0 || s.waiting_for_owner(s.owner_posts_snapshot()) {
             apply_mode(s);
         }
         if pending & PENDING_OWNER_MOVE != 0 {
@@ -2073,6 +2158,13 @@ unsafe extern "C-unwind" fn callback(
                 .unwrap_or_else(|e| e.into_inner())
                 .state(CGEvent::timestamp(Some(ev))),
         };
+        let stale_return = before.warp.is_some()
+            && !remote
+            && frame.physical
+            && hardware
+            && frame.ordinary
+            && frame.buttons == crate::ordinary_motion::Buttons::Released
+            && fix.stale_return(raw, *at, ts);
         let decision = crate::ordinary_motion::motion(&mut fix, raw, *at, ts, hardware, frame, || {
             super::physical_motion::read(ev)
         });
@@ -2111,8 +2203,13 @@ unsafe extern "C-unwind" fn callback(
             );
         }
         if let Some(entry) = fix.take_mismatch() {
-            // 只记录，不改变行为：回到本机后事件位置没有从进入点出发。
-            tracing::warn!(?entry, loc = ?*at, ?raw, ts, "回到本机后光标没有从进入点出发");
+            tracing::warn!(?entry, loc = ?*at, ?raw, ts, stale_return, "回到本机后光标没有从进入点出发");
+        }
+        // Consume the existing bounded warp ledger even for a rejected tail.
+        // Passing its old absolute position would move the native cursor back
+        // and immediately route across the edge again.
+        if stale_return {
+            return std::ptr::null_mut();
         }
         (*dx, *dy) = decision.routed;
     }
@@ -2503,7 +2600,7 @@ fn track_keys(captured: &CapturedEvent, disp: Option<u16>) {
     }
 }
 
-fn is_motion(ty: CGEventType) -> bool {
+pub(super) fn is_motion(ty: CGEventType) -> bool {
     ty == CGEventType::MouseMoved
         || ty == CGEventType::LeftMouseDragged
         || ty == CGEventType::RightMouseDragged
@@ -3231,7 +3328,6 @@ mod tests {
             drag_anchor: Mutex::new(None),
             owner_move: Mutex::new(None),
             owner_posts: Mutex::new(OwnerPosts::default()),
-            park: Mutex::new(None),
             restore_pending: AtomicBool::new(false),
             hold_motion: AtomicBool::new(false),
             restore_x: AtomicU64::new(0),
@@ -3758,6 +3854,36 @@ mod tests {
     }
 
     #[test]
+    fn hidden_cursor_return_respects_owner_native_bounds_and_buttons() {
+        use oink_foundation::Rect;
+        let mac = Rect::new(0., 0., 1728., 1117.);
+        let extension = Rect::new(-1440., 0., 1440., 900.);
+        let exit = Point::new(14., 65.);
+        let hidden = HiddenCursor::frozen(exit);
+        let displaced = Point::new(-1401., 677.);
+        let plan = |entry, injected, released, displays: &[Rect]| {
+            return_plan(entry, hidden, injected, Some(displaced), released, displays)
+        };
+        assert_eq!(plan(None, None, true, &[mac, extension]), Some((exit, None)));
+        let (at, via) = plan(None, Some(displaced), true, &[mac, extension]).unwrap();
+        assert_eq!(at, displaced, "intentional terminal placement is not drift");
+        assert!(extension.contains(via.unwrap()));
+        let entry = Point::new(1., 448.);
+        assert_eq!(
+            plan(Some(entry), Some(displaced), true, &[mac, extension]),
+            Some((entry, None))
+        );
+        assert_eq!(plan(None, Some(displaced), true, &[mac]), Some((exit, None)));
+        assert_eq!(plan(None, None, false, &[mac, extension]), None);
+        assert_eq!(
+            plan(Some(displaced), None, false, &[mac, extension]),
+            None,
+            "no nudge under a held button"
+        );
+        assert_eq!(plan(None, None, true, &[]), None);
+    }
+
+    #[test]
     fn frozen_left_only_beyond_tolerance() {
         let at = Point::new(0.0, 558.5);
         assert!(!left_frozen(Point::new(0.0, 558.0), at));
@@ -4211,7 +4337,6 @@ mod owned_contact_capture_tests {
             owner_move: Mutex::new(None),
             owner_posts: Mutex::new(OwnerPosts::default()),
             passed_while_frozen: AtomicU64::new(0),
-            park: Mutex::new(None),
             restore_pending: AtomicBool::new(false),
             hold_motion: AtomicBool::new(false),
             restore_x: AtomicU64::new(0),

@@ -1,13 +1,13 @@
 import { useRef, useState } from 'react';
 import { snap } from '../api/layoutProfiles.fixture';
-import { OinkProvider } from 'oink-ui';
+import { OinkProvider, Toaster, toast } from 'oink-ui';
 import { Arrangement } from '../arrange/Arrangement';
 import { presentScreens, projectDock } from '../arrange/adapter';
 import { displayDock } from '../arrange/extensions';
 import type { Rect, Screen } from '../arrange/geometry';
 import { DeviceList } from '../devices/DeviceList';
 import type { Device } from '../devices/types';
-import { setLanguage } from '../i18n';
+import { setLanguage, tr } from '../i18n';
 import { DEFAULT_ACCENT } from '../settings/appearance';
 import { dockHint, fixedResolutions, type DisplayControls } from './extendScreen';
 import type { DisplayWorkspace } from './types';
@@ -32,7 +32,8 @@ const extension: Screen = { id: 'mac:extra', device: mac.id, name: mac.name, vir
 
 const controls = !query.has('old') && (query.has('dock') || query.has('separate'));
 const initialWorkspace: DisplayWorkspace = {
-  visible: true, resolution: 'fixed_1200p', docked_to: controls && !query.has('separate') ? 'main' : null,
+  visible: true, resolution: 'fixed_1200p', enhanced: controls && !query.has('legacy'),
+  docked_to: controls && !query.has('separate') ? 'main' : null,
 };
 const followSize = { width: 2880, height: 1800, scale: 2 };
 
@@ -44,20 +45,28 @@ export function DisplayPreview() {
   const active = screens.some(s => s.virtual);
   const destination = useRef<Rect | null>(null);
   const [preview, setPreview] = useState<Record<string, Rect> | null>(null);
+  const sent = useRef(false);
+  const { width, height } = workspace.resolution === 'follow' ? followSize : fixedResolutions[workspace.resolution];
+  const rect = { x: 0, y: extension.y, width, height };
   const display: DisplayControls = {
-    role: 'source', pending: null, saving: null, needsRecording: false, paused: false,
+    role: 'source', preview: true, pending: null, saving: null, needsRecording: false, paused: false,
     status: new Map([[win.id, query.has('old') ? 'unsupported' : 'supported']]),
     active: new Set(active ? [win.id] : []),
     grants: [{ peer: win.id, scope: 'preview', allowed }], setAccess: row => allow(!row.allowed),
     live: { localDeviceId: mac.id, sessions: active ? [{
       id: 'preview', peer: win.id, direction: 'source', display: true, state: 'ready', source_display_key: extension.displayKey,
-      workspace: controls ? workspace : null, geometry: followSize,
+      source_window: { id: 1, pid: 0, app_name: mac.name, title: '', rect }, error: null, offer_sdp: null,
+      workspace: controls ? workspace : null, geometry: { revision: 1, width, height, rect },
     }] : [] },
     start: (_peer, separate) => {
       setWorkspace(separate ? { ...initialWorkspace, docked_to: null } : initialWorkspace);
       setScreens([...base, extension]);
     },
-    stop: () => { setScreens(base); select(null); },
+    stop: () => { sent.current = false; setScreens(base); select(null); },
+    moveActive: () => {
+      sent.current = !sent.current;
+      toast.success({ title: sent.current ? tr('窗口已移到扩展屏') : tr('窗口已移回 Mac') });
+    },
     restore: () => select(extension.id),
     control: (_session, command) => {
       if (command.kind === 'show') {
@@ -76,6 +85,7 @@ export function DisplayPreview() {
   const dock = displayDock(native, devices, display.live);
   const tiles = projectDock(native, dock);
   return <OinkProvider defaultTheme={query.get('theme') === 'dark' ? 'dark' : 'light'} defaultAccent={DEFAULT_ACCENT.value}>
+    <Toaster position="bottom-right"/>
     <div className="win" data-platform="mac" data-active="" style={{ inset: 0, paddingTop: 16 }}>
       <div className="win__body">
         <aside className="win__side" data-open=""><div className="win__side-clip">

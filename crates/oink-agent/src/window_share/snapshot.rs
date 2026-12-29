@@ -9,6 +9,8 @@ pub(super) struct Snapshot {
     revoked: bool,
     source_requested_by_viewer: bool,
     request_revoked: bool,
+    #[cfg(target_os = "macos")]
+    pub(super) window_epoch: u64,
 }
 
 impl Snapshot {
@@ -57,6 +59,17 @@ impl Snapshot {
                 visible.workspace = None;
             }
         }
+        #[cfg(target_os = "macos")]
+        if self
+            .latest
+            .as_ref()
+            .and_then(|s| s.workspace.as_ref())
+            .is_some_and(|w| w.visible)
+            && visible.workspace.as_ref().is_none_or(|w| !w.visible)
+        {
+            // A rapid hide/show must not reactivate a queued AX operation.
+            self.window_epoch = self.window_epoch.wrapping_add(1);
+        }
         self.latest = Some(visible.clone());
         visible
     }
@@ -85,6 +98,23 @@ impl Snapshot {
 
     pub(super) fn request_revoked(&self) -> bool {
         self.request_revoked
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn window_authorized(&self, id: &str, peer: DeviceId, revision: u64, key: &str) -> bool {
+        !self.revoked
+            && self.latest.as_ref().is_some_and(|view| {
+                view.id == id
+                    && view.peer == peer
+                    && view.display
+                    && view.state == WindowState::Ready
+                    && view.direction == WindowDirection::Source
+                    && view.error.is_none()
+                    && view.geometry.revision == revision
+                    && view.geometry.rtp_timestamp.is_some()
+                    && view.source_display_key.as_deref() == Some(key)
+                    && view.workspace.as_ref().is_some_and(|w| w.visible)
+            })
     }
 
     pub(super) fn input_blocked(&self, id: &str) -> bool {

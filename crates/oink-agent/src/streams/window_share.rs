@@ -100,6 +100,19 @@ impl WindowStreams {
             && self.display_key(peer)
             && self.agreed(peer, Some(oink_foundation::window_share::WORKSPACE_CAPABILITY))
     }
+    fn adaptive(&self, peer: DeviceId) -> bool {
+        self.workspace(peer)
+            && self.display_refresh(peer)
+            && self.flexible_video(peer)
+            && self.agreed(peer, Some(oink_foundation::window_share::ADAPTIVE_DISPLAY_CAPABILITY))
+    }
+    pub fn workspace_state(&self, peer: DeviceId) -> Option<oink_foundation::window_share::DisplayWorkspace> {
+        self.workspace(peer)
+            .then(|| oink_foundation::window_share::DisplayWorkspace {
+                enhanced: self.adaptive(peer),
+                ..Default::default()
+            })
+    }
     pub fn display_request(&self, peer: DeviceId) -> bool {
         !self.paused && self.agreed(peer, Some(oink_foundation::window_share::DISPLAY_REQUEST_CAPABILITY))
     }
@@ -113,6 +126,7 @@ impl WindowStreams {
         match action {
             Action::RequestDisplay { .. } => self.display_request(peer),
             Action::Control { .. } | Action::ViewerState { .. } | Action::Dock { .. } => self.workspace(peer),
+            Action::Encoder { .. } | Action::Playback { .. } => self.adaptive(peer),
             Action::Geometry {
                 source_display_key: Some(_),
                 ..
@@ -130,6 +144,17 @@ impl WindowStreams {
     pub fn send(&mut self, peer: DeviceId, action: &Action) -> Result<(), PostError> {
         if self.paused || !self.permits(peer, action) {
             return Err(PostError::Closed);
+        }
+        // A sample must never open its own session, queue behind a drag, or
+        // retire a healthy input path under backpressure. Drop it instead.
+        if action.measurement()
+            && self
+                .peers
+                .get(&peer)
+                .and_then(|p| p.tx.as_ref())
+                .is_none_or(|tx| tx.oldest_pending().is_some())
+        {
+            return Err(PostError::Full);
         }
         let bytes = v1::frame::encode(
             &wire::encode(action).map_err(|_| PostError::TooLarge)?,
@@ -155,6 +180,9 @@ impl WindowStreams {
             state.tx = Some(tx);
         }
         let result = state.tx.as_ref().ok_or(PostError::Closed)?.post(bytes);
+        if action.measurement() && result == Err(PostError::Full) {
+            return result;
+        }
         if result.is_err() {
             if let Some(tx) = state.tx.take() {
                 self.links.close_stream(tx.id(), StreamCode::Cancelled);

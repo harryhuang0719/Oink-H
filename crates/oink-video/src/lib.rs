@@ -14,5 +14,7 @@ pub mod receiver;
 #[cfg(any(target_os = "macos", windows))]
 mod route;
 pub mod sender;
+#[cfg(target_os = "macos")]
+pub mod window_tools;
 
 pub use sender::Sender;

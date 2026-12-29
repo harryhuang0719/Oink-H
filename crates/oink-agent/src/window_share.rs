@@ -4,10 +4,16 @@
 //! Windows accepts only an authenticated Mac extended-display offer. Legacy
 //! single-window sharing is not a source or a viewer mode.
 mod layout_restore;
+mod performance;
 mod placement;
 mod request;
 mod screen;
+#[cfg(target_os = "macos")]
+mod shuttle;
 mod snapshot;
+mod startup;
+#[cfg(target_os = "macos")]
+mod windows;
 pub(crate) mod wire;
 mod workspace;
 use crate::{
@@ -22,6 +28,7 @@ use oink_network::link::{ModuleEvent, ModulePort};
 pub(crate) use request::recording;
 use screen::ExtendedScreen;
 use snapshot::Snapshot;
+pub(crate) use startup::StartupMode;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -182,6 +189,20 @@ enum Command {
         resolution: DisplayResolution,
         reply: Reply<()>,
     },
+    Performance {
+        id: String,
+        reply: Reply<DisplayPerformance>,
+    },
+    Playback {
+        id: String,
+        sample: ViewerSample,
+        reply: Reply<()>,
+    },
+    #[cfg(target_os = "macos")]
+    MoveActive {
+        id: String,
+        reply: Reply<WindowTransfer>,
+    },
     Answer {
         id: String,
         sdp: String,
@@ -236,6 +257,21 @@ impl Handle {
             .map_err(|_| unavailable("Window sharing is busy or stopped"))?;
         rx.recv_timeout(Duration::from_secs(30))
             .map_err(|_| unavailable("Window sharing timed out"))?
+    }
+    pub fn move_active(&self, id: String) -> ApiResult<WindowTransfer> {
+        if !valid_session_id(&id) {
+            return Err(invalid("Invalid display session"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.request(|reply| Command::MoveActive { id, reply })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(ApiError::Unsupported {
+                message: "Moving windows requires a Mac source".into(),
+            })
+        }
     }
     /// Peers that can show this Mac's extended display.
     pub fn display_peers(&self) -> Vec<DeviceId> {
@@ -417,6 +453,11 @@ impl DragPacer {
 struct Session {
     viewer_initiated: bool,
     view: WindowSession,
+    source_scope: Option<String>,
+    viewer_reported: bool,
+    metrics: performance::Measurements,
+    #[cfg(target_os = "macos")]
+    local_windows: Option<shuttle::LocalWindows>,
     sender: Option<Arc<oink_video::Sender>>,
     /// Source only: the extended display.
     screen: Option<Arc<Mutex<ExtendedScreen>>>,
@@ -437,6 +478,11 @@ impl Session {
         Self {
             viewer_initiated,
             view,
+            source_scope: None,
+            viewer_reported: false,
+            metrics: Default::default(),
+            #[cfg(target_os = "macos")]
+            local_windows: None,
             sender: None,
             screen: None,
             layout: None,
@@ -572,6 +618,7 @@ impl Owner {
         );
         lock(&self.handle.snapshot).revoke(&session.view.id);
         self.node.refresh_display_hotkey();
+        let startup = StartupMode::confirmed(&session).zip(session.source_scope.take());
         session.view.source_display_key = None;
         session.drag.finish(Instant::now());
         if let Some(task) = session.preparing.take() {
@@ -596,8 +643,21 @@ impl Owner {
             sender.close().await;
         }
         if let Some(screen) = session.screen.take() {
-            // Restores the window and removes the display; native work blocks.
-            let _ = tokio::task::spawn_blocking(move || drop(screen)).await;
+            // Close video and revoke input before native relocation. The final
+            // display-drop sweep handles any windows that AX couldn't move.
+            #[cfg(target_os = "macos")]
+            if let Some(windows) = session.local_windows.take() {
+                windows.retire(&screen, session.view.geometry.rect).await;
+            }
+            let node = self.node.clone();
+            let peer = session.view.peer;
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(screen);
+                if let Some((mode, scope)) = startup {
+                    mode.remember(&node, peer, scope);
+                }
+            })
+            .await;
         }
         // Restores the peer's layout position once the display has left the layout.
         drop(session.layout.take());
@@ -661,9 +721,20 @@ impl Owner {
             &self.node.device_name(self.node.id()),
             WindowDirection::Source,
         );
-        view.workspace = self.streams.workspace(peer).then(DisplayWorkspace::default);
+        view.workspace = self.streams.workspace_state(peer);
+        let scope = view
+            .workspace
+            .as_ref()
+            .and_then(|_| self.node.display_session_scope(peer));
+        let startup = StartupMode::load(&self.node, scope.as_deref(), view.workspace.as_mut());
+        let (mode, requested_hz) = startup.request(self.streams.flexible_video(peer));
+        let (width, height) = mode.pixels;
+        view.geometry.width = width;
+        view.geometry.height = height;
+        view.geometry.rect.width = f64::from(mode.points.0);
+        view.geometry.rect.height = f64::from(mode.points.1);
+        view.source_window.rect = view.geometry.rect;
         let dock = dock && view.workspace.is_some();
-        let (width, height) = (view.geometry.width, view.geometry.height);
         // A late callback from a retired capture cannot consume or overwrite
         // the next session's geometry or fault.
         self.updates = Default::default();
@@ -695,19 +766,21 @@ impl Owner {
             viewer_initiated,
         };
         self.input(InputCommand::WindowShareOpening);
-        self.session = Some(Session::new(view.clone(), viewer_initiated));
+        let mut session = Session::new(view.clone(), viewer_initiated);
+        session.source_scope = scope;
+        self.session = Some(session);
         self.publish();
         let task = tokio::spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(20), async {
                 // A detached blocking open still drops (and so cleans up) its screen
                 // if this task is cancelled or times out meanwhile.
-                let (start, screen, rect) = tokio::task::spawn_blocking(move || {
+                let (start, screen, rect, actual_hz) = tokio::task::spawn_blocking(move || {
                     if viewer_initiated {
                         request::verify_remote_source(&start.node, peer)?;
                     }
                     start.check()?;
-                    let (screen, rect) = ExtendedScreen::open(&start.node, peer, DEFAULT_SCREEN_POINTS, dock)?;
-                    Ok::<_, String>((start, screen, rect))
+                    let (screen, rect, actual_hz) = ExtendedScreen::open(&start.node, peer, mode, requested_hz, dock)?;
+                    Ok::<_, String>((start, screen, rect, actual_hz))
                 })
                 .await
                 .map_err(|e| e.to_string())??;
@@ -750,6 +823,20 @@ impl Owner {
                         return Err(error.to_string());
                     }
                 };
+                let target_fps = requested_hz.min(actual_hz);
+                if let Err(error) = sender.set_frame_rate(target_fps) {
+                    sender.close().await;
+                    let _ = tokio::task::spawn_blocking(move || drop(screen)).await;
+                    return Err(error.to_string());
+                }
+                tracing::info!(
+                    width,
+                    height,
+                    requested_hz,
+                    actual_hz,
+                    target_fps,
+                    "extended display initial mode"
+                );
                 let sdp = match sender.offer().await {
                     Ok(sdp) if wire::valid_sdp(&sdp) => sdp,
                     offer => {
@@ -880,6 +967,14 @@ impl Owner {
             } => {
                 let _ = reply.send(self.report(&id, visible, resolution));
             }
+            Command::Performance { id, reply } => {
+                let _ = reply.send(self.performance(&id));
+            }
+            Command::Playback { id, sample, reply } => {
+                let _ = reply.send(self.playback(id, sample));
+            }
+            #[cfg(target_os = "macos")]
+            Command::MoveActive { id, reply } => self.move_active(&id, reply),
             Command::Start { peer, dock, reply } => {
                 let result = self.begin(peer, None, dock).await;
                 let started = result.is_ok();
@@ -941,6 +1036,15 @@ impl Owner {
                 let session = self.session.as_mut().expect("validated answer session");
                 session.preparing = None;
                 session.view.state = WindowState::Ready;
+                #[cfg(target_os = "macos")]
+                if let (Some(scope), Some(screen)) = (&session.source_scope, &session.screen) {
+                    session.local_windows = Some(shuttle::LocalWindows::new(
+                        &self.node,
+                        scope.clone(),
+                        !session.viewer_initiated,
+                        lock(screen).display_id(),
+                    ));
+                }
                 let peer = session.view.peer;
                 let geometry = session.view.geometry;
                 if self.node.link_config().map(|g| g.applied().paused).unwrap_or(true)
@@ -1064,7 +1168,7 @@ impl Owner {
                 error: None,
                 display: true,
                 source_display_key: None,
-                workspace: self.streams.workspace(peer).then(DisplayWorkspace::default),
+                workspace: self.streams.workspace_state(peer),
             };
             self.input(InputCommand::WindowShareOpening);
             self.session = Some(Session::new(view, false));
@@ -1080,6 +1184,7 @@ impl Owner {
         }
         match action {
             Action::Control { id, command } => self.receive_control(id, command),
+            Action::Encoder { .. } | Action::Playback { .. } => self.observe_performance(action),
             Action::ViewerState {
                 id,
                 visible,
@@ -1182,6 +1287,12 @@ impl Owner {
             return;
         };
         if session.sender.is_none() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if session.local_windows.as_ref().is_some_and(shuttle::LocalWindows::busy) {
+            // Do not change the coordinate space underneath a bounded AX operation.
+            self.resize_deadline = Some(tokio::time::Instant::now() + RESIZE_SETTLE);
             return;
         }
         let mode = viewer.display_mode(self.streams.flexible_video(session.view.peer));
@@ -1543,6 +1654,7 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
             let mut check_bounds = false;
             let mut refresh_peers = false;
             let mut check_dock = false;
+            let mut sample = false;
             tokio::select! {
                 _=stop.changed()=>break,
                 _=bounds_check.tick(), if watch_display => check_bounds = true,
@@ -1552,6 +1664,7 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
                 _=update_wake.notified()=>owner.captured().await,
                 _=timer.tick(), if owner.session.is_some() => {
                     check_dock = true;
+                    sample = true;
                     if owner.session.as_ref().is_some_and(|s| s.view.state == WindowState::Connecting
                         && s.opened.elapsed() > Duration::from_secs(30)) {
                         owner.close(Some(request::TIMEOUT.into()), true).await;
@@ -1646,6 +1759,11 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
             }
             if watch_display && input_ready {
                 owner.flush_drag_due();
+            }
+            if sample && watch_display {
+                owner.measure_source();
+                #[cfg(target_os = "macos")]
+                owner.restore_windows();
             }
         }
         owner.close(None, true).await;

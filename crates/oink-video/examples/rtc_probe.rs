@@ -1,4 +1,6 @@
 //! Browser interoperability probe using an encoded fixture or a live extended display.
+//! `--display-only --move --left --warm --shuttle` also verifies the new
+//! single-window move and return on our own disposable child application.
 //! Usage: cargo run -p oink-video --features test-support --example rtc_probe -- file.h264
 //! `rtc_probe --display-only` exercises creation and removal without capture,
 //! a network listener, screen permissions or any application window moves.
@@ -6,6 +8,8 @@
 //! Quartz while the display changes modes. This changes the real desktop.
 //! Add `--left` after `--move` to exercise all viewer presets along a free
 //! left edge of the primary monitor, including the HiDPI transitions.
+//! Append `--warm` to require 2880×1800 HiDPI at 60 Hz both at creation
+//! and on the live transition back to the largest preset.
 //! Or create an extended display (optionally moving one window onto it) and stream it:
 //! rtc_probe --display [--window-id 123] [--size 1600x900]
 //! `POST resize?w=W&h=H&scale=S&hz=120` then behaves like a viewer reporting its size.
@@ -24,6 +28,13 @@ fn main() -> anyhow::Result<()> {
 fn main() -> std::process::ExitCode {
     if let Some(code) = oink_video::capture::run_display_owner().or_else(oink_display::run_macos_arrangement_helper) {
         return code;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--shuttle-child") {
+        unsafe extern "C" {
+            fn oink_shuttle_fixture_run() -> i32;
+        }
+        // SAFETY: app entry runs on the child process's main thread only.
+        return std::process::ExitCode::from(unsafe { oink_shuttle_fixture_run() } as u8);
     }
     let run = || {
         tokio::runtime::Builder::new_multi_thread()
@@ -66,8 +77,61 @@ mod probe {
 
     const MAX_FIXTURE_BYTES: u64 = 32 * 1024 * 1024;
 
+    fn round_trip(display: u32, bounds: WindowRect) -> Result<()> {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        unsafe extern "C" {
+            fn oink_shuttle_fixture_allowed() -> bool;
+        }
+        // SAFETY: this reads only the test process's existing grant.
+        if !unsafe { oink_shuttle_fixture_allowed() } {
+            println!("SKIP window shuttle: this test process has no Accessibility grant");
+            return Ok(());
+        }
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("--shuttle-child")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let trial = (|| -> Result<()> {
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().context("no readiness pipe")?).read_line(&mut line)?;
+            ensure!(
+                line.trim() == "ready",
+                "the test window could not obtain foreground focus"
+            );
+            let (home, sent, returned) =
+                oink_video::window_tools::shuttle_probe(display, bounds, i32::try_from(child.id())?)?;
+            let on_display = |r: WindowRect| {
+                (bounds.x..bounds.x + bounds.width).contains(&(r.x + r.width / 2.0))
+                    && (bounds.y..bounds.y + bounds.height).contains(&(r.y + r.height / 2.0))
+            };
+            ensure!(
+                !on_display(home) && on_display(sent) && returned == home,
+                "window transfer did not preserve the exact frame: {home:?} -> {sent:?} -> {returned:?}"
+            );
+            println!("PID-bound AppKit window sent and returned to its exact initial frame: {home:?}");
+            Ok(())
+        })();
+        drop(child.stdin.take());
+        let status = child.wait()?;
+        trial?;
+        ensure!(status.success(), "test window failed: {status}");
+        Ok(())
+    }
+
     pub fn display_only() -> Result<()> {
-        let positioning = if std::env::args().nth(2).as_deref() == Some("--move") {
+        use DisplayResolution::*;
+        let mut args = std::env::args().skip(2).peekable();
+        let moving = args.next_if(|s| s == "--move").is_some();
+        let left = moving && args.next_if(|s| s == "--left").is_some();
+        let warm = left && args.next_if(|s| s == "--warm").is_some();
+        let shuttle = warm && args.next_if(|s| s == "--shuttle").is_some();
+        ensure!(
+            args.next().is_none(),
+            "usage: --display-only [--move [--left [--warm [--shuttle]]]]"
+        );
+        let positioning = if moving {
             let backend = oink_display::platform_backend()?;
             let before = backend.native_configuration()?;
             // Use the same reconfiguration subscription as the real host so
@@ -80,16 +144,42 @@ mod probe {
         } else {
             None
         };
-        let display = capture::VirtualDisplay::create(0x0b0e, DEFAULT_SCREEN_POINTS)?;
+        let request = |preset: DisplayResolution| {
+            let mut size = preset.fixed_size().unwrap_or(ViewerSize {
+                width: 2784,
+                height: 1666,
+                scale: 2.,
+                refresh_hz: 60,
+            });
+            if warm && preset == Fixed1800p {
+                size.refresh_hz = 60;
+            }
+            let mode = size.display_mode(true);
+            (mode, mode.video_fps(size.refresh_hz))
+        };
+        let (initial, refresh) = request(if warm { Fixed1800p } else { Fixed1200p });
+        let (display, initial_hz) =
+            capture::VirtualDisplay::create_with_refresh(0x0b0e, initial.points, initial.density, refresh)?;
         let id = display.id();
         let rect = display.bounds().context("extended display has no bounds")?;
-        let (width, height) = DEFAULT_SCREEN_POINTS;
+        let (width, height) = initial.points;
         ensure!(
             rect.width == f64::from(width) && rect.height == f64::from(height),
             "unexpected bounds: {rect:?}"
         );
         ensure!(capture::is_extended_display(id), "not a dedicated extended display");
-        println!("dedicated virtual display {id}, {width}×{height} points; no capture");
+        let verify_retina = |hz| -> Result<()> {
+            ensure!(
+                hz == 60 && display.has_mode((1440, 900), 2, 60),
+                "expected 1440×900 points, 2880×1800 HiDPI at 60 Hz, got {hz} Hz"
+            );
+            println!("verified 1440×900 points, 2880×1800 HiDPI at 60 Hz");
+            Ok(())
+        };
+        println!("dedicated virtual display {id}, {width}×{height} points at {initial_hz} Hz; no capture");
+        if warm {
+            verify_retina(initial_hz)?;
+        }
         enum Edge {
             Above,
             Right,
@@ -103,6 +193,10 @@ mod probe {
             let live = backend
                 .native_configuration()
                 .context("reading the newly attached desktop before placement")?;
+            ensure!(
+                before.displays.iter().all(|d| live.displays.contains(d)),
+                "a physical display changed before placement"
+            );
             let panel = live.sources().find(|d| d.key == key).context("missing panel")?;
             let anchor = match edge {
                 Edge::Above => before.sources().min_by(|a, b| a.bounds.y.total_cmp(&b.bounds.y)),
@@ -167,8 +261,6 @@ mod probe {
             Ok(())
         };
         place(Edge::Above)?;
-        use DisplayResolution::*;
-        let left = std::env::args().nth(3).as_deref() == Some("--left");
         let presets: &[DisplayResolution] = if left {
             place(Edge::Right)?;
             &[
@@ -178,16 +270,10 @@ mod probe {
             &[Fixed1000p, Fixed1200p]
         };
         for &preset in presets {
-            let requested = preset.fixed_size().unwrap_or(ViewerSize {
-                width: 2784,
-                height: 1666,
-                scale: 2.,
-                refresh_hz: 60,
-            });
-            let mode = requested.display_mode(true);
+            let (mode, refresh) = request(preset);
             let points = mode.points;
             let hz = display
-                .resize_with_refresh(points, mode.density, mode.video_fps(requested.refresh_hz))
+                .resize_with_refresh(points, mode.density, refresh)
                 .with_context(|| {
                     let mode = positioning.as_ref().and_then(|(backend, _, _)| {
                         let key = oink_display::macos_display_key(id)?;
@@ -210,7 +296,16 @@ mod probe {
                 "stale bounds: {bounds:?}"
             );
             ensure!(capture::is_extended_display(id), "lost display isolation during resize");
-            println!("reconfigured {id}: {}×{}, {hz} Hz", points.0, points.1);
+            println!("reconfigured {id} to {preset:?}: {}×{}, {hz} Hz", points.0, points.1);
+            if warm && preset == Fixed1800p {
+                verify_retina(hz)?;
+            }
+            if warm && preset == Follow {
+                ensure!(
+                    hz == refresh && display.has_mode(points, mode.density, hz),
+                    "did not reach the requested Follow mode"
+                );
+            }
             place(if left {
                 Edge::Left
             } else if points == DEFAULT_SCREEN_POINTS {
@@ -218,6 +313,9 @@ mod probe {
             } else {
                 Edge::Right
             })?;
+        }
+        if shuttle {
+            round_trip(id, display.bounds().context("missing shuttle destination")?)?;
         }
         drop(display);
         #[link(name = "CoreGraphics", kind = "framework")]

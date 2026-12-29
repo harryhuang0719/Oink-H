@@ -9,6 +9,7 @@ use oink_routing::{Chord, HotkeyBinding};
 use std::collections::BTreeMap;
 
 use crate::api::{AgentApi, ApiEvent, Hotkey, HotkeyAction};
+use crate::native_controls::DisplaySwitch;
 use crate::node::Node;
 
 /// Missing configuration uses defaults; saved overrides retain their exact list.
@@ -54,6 +55,7 @@ pub(crate) fn effective(saved: Option<Vec<Hotkey>>, slots: &BTreeMap<DeviceId, O
         HotkeyAction::LockEscape,
         HotkeyAction::ToggleMicrophoneMute,
         HotkeyAction::ToggleDisplayDesktop,
+        HotkeyAction::MoveActiveWindow,
         HotkeyAction::LockRemoteWindows,
         HotkeyAction::MovePointerNext,
     ] {
@@ -185,6 +187,10 @@ pub(crate) fn validate_edits(list: &[Hotkey], previous: &[Hotkey]) -> Result<(),
         let Ok(chord) = Chord::parse(&h.keys) else {
             continue;
         };
+        if h.action == HotkeyAction::MoveActiveWindow && Chord::parse(&oink_routing::KEYBOARD_RELEASE_KEYS) == Ok(chord)
+        {
+            return Err("hotkey_conflict:keyboard_release".into());
+        }
         if let Some(other) = list
             .iter()
             .find(|other| *other != h && Chord::parse(&other.keys).ok() == Some(chord))
@@ -197,7 +203,7 @@ pub(crate) fn validate_edits(list: &[Hotkey], previous: &[Hotkey]) -> Result<(),
 
 /// 启用且键名有效的快捷键 → 路由的绑定。无效的（键名无法识别、与紧急暂停相同）记 warn 并跳过；
 /// 两条相同的组合键只保留第一条；显式编辑快捷键时会拒绝冲突，既存冲突不阻塞其他设置。
-fn bindings(list: &[Hotkey], display_session: Option<&str>) -> Vec<HotkeyBinding> {
+fn bindings(list: &[Hotkey], display: Option<&DisplaySwitch>) -> Vec<HotkeyBinding> {
     let mut out: Vec<HotkeyBinding> = Vec::new();
     for h in list.iter().filter(|h| h.enabled && !h.keys.is_empty()) {
         if h.action == HotkeyAction::LockEscape {
@@ -221,13 +227,19 @@ fn bindings(list: &[Hotkey], display_session: Option<&str>) -> Vec<HotkeyBinding
                 tracing::warn!(action = h.action.as_str(), keys = ?h.keys, "hotkey duplicates another one: ignored");
             }
             Ok(chord) => {
-                let action = if h.action == HotkeyAction::ToggleDisplayDesktop {
-                    // No live display: leave this chord (including mouse buttons)
-                    // entirely unbound so the foreground application receives it.
-                    let Some(id) = display_session else { continue };
-                    format!("{}:{id}", h.action.as_str())
-                } else {
-                    action_name(h)
+                let action = match h.action {
+                    HotkeyAction::ToggleDisplayDesktop | HotkeyAction::MoveActiveWindow => {
+                        // Leave the entire chord (including a bare side button)
+                        // to the foreground app whenever there is no live target.
+                        let Some(display) = display else { continue };
+                        if h.action == HotkeyAction::MoveActiveWindow
+                            && (!display.can_move || Chord::parse(&oink_routing::KEYBOARD_RELEASE_KEYS) == Ok(chord))
+                        {
+                            continue;
+                        }
+                        format!("{}:{}", h.action.as_str(), display.session_id)
+                    }
+                    _ => action_name(h),
                 };
                 out.push(HotkeyBinding { chord, action });
             }
@@ -262,12 +274,12 @@ fn shared_microphone(view: &crate::device_cards::DeviceCardsView) -> Option<&cra
 
 pub(crate) struct AppliedHotkeys {
     list: Vec<Hotkey>,
-    display_session: Option<String>,
+    display_session: Option<DisplaySwitch>,
 }
 
 impl AppliedHotkeys {
     fn send(&self, input: &crate::threads::input::InputThread) {
-        let bindings = bindings(&self.list, self.display_session.as_deref());
+        let bindings = bindings(&self.list, self.display_session.as_ref());
         tracing::debug!(count = bindings.len(), "hotkeys applied");
         input.send(crate::threads::input::InputCommand::Hotkeys(bindings));
     }
@@ -322,16 +334,22 @@ impl Node {
         }
     }
 
-    fn display_hotkey_session(&self, list: &[Hotkey]) -> Option<String> {
-        if !list
-            .iter()
-            .any(|h| h.action == HotkeyAction::ToggleDisplayDesktop && h.enabled && !h.keys.is_empty())
-        {
+    fn display_hotkey_session(&self, list: &[Hotkey]) -> Option<DisplaySwitch> {
+        if !list.iter().any(|h| {
+            matches!(
+                h.action,
+                HotkeyAction::ToggleDisplayDesktop | HotkeyAction::MoveActiveWindow
+            ) && h.enabled
+                && !h.keys.is_empty()
+        }) {
             return None;
         }
-        let session = self.inner.window_share.get()?.sessions().into_iter().next()?;
-        crate::native_controls::display_visibility(&session)?;
-        Some(session.id)
+        self.inner
+            .window_share
+            .get()?
+            .sessions()
+            .first()
+            .and_then(DisplaySwitch::from_session)
     }
 
     // Called after the session snapshot has been published or revoked. Serialize
@@ -439,11 +457,16 @@ impl Node {
             }
             return;
         }
-        if let Some((name, session_id)) = action.split_once(':')
-            && name == HotkeyAction::ToggleDisplayDesktop.as_str()
-        {
-            if let Err(error) = crate::native_controls::switch_display(self, session_id, None) {
-                tracing::warn!(?error, "display switch hotkey unavailable");
+        if let Some((name, session_id)) = action.split_once(':') {
+            let result = match HotkeyAction::parse(name) {
+                Some(HotkeyAction::ToggleDisplayDesktop) => {
+                    crate::native_controls::switch_display(self, session_id, None)
+                }
+                Some(HotkeyAction::MoveActiveWindow) => crate::native_controls::move_active_window(self, session_id),
+                _ => return,
+            };
+            if let Err(error) = result {
+                tracing::warn!(?error, name, "display hotkey unavailable");
             }
             return;
         }
@@ -456,6 +479,7 @@ impl Node {
             HotkeyAction::MovePointerTo
             | HotkeyAction::SwitchLayout
             | HotkeyAction::ToggleDisplayDesktop
+            | HotkeyAction::MoveActiveWindow
             | HotkeyAction::LockEscape => Ok(()),
             HotkeyAction::LockRemoteWindows => Ok(()), // Router captured and dispatched the exact target.
             HotkeyAction::MovePointerNext => {
@@ -730,24 +754,94 @@ mod tests {
             let entry = list.iter().find(|h| h.action == action).unwrap();
             assert!(!entry.enabled && entry.keys.is_empty());
         }
-        let id = "a".repeat(32);
+        let display = DisplaySwitch {
+            session_id: "a".repeat(32),
+            visible: false,
+            can_move: false,
+        };
         for keys in [&["Mouse4"][..], &["Ctrl", "Shift", "D"]] {
             let custom = hk(action, keys, true);
             let list = effective(Some(vec![previous.clone(), custom.clone()]), &BTreeMap::new());
             validate(&list).unwrap();
             let chord = Chord::parse(keys).unwrap();
             let open = Chord::parse(&previous.keys).unwrap();
-            for session in [None, Some(id.as_str()), None] {
+            for session in [None, Some(&display), None] {
                 let router = oink_routing::Hotkeys::new(bindings(&list, session));
-                let expected = session.map(|id| format!("toggle_display_desktop:{id}"));
+                let expected = session.map(|d| format!("toggle_display_desktop:{}", d.session_id));
                 assert_eq!(router.matching(chord.key, chord.mods), expected.as_deref());
                 assert_eq!(router.matching(open.key, open.mods), Some("open_window"));
             }
             let conflicting = hk(HotkeyAction::ToggleSharing, keys, true);
             let error = validate_edits(&[custom.clone(), conflicting], std::slice::from_ref(&custom)).unwrap_err();
             assert_eq!(error, "hotkey_conflict:toggle_display_desktop");
-            assert!(bindings(&[hk(action, keys, false)], Some(&id)).is_empty());
+            assert!(bindings(&[hk(action, keys, false)], Some(&display)).is_empty());
         }
+    }
+
+    #[test]
+    fn window_move_only_claims_its_chord_for_the_visible_source_and_rebinds_on_replacement() {
+        let action = HotkeyAction::MoveActiveWindow;
+        let toggle = hk(HotkeyAction::ToggleDisplayDesktop, &["Mouse3"], true);
+        for saved in [None, Some(vec![toggle.clone()])] {
+            let list = effective(saved, &BTreeMap::new());
+            let entry = list.iter().find(|h| h.action == action).unwrap();
+            assert!(!entry.enabled && entry.keys.is_empty());
+        }
+        let source = DisplaySwitch {
+            session_id: "a".repeat(32),
+            visible: true,
+            can_move: true,
+        };
+        let hidden = DisplaySwitch {
+            visible: false,
+            can_move: false,
+            ..source.clone()
+        };
+        let viewer = DisplaySwitch {
+            can_move: false,
+            ..source.clone()
+        };
+        let replacement = DisplaySwitch {
+            session_id: "b".repeat(32),
+            ..source.clone()
+        };
+        for keys in [&["Mouse4"][..], &["Alt", "Mouse5"], &["Ctrl", "Shift", "W"]] {
+            let custom = hk(action, keys, true);
+            let list = [toggle.clone(), custom.clone()];
+            validate_edits(&list, &[]).unwrap();
+            let chord = Chord::parse(keys).unwrap();
+            let switch = Chord::parse(&toggle.keys).unwrap();
+            for (display, expected) in [
+                (None, None),
+                (
+                    Some(&source),
+                    Some("move_active_window:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                ),
+                (Some(&hidden), None),
+                (Some(&viewer), None),
+                (
+                    Some(&replacement),
+                    Some("move_active_window:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                ),
+                (None, None),
+            ] {
+                let router = oink_routing::Hotkeys::new(bindings(&list, display));
+                assert_eq!(router.matching(chord.key, chord.mods), expected);
+                assert_eq!(router.matching(switch.key, switch.mods).is_some(), display.is_some());
+            }
+            assert!(bindings(&[hk(action, keys, false)], Some(&source)).is_empty());
+            let occupied = hk(HotkeyAction::ToggleDisplayDesktop, keys, false);
+            assert_eq!(
+                validate_edits(&[occupied.clone(), custom], &[occupied]).unwrap_err(),
+                "hotkey_conflict:toggle_display_desktop"
+            );
+        }
+        let reserved = hk(action, &oink_routing::KEYBOARD_RELEASE_KEYS, true);
+        assert_eq!(
+            validate_edits(std::slice::from_ref(&reserved), &[]).unwrap_err(),
+            "hotkey_conflict:keyboard_release"
+        );
+        assert!(bindings(&[reserved], Some(&source)).is_empty());
     }
 
     #[test]
@@ -834,6 +928,7 @@ mod tests {
                         h.action,
                         HotkeyAction::ToggleMicrophoneMute
                             | HotkeyAction::ToggleDisplayDesktop
+                            | HotkeyAction::MoveActiveWindow
                             | HotkeyAction::OpenWindow
                             | HotkeyAction::MovePointerNext
                     )

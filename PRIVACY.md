@@ -10,6 +10,10 @@ Screen Recording access on macOS is optional. The display feature captures the n
 
 Pairing alone does not let a PC start a display. You can grant that device continuing permission to request one from the Mac device menu, and revoke it there. During an active session, either endpoint can minimize or restore the viewer and change its resolution. These controls cannot start a new session or select a physical Mac screen. Windows stores the resolution preference locally per Mac. When both endpoints support these controls, minimizing pauses new video encoding but the Mac still captures the virtual desktop and can resume sending it. **Minimizing is not a privacy boundary.** To stop sharing the display, close the viewer, stop the display, pause sharing, or quit Oink-H.
 
+With 0.9, a visible session can exchange bounded performance readings (frame rates, encoding and presentation timing, video bitrate and pressure) over its paired connection. These readings do not carry window IDs, titles, paths or keystrokes. The performance panel only reads the current session. The Mac stores the last confirmed display mode locally per pairing.
+
+Only the person at the Mac can move a foreground window with the local button, menu or shortcut. For Mac-initiated sessions, Oink-H keeps a small local history of window numbers, process identities and positions, not titles or documents. A later local start to the same paired device may move eligible open windows back onto the shared display automatically. To prevent this, move those windows back to the Mac before stopping. A Windows-initiated request does not read or replace that history.
+
 ## Original Oink reporting and services notice
 
 Crash and performance reporting is **off by default**. If you opt in, Oink sends

@@ -2,13 +2,13 @@
 import type { ReactNode } from 'react';
 import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { ViewerApp } from './ViewerApp';
+import { ViewerApp, ViewerPreview } from './ViewerApp';
 import type { NativeStatus, WindowSession } from './types';
 import type { ResolutionRequest } from './api';
 
 const native = vi.hoisted(() => ({
   attach: vi.fn(), answer: vi.fn(), bounds: vi.fn(), stop: vi.fn(), fullscreen: vi.fn(), stats: vi.fn(),
-  ready: vi.fn(), close: vi.fn(), unlisten: vi.fn(), minimize: vi.fn(),
+  ready: vi.fn(), close: vi.fn(), unlisten: vi.fn(), minimize: vi.fn(), performance: vi.fn(),
   session: null as null | ((event: { payload: WindowSession }) => void),
   picture: null as null | ((event: { payload: NativeStatus }) => void),
   toolbar: null as null | ((event: { payload: boolean }) => void),
@@ -77,6 +77,7 @@ beforeEach(() => {
   native.fullscreen.mockResolvedValue(undefined);
   native.minimize.mockResolvedValue(undefined);
   native.stats.mockResolvedValue(undefined);
+  native.performance.mockResolvedValue({ viewer: null, encoder: null, rtt_ms: null });
   vi.stubGlobal('RTCPeerConnection', Peer);
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
   vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
@@ -338,6 +339,95 @@ const waiting: NativeStatus = { sequence: 0, playing: false, presented_revision:
 
 const workspace = { visible: true, resolution: 'fixed_1200p' as const, docked_to: null };
 const request: ResolutionRequest = { session_id: session().id, generation: 7, epoch: 3, resolution: 'fixed_1800p' };
+
+it.each(['fixed_1800p', 'follow'] as const)('primes %s before the native answer without a transient default', async mode => {
+  const current = { ...session(), workspace: { ...workspace, enhanced: true }, state: 'ready' as const };
+  vi.stubGlobal('__OINK_VIEWER_PEER__', current.peer);
+  localStorage.setItem(`oink.viewer.resolution.${current.peer}`, mode);
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 1280, height: 720 } as DOMRect);
+  native.attach.mockResolvedValue({ session: current, language: 'en', native: waiting, control_epoch: 1 });
+  const view = await openViewer();
+  expect(native.attach).toHaveBeenCalledExactlyOnceWith(mode);
+  expect(native.bounds.mock.calls[0][0].transport).toBe(mode);
+  expect(view.getByRole('option', { name: '2880 × 1800 · HiDPI · ≤ 60 fps' })).toBeTruthy();
+  expect(view.getByRole('option', { name: '2560 × 1600 · HiDPI · 30 fps' })).toBeTruthy();
+  await publishSession({ ...current, workspace });
+  expect(view.getByRole('option', { name: '2880 × 1800 · HiDPI · 30 fps' })).toBeTruthy();
+  expect(view.queryByRole('button', { name: 'Display performance' })).toBeNull();
+});
+
+it('polls only the visible performance disclosure and keeps full-screen controls off the input surface', async () => {
+  const current = { ...session(), workspace: { ...workspace, enhanced: true }, state: 'ready' as const };
+  native.attach.mockResolvedValue({ session: current, language: 'en',
+    native: { sequence: 1, playing: true, presented_revision: 1, error: null }, control_epoch: 2 });
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    return { x: 0, y: 0, width: 1280, height: this.tagName === 'FOOTER' ? 96 : 720 } as DOMRect;
+  });
+  const view = await openViewer();
+  await act(async () => fireEvent.click(view.getByText('Full screen')));
+  expect(native.performance).not.toHaveBeenCalled();
+  act(() => native.toolbar?.({ payload: true }));
+  const label = { name: 'Display performance' };
+  await act(async () => fireEvent.click(view.getByRole('button', label)));
+  expect(native.performance).toHaveBeenCalledExactlyOnceWith();
+  expect(view.getByRole('region', label).textContent).toContain('—');
+  expect(native.bounds.mock.calls.at(-1)?.[0]).toMatchObject({ media_ready: false, overlay_height: 96 });
+  act(() => native.toolbar?.({ payload: false }));
+  expect(view.queryByRole('region', label)).toBeNull();
+  expect(native.bounds.mock.calls.at(-1)?.[0]).toMatchObject({ media_ready: true, overlay_height: 0 });
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(native.performance).toHaveBeenCalledOnce();
+});
+
+it('exercises the real disclosure in the enhanced viewer fixture without IPC', async () => {
+  const view = render(<ViewerPreview />);
+  const toggle = view.container.querySelector<HTMLButtonElement>('.display-monitor')!;
+  fireEvent.click(toggle);
+  expect(view.getByRole('region').textContent).toContain('58.9 fps');
+  fireEvent.change(view.getByRole('combobox'), { target: { value: 'fixed_1200p' } });
+  expect(view.getByRole('region').textContent).toContain('29.8 fps');
+  expect(native.performance).not.toHaveBeenCalled();
+  expect(native.attach).not.toHaveBeenCalled();
+});
+
+it('reports only actually presented page frames from the current visible geometry and control epoch', async () => {
+  const current = { ...session(), workspace: { ...workspace, enhanced: true }, state: 'ready' as const };
+  native.attach.mockResolvedValue({ session: current, language: 'en', control_epoch: 3 });
+  native.answer.mockResolvedValue(undefined);
+  let frame!: (now: number, metadata: VideoFrameCallbackMetadata) => void;
+  const present = (presentedFrames: number, rtpTimestamp: number) => act(() => {
+    frame(performance.now(), { presentedFrames, width: 800, height: 600, rtpTimestamp } as VideoFrameCallbackMetadata);
+  });
+  Object.defineProperty(HTMLVideoElement.prototype, 'requestVideoFrameCallback', {
+    configurable: true, value: (callback: typeof frame) => { frame = callback; return 1; },
+  });
+  Object.defineProperty(HTMLVideoElement.prototype, 'cancelVideoFrameCallback', { configurable: true, value: () => {} });
+  try {
+    const view = await openViewer();
+    fireEvent.playing(view.container.querySelector('video')!);
+    present(1, 12);
+    const resized = { ...current, geometry: { ...current.geometry, revision: 2, rtp_timestamp: 6000 } };
+    await publishSession(resized);
+    present(20, 5999);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(native.stats).not.toHaveBeenCalled();
+    present(21, 6000);
+    vi.advanceTimersByTime(1900);
+    present(100, 6400);
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(native.stats).toHaveBeenCalledExactlyOnceWith({
+      revision: 2, control_epoch: 3, presented_frames: 79, dropped_frames: 0,
+      window_ms: 2000, width: 800, height: 600,
+    });
+    await publishSession({ ...resized, workspace: { ...resized.workspace, visible: false } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    expect(native.stats).toHaveBeenCalledOnce();
+  } finally {
+    cleanup();
+    delete (HTMLVideoElement.prototype as Partial<HTMLVideoElement>).requestVideoFrameCallback;
+    delete (HTMLVideoElement.prototype as Partial<HTMLVideoElement>).cancelVideoFrameCallback;
+  }
+});
 
 it('waits for attachment, remembers only explicit choices per Mac and preserves them across minimize', async () => {
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 1280, height: 720 } as DOMRect);

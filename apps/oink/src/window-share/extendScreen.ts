@@ -1,8 +1,7 @@
 import type { Device } from '../devices/types';
 import { tr } from '../i18n';
 import type { DisplayAccess } from './api';
-import type { DisplaySessions } from '../arrange/extensions';
-import type { DisplayCommand, ViewerTransport } from './types';
+import type { DisplayCommand, ViewerTransport, WindowSession } from './types';
 
 export const fixedResolutions = {
   fixed_800p: { width: 1280, height: 800, scale: 1 },
@@ -12,13 +11,19 @@ export const fixedResolutions = {
   fixed_1800p: { width: 2880, height: 1800, scale: 2 },
 } as const satisfies Record<Exclude<ViewerTransport, 'follow'>, { width: number; height: number; scale: number }>;
 
-const fixedOptions = (Object.keys(fixedResolutions) as Array<keyof typeof fixedResolutions>).map(value => {
+type ResolutionOption = { value: ViewerTransport; label: string };
+const fixedOptions: ResolutionOption[] = [];
+const enhancedOptions: ResolutionOption[] = [];
+for (const value of Object.keys(fixedResolutions) as Array<keyof typeof fixedResolutions>) {
   const { width, height, scale } = fixedResolutions[value];
-  return { value, label: `${width} × ${height}${scale === 2 ? ' · HiDPI' : ''} · 30 fps` };
-});
+  const size = `${width} × ${height}${scale === 2 ? ' · HiDPI' : ''}`;
+  const standard = { value, label: `${size} · 30 fps` };
+  fixedOptions.push(standard);
+  enhancedOptions.push(value === 'fixed_1800p' ? { value, label: `${size} · ≤ 60 fps` } : standard);
+}
 
-export function resolutionOptions(): { value: ViewerTransport; label: string }[] {
-  return [...fixedOptions, { value: 'follow', label: `${tr('跟随窗口')} · ≤ 60 fps` }];
+export function resolutionOptions(enhanced = false): ResolutionOption[] {
+  return [...(enhanced ? enhancedOptions : fixedOptions), { value: 'follow', label: `${tr('跟随窗口')} · ≤ 60 fps` }];
 }
 
 export function dockHint() {
@@ -34,7 +39,10 @@ export interface DisplayControls {
   connecting?: string;
   needsRecording: boolean;
   paused: boolean;
-  live: DisplaySessions;
+  live: { localDeviceId?: string; sessions: readonly WindowSession[] };
+  preview?: boolean;
+  moving?: boolean;
+  moveActive(sessionId: string): void;
   start(id: string, separate?: boolean): void;
   control(sessionId: string, command: DisplayCommand): void;
   stop(id: string): void;
@@ -51,7 +59,7 @@ export function displayAction(device: Device, display?: DisplayControls) {
   const viewer = display.role === 'viewer';
   if (device.os !== (viewer ? 'mac' : 'win')) return null;
   if (display.active.has(id)) {
-    const session = display.live.sessions.find(s => s.peer === id && s.direction === display.role && s.state === 'ready');
+    const session = display.live.sessions.find(s => s.display && s.peer === id && s.direction === display.role && s.state === 'ready');
     const workspace = session?.workspace;
     const switchDesktop = session && workspace ? {
       label: workspace.visible ? tr('切回 Windows') : tr('返回扩展屏'),
@@ -59,11 +67,16 @@ export function displayAction(device: Device, display?: DisplayControls) {
     } : viewer && session ? { label: tr('返回扩展屏'), run: () => display.restore(id) } : undefined;
     const resolution = session && workspace ? {
       value: workspace.resolution,
+      enhanced: workspace.enhanced,
       change: (value: ViewerTransport) => display.control(session.id, { kind: 'resolution', resolution: value }),
+    } : undefined;
+    const move = !viewer && session?.source_display_key?.trim() && workspace?.visible && device.group === 'online' ? {
+      label: tr('移动前台窗口'), disabled: !!display.moving,
+      run: () => display.moveActive(session.id),
     } : undefined;
     return {
       label: tr('停止扩展屏'), disabled: false, stop: true, run: () => display.stop(id),
-      connecting: display.connecting === id, switchDesktop, resolution,
+      connecting: display.connecting === id, switchDesktop, resolution, session, move,
     };
   }
   if (device.group === 'offline' && device.offlineReason !== 'protocol_incompatible') return null;

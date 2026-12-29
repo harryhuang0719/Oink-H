@@ -512,13 +512,18 @@ static BOOL mode_matches(CGDisplayModeRef mode, uint32_t width, uint32_t height,
 
 // CoreGraphics refreshes display modes and bounds for this process through the
 // main run loop; configuration and mode queries therefore run there. Never
-// blocks forever: a busy main thread degrades to the 1x fallback.
+// blocks forever: an unresponsive main thread is not a mode rejection.
 static BOOL on_main(double seconds, dispatch_block_t block) {
     if ([NSThread isMainThread]) { block(); return YES; }
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{ block(); dispatch_semaphore_signal(done); });
     return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC))) == 0;
 }
+
+static BOOL display_dedicated(CGDirectDisplayID display);
+#define NOT_DEDICATED @"extended_display_not_dedicated: the extended display is mirrored or overlaps another screen; turn off mirroring for it in System Settings > Displays"
+
+typedef enum { ModeFailed = -1, ModeUnsupported = 0, ModeApplied = 1, ModePending } ModeResult;
 
 @interface OinkVirtualScreen : NSObject
 @property (strong) CGVirtualDisplay *display;
@@ -538,17 +543,17 @@ uint32_t oink_vdisplay_source_hz(uint32_t fps) {
 
 // Refresh this process's Quartz mode cache for a newly-created or resized
 // panel. Reassert only its current origin, never move it from its owner.
-static void publish_modes(CGDirectDisplayID display) {
+static BOOL publish_modes(CGDirectDisplayID display) {
     CGRect own = CGDisplayBounds(display);
-    if (!valid_rect(own)) return;
+    if (!valid_rect(own)) return NO;
     CGDisplayConfigRef config = NULL;
-    if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) return;
+    if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) return NO;
     if (CGConfigureDisplayOrigin(config, display, (int32_t)lround(own.origin.x),
                                  (int32_t)lround(own.origin.y)) != kCGErrorSuccess) {
         CGCancelDisplayConfiguration(config);
-        return;
+        return NO;
     }
-    CGCompleteDisplayConfiguration(config, kCGConfigureForSession);
+    return CGCompleteDisplayConfiguration(config, kCGConfigureForSession) == kCGErrorSuccess;
 }
 
 @implementation OinkVirtualScreen
@@ -587,7 +592,7 @@ static void publish_modes(CGDirectDisplayID display) {
     return settings;
 }
 // Main thread only. Select by both logical and backing dimensions.
-- (BOOL)selectWidth:(uint32_t)width height:(uint32_t)height density:(uint32_t)density hz:(uint32_t)hz {
+- (ModeResult)selectWidth:(uint32_t)width height:(uint32_t)height density:(uint32_t)density hz:(uint32_t)hz {
     NSDictionary *options = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
     CFArrayRef all = CGDisplayCopyAllDisplayModes(self.displayID, (__bridge CFDictionaryRef)options);
     CGDisplayModeRef pick = NULL;
@@ -597,16 +602,21 @@ static void publish_modes(CGDirectDisplayID display) {
             pick = mode; break;
         }
     }
-    BOOL ok = NO;
+    ModeResult result = ModeFailed;
     if (pick) {
         CGDisplayConfigRef config = NULL;
         if (CGBeginDisplayConfiguration(&config) == kCGErrorSuccess) {
-            CGConfigureDisplayWithDisplayMode(config, self.displayID, pick, NULL);
-            ok = CGCompleteDisplayConfiguration(config, kCGConfigureForSession) == kCGErrorSuccess;
+            if (CGConfigureDisplayWithDisplayMode(config, self.displayID, pick, NULL) != kCGErrorSuccess) {
+                CGCancelDisplayConfiguration(config);
+            } else if (CGCompleteDisplayConfiguration(config, kCGConfigureForSession) == kCGErrorSuccess) {
+                result = ModeApplied;
+            }
         }
+    } else if (all && CFArrayGetCount(all) > 0) {
+        result = ModeUnsupported;
     }
     if (all) CFRelease(all);
-    return ok;
+    return result;
 }
 - (BOOL)matchesWidth:(uint32_t)width height:(uint32_t)height density:(uint32_t)density hz:(uint32_t)hz {
     CGRect bounds = CGDisplayBounds(self.displayID);
@@ -618,36 +628,60 @@ static void publish_modes(CGDirectDisplayID display) {
 }
 // Even a single 1x mode can produce several scaled system modes. A 2560x1384
 // request, for instance, can default to 1280x692 until explicitly selected.
-- (BOOL)setWidth:(uint32_t)width height:(uint32_t)height density:(uint32_t)density hz:(uint32_t)hz {
+- (ModeResult)setWidth:(uint32_t)width height:(uint32_t)height density:(uint32_t)density hz:(uint32_t)hz error:(char **)error {
     CGVirtualDisplaySettings *settings = [self settingsWidth:width height:height hiDPI:density == 2 hz:hz];
-    if (!settings || ![self.display applySettings:settings]) return NO;
+    if (!settings) {
+        set_error(error, @"the extended display settings could not be created");
+        return ModeFailed;
+    }
+    if (![self.display applySettings:settings]) return ModeUnsupported;
     int attempts = hz == OinkFallbackPanelHz ? 30 : 10;
     for (int attempt = 0; attempt < attempts; attempt++) {
         [NSThread sleepForTimeInterval:0.1];
-        __block BOOL selected = NO;
+        __block BOOL dedicated = NO;
+        __block ModeResult result = ModeFailed;
         if (!on_main(2.0, ^{
-            publish_modes(self.displayID);
-            selected = [self matchesWidth:width height:height density:density hz:hz];
-            if (!selected && [self selectWidth:width height:height density:density hz:hz])
-                selected = [self matchesWidth:width height:height density:density hz:hz];
-        })) return NO;
-        if (selected) {
+            if (!self.display) return;
+            dedicated = display_dedicated(self.displayID);
+            if (!dedicated) return;
+            if ([self matchesWidth:width height:height density:density hz:hz]) {
+                result = ModeApplied;
+                return;
+            }
+            if (!publish_modes(self.displayID)) return;
+            dedicated = display_dedicated(self.displayID);
+            if (!dedicated) return;
+            if ([self matchesWidth:width height:height density:density hz:hz]) {
+                result = ModeApplied;
+                return;
+            }
+            result = [self selectWidth:width height:height density:density hz:hz];
+            if (result == ModeApplied) {
+                dedicated = display_dedicated(self.displayID);
+                if (![self matchesWidth:width height:height density:density hz:hz]) result = ModePending;
+            }
+        })) {
+            set_error(error, @"extended_display_busy: the Mac did not respond while configuring the extended display");
+            return ModeFailed;
+        }
+        // A newly allocated display may not have appeared in Quartz yet.
+        // Unknown, mirrored and stale never qualify for a fallback.
+        if (dedicated && result == ModeApplied) {
             self.refreshRate = hz;
-            return YES;
+            [self keepAwake];
+            return ModeApplied;
+        }
+        if (dedicated && result == ModeFailed) {
+            set_error(error, @"extended_display_busy: the Mac could not configure the extended display");
+            return ModeFailed;
+        }
+        if (attempt + 1 == attempts) {
+            if (!dedicated) set_error(error, NOT_DEDICATED);
+            else if (result == ModeUnsupported) return ModeUnsupported;
+            else set_error(error, @"extended_display_busy: the Mac did not confirm the extended display mode");
         }
     }
-    return NO;
-}
-- (uint32_t)applyWidth:(uint32_t)width height:(uint32_t)height density:(uint32_t)density hz:(uint32_t)hz error:(char **)error {
-    if (density == 2 && !oink_video_valid_pixels(width * 2, height * 2)) density = 1;
-    uint32_t sourceHz = oink_vdisplay_source_hz(hz);
-    if (sourceHz != hz && [self setWidth:width height:height density:density hz:sourceHz]) return density;
-    // Keep HiDPI at 60 Hz in preference to falling back to a 1x desktop.
-    if (hz != OinkFallbackPanelHz && [self setWidth:width height:height density:density hz:hz]) return density;
-    if (density == 2 && [self setWidth:width height:height density:2 hz:OinkFallbackPanelHz]) return 2;
-    if ([self setWidth:width height:height density:1 hz:OinkFallbackPanelHz]) return 1;
-    set_error(error, @"virtual display did not reach its resolution");
-    return 0;
+    return ModeFailed;
 }
 @end
 
@@ -674,7 +708,7 @@ static ScreenStatus virtual_display_status(void) {
     BOOL done = on_main(2.0, ^{
         CGDirectDisplayID ids[32];
         uint32_t n = 0;
-        if (CGGetOnlineDisplayList(32, ids, &n) != kCGErrorSuccess) return;
+        if (CGGetOnlineDisplayList(32, ids, &n) != kCGErrorSuccess || n == 32) return;
         ScreenStatus found = ScreenFree;
         for (uint32_t i = 0; i < n; i++) {
             if (!extension_display(ids[i])) continue;
@@ -693,8 +727,9 @@ static BOOL valid_points(uint32_t width, uint32_t height) {
     return width >= OinkMinPoints[0] && height >= OinkMinPoints[1] && oink_video_valid_pixels(width, height);
 }
 
-// macOS picks the initial position. Subsequent changes use a separate Quartz writer.
-void *oink_vdisplay_create(uint32_t serial, uint32_t width, uint32_t height, uint32_t *displayID, char **error) {
+// Allocate only. The owner immediately applies the requested initial settings
+// to this same handle before exposing its ID. macOS picks the initial position.
+void *oink_vdisplay_alloc(uint32_t serial, uint32_t width, uint32_t height, uint32_t *displayID, char **error) {
     @autoreleasepool {
         if ([NSThread isMainThread]) { set_error(error, @"virtual displays must be created outside the main thread"); return NULL; }
         Class descriptorClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
@@ -704,7 +739,7 @@ void *oink_vdisplay_create(uint32_t serial, uint32_t width, uint32_t height, uin
             set_error(error, @"virtual_display_unavailable: this macOS version does not support extended displays");
             return NULL;
         }
-        if (!valid_points(width, height) || !displayID) {
+        if (!serial || !valid_points(width, height) || !displayID) {
             set_error(error, @"invalid virtual display request"); return NULL;
         }
         ScreenStatus status = virtual_display_status();
@@ -734,42 +769,37 @@ void *oink_vdisplay_create(uint32_t serial, uint32_t width, uint32_t height, uin
         OinkVirtualScreen *screen = [OinkVirtualScreen new];
         screen.display = display;
         screen.displayID = display.displayID;
-        if (![screen applyWidth:width height:height density:1 hz:OinkDefaultFps error:error]) {
-            screen.display = nil;
-            return NULL;
-        }
-        [screen keepAwake];
         *displayID = screen.displayID;
         return (__bridge_retained void *)screen;
     }
 }
 
-uint32_t oink_vdisplay_resize(void *handle, uint32_t width, uint32_t height, uint32_t density, uint32_t hz, char **error) {
+int32_t oink_vdisplay_set_mode(void *handle, uint32_t width, uint32_t height, uint32_t density, uint32_t hz, char **error) {
     @autoreleasepool {
         OinkVirtualScreen *screen = (__bridge OinkVirtualScreen *)handle;
-        if (!screen || !valid_points(width, height) || (density != 1 && density != 2) || !valid_fps(hz)) {
-            set_error(error, @"invalid virtual display mode"); return 0;
+        if (!screen || !valid_points(width, height) || (density != 1 && density != 2) || !valid_fps(hz)
+            || !oink_video_valid_pixels(width * density, height * density)) {
+            set_error(error, @"invalid virtual display mode"); return ModeFailed;
         }
-        __block BOOL matches = NO;
-        uint32_t sourceHz = oink_vdisplay_source_hz(hz);
-        if (screen.refreshRate == sourceHz
-            && on_main(2.0, ^{ matches = [screen matchesWidth:width height:height density:density hz:sourceHz]; }) && matches)
-            return density;
-        return [screen applyWidth:width height:height density:density hz:hz error:error];
+        if (screen.refreshRate) {
+            __block BOOL dedicated = NO, matches = NO;
+            if (!on_main(2.0, ^{
+                dedicated = display_dedicated(screen.displayID);
+                matches = dedicated && [screen matchesWidth:width height:height density:density hz:hz];
+            }) || !dedicated) {
+                set_error(error, NOT_DEDICATED);
+                return ModeFailed;
+            }
+            if (matches) return ModeApplied;
+        }
+        return [screen setWidth:width height:height density:density hz:hz error:error];
     }
-}
-
-uint32_t oink_vdisplay_refresh_rate(void *handle) {
-    OinkVirtualScreen *screen = (__bridge OinkVirtualScreen *)handle;
-    return screen ? screen.refreshRate : 0;
 }
 
 bool oink_vdisplay_keeps_awake(void *handle) {
     OinkVirtualScreen *screen = (__bridge OinkVirtualScreen *)handle;
     return screen && screen.awake != kIOPMNullAssertionID;
 }
-
-static BOOL display_dedicated(CGDirectDisplayID display);
 
 OinkRect oink_vdisplay_bounds(uint32_t displayID) {
     __block OinkRect result = { 0, 0, 0, 0 };
@@ -784,19 +814,21 @@ OinkRect oink_vdisplay_bounds(uint32_t displayID) {
 // The owner has verified the mode. The host's Quartz cache can still hold
 // the previous bounds AND mode, even after a successful resize. Re-publish
 // once on this transition only, never while merely reading the arrangement.
-bool oink_vdisplay_host_mode(uint32_t displayID, uint32_t width, uint32_t height, bool refresh) {
-    __block BOOL ready = NO;
-    return on_main(2.0, ^{
+// -1: not observed; 0: standard panel mode but Quartz reports an unknown
+// clock. Only a positive result establishes the requested refresh rate.
+int32_t oink_vdisplay_host_mode(uint32_t displayID, uint32_t width, uint32_t height, uint32_t density, uint32_t hz, bool refresh) {
+    __block int32_t observed = -1;
+    BOOL done = on_main(2.0, ^{
+        if (!display_dedicated(displayID)) return;
         CGRect b = CGDisplayBounds(displayID);
         CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
-        ready = b.size.width == width && b.size.height == height && mode
-            && CGDisplayModeGetWidth(mode) == width && CGDisplayModeGetHeight(mode) == height;
+        if (b.size.width == width && b.size.height == height && mode_matches(mode, width, height, density, hz))
+            observed = (int32_t)lround(CGDisplayModeGetRefreshRate(mode));
         if (mode) CGDisplayModeRelease(mode);
-        if (!ready && refresh && display_dedicated(displayID)) publish_modes(displayID);
-    }) && ready;
+        if (observed < 0 && refresh) publish_modes(displayID);
+    });
+    return done ? observed : -1;
 }
-
-#define NOT_DEDICATED @"extended_display_not_dedicated: the extended display is mirrored or overlaps another screen; turn off mirroring for it in System Settings > Displays"
 
 // The extended display's rectangle shares no area with any other screen's;
 // a mirror has the same rectangle as the screen it mirrors.
@@ -1058,6 +1090,8 @@ void oink_vdisplay_destroy(void *handle) {
         screen.display = nil;
     }
 }
+
+#include "window_tools.inc"
 
 // ───────────── Display capture and encoding ─────────────
 

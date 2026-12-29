@@ -8,7 +8,7 @@ use super::{
 use crate::config_module::DisplayDock;
 use oink_foundation::{
     DeviceId, Point,
-    window_share::{DEFAULT_VIDEO_FPS, DisplayMode, WindowRect},
+    window_share::{DisplayMode, WindowRect},
 };
 use oink_video::capture::VirtualDisplay;
 
@@ -76,15 +76,25 @@ fn verify_identity(expected: &str, current: Option<String>, dedicated: impl FnOn
     Ok(())
 }
 
+// A placement callback can race another display change after the owner
+// confirmed its mode. Never pair a previous rectangle with the new pixels.
+fn verify_bounds(bounds: WindowRect, mode: DisplayMode) -> Result<(), String> {
+    if !bounds.valid() || bounds.width != f64::from(mode.points.0) || bounds.height != f64::from(mode.points.1) {
+        return Err("extended_display_busy: the extended display changed while being positioned".into());
+    }
+    Ok(())
+}
+
 impl ExtendedScreen {
-    /// Creates an empty display at `points` and returns it with its global
-    /// rectangle. Nothing is left behind on failure.
+    /// Create at the selected mode, returning the placed rectangle and the
+    /// usable panel clock. The sender still caps its cadence at `hz`.
     pub(crate) fn open(
         node: &Node,
         peer: DeviceId,
-        points: (u32, u32),
+        mode: DisplayMode,
+        hz: u32,
         dock: bool,
-    ) -> Result<(Self, WindowRect), String> {
+    ) -> Result<(Self, WindowRect, u32), String> {
         // Keep the default Quartz origin out of the shared layout until
         // the dedicated display has a collision-free position.
         let _observation = lock(&node.inner.profiles.native.observation_gate);
@@ -93,7 +103,9 @@ impl ExtendedScreen {
             .display_backend
             .as_ref()
             .and_then(|backend| backend.native_configuration().ok());
-        let display = VirtualDisplay::create(display_serial(peer), points).map_err(|e| e.to_string())?;
+        let (display, actual_hz) =
+            VirtualDisplay::create_with_refresh(display_serial(peer), mode.points, mode.density, hz)
+                .map_err(|e| e.to_string())?;
         let mut screen = Self {
             placement: Placement::default(),
             dock: None,
@@ -103,14 +115,7 @@ impl ExtendedScreen {
             )
             .ok_or(IDENTITY_LOST)?,
             display,
-            requested: (
-                DisplayMode {
-                    points,
-                    pixels: points,
-                    density: 1,
-                },
-                DEFAULT_VIDEO_FPS,
-            ),
+            requested: (mode, hz),
         };
         if dock
             && let Some(desktop) = desktop.as_ref()
@@ -118,13 +123,15 @@ impl ExtendedScreen {
             && let Some(receipt) = DisplayDock::candidate(node, peer, &screen.key)
             && let Some(bounds) = screen.align(node, desktop, &receipt)?
         {
+            verify_bounds(bounds, mode)?;
             // Register last, while the observer is still excluded. No failure
             // path may drop an armed receipt under this same gate.
             screen.dock = Some(Dock::register(node, receipt)?);
-            return Ok((screen, bounds));
+            return Ok((screen, bounds, actual_hz));
         }
         let bounds = screen.place(node, desktop.as_ref(), None)?;
-        Ok((screen, bounds))
+        verify_bounds(bounds, mode)?;
+        Ok((screen, bounds, actual_hz))
     }
 
     fn bounds(&self) -> Result<WindowRect, String> {
@@ -222,6 +229,7 @@ impl ExtendedScreen {
         } else {
             self.place(node, desktop.as_ref(), Some(before))?
         };
+        verify_bounds(rect, mode)?;
         self.requested = (mode, hz);
         Ok((rect, actual))
     }
@@ -271,6 +279,35 @@ mod tests {
             verify_identity("current", Some("current".into()), || false),
             Err(NOT_DEDICATED.into())
         );
+    }
+
+    #[test]
+    fn placement_requires_current_points_not_the_backing_or_previous_rectangle() {
+        let mode = DisplayMode {
+            points: (1440, 900),
+            density: 2,
+            pixels: (2880, 1800),
+        };
+        let placed = WindowRect {
+            x: -1440.,
+            y: 0.,
+            width: 1440.,
+            height: 900.,
+        };
+        assert!(verify_bounds(placed, mode).is_ok());
+        for (width, height) in [(1920., 1200.), (2880., 1800.), (1440., 833.)] {
+            assert!(
+                verify_bounds(
+                    WindowRect {
+                        width,
+                        height,
+                        ..placed
+                    },
+                    mode
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

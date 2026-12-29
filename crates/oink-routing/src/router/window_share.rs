@@ -923,6 +923,29 @@ impl Router {
         self.route_window_event(origin, event)
     }
 
+    fn conflicting_window_press(&self) -> bool {
+        // A returned physical press is routed to Windows, not Local. It
+        // remains eligible for W0's matching DOWN, drag and final UP. A
+        // different local/I0 press must never be dragged by the viewer.
+        self.buttons
+            .values()
+            .any(|target| matches!(target, Target::Local | Target::LocalInjected))
+            || (!self.button_refs.is_empty()
+                && self.button_refs.values().sum::<u32>() as usize
+                    > self.window_share.terminal.as_ref().map_or(0, |t| t.buttons.len()))
+    }
+
+    pub(super) fn return_terminal_pointer(&mut self, from: DeviceId) {
+        if self.window_share.terminal.as_ref().is_some_and(|t| t.peer == from) {
+            // I0 FocusEnter and W0 Release are ordered on different streams.
+            // Retire this admission before RestoreLocal, balancing native UPs
+            // at the old target. Late packets cannot reopen it; a new ordered
+            // source admission after Release retains the sequence tombstone.
+            self.release_window_terminal_input();
+            self.window_share.terminal = None;
+        }
+    }
+
     /// Authenticated, source-window-approved input. No focus negotiation or forwarding.
     pub fn window_share_input(&mut self, input: WindowInput) {
         if !input.valid()
@@ -952,6 +975,15 @@ impl Router {
             return;
         }
         let origin = input.origin.device_id;
+        if matches!(
+            input.event,
+            WindowInputEvent::Pointer { .. } | WindowInputEvent::Button { pressed: true, .. }
+        ) && self.conflicting_window_press()
+        {
+            self.release_window_terminal_input();
+            return;
+        }
+        let terminal = self.window_share.terminal.as_mut().unwrap();
         match input.event {
             WindowInputEvent::Pointer { u, v } => {
                 let r = terminal.geometry.rect;
@@ -960,7 +992,10 @@ impl Router {
                     r.y + (v * r.height).min((r.height - 0.01).max(0.0)),
                 );
                 terminal.position = Some(p);
-                self.record_dock_pointer(p);
+                if !self.record_dock_pointer(p, r) {
+                    self.release_window_terminal_input();
+                    return;
+                }
                 self.out.push(Output::Inject(InjectEvent::MoveTo { pos: p }));
             }
             WindowInputEvent::Key { code, pressed } => {
@@ -990,10 +1025,20 @@ impl Router {
                     let Some(pos) = terminal.position else {
                         return;
                     };
-                    if !terminal.buttons.insert((origin, button)) {
+                    if terminal.buttons.contains(&(origin, button)) {
                         return;
                     }
-                    self.record_dock_pointer(pos);
+                    let rect = terminal.geometry.rect;
+                    if !self.record_dock_pointer(pos, rect) {
+                        self.release_window_terminal_input();
+                        return;
+                    }
+                    self.window_share
+                        .terminal
+                        .as_mut()
+                        .unwrap()
+                        .buttons
+                        .insert((origin, button));
                     self.out.push(Output::Inject(InjectEvent::MoveTo { pos }));
                     let refs = self.button_refs.entry(button).or_default();
                     *refs += 1;

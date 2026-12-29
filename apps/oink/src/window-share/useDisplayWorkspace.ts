@@ -79,6 +79,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   const [grants, setGrants] = useState<DisplayAccess[]>([]);
   const [pending, setPending] = useState<string | null>(null);
   const [saving, setSaving] = useState<string | null>(null);
+  const [moving, setMoving] = useState(false);
   const revision = useRef(0);
   const saveInFlight = useRef(false);
   const starting = useRef(false);
@@ -218,6 +219,22 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     void windowShare.control(sessionId, command).catch(error =>
       toast.danger({ title: tr('操作失败'), description: describe(error) }));
   };
+  const moveActive = (sessionId: string) => {
+    const session = live.get(sessionId);
+    if (!enabled || moving || role !== 'source' || session?.direction !== 'source'
+        || !session.display || !session.source_display_key?.trim() || session.state !== 'ready' || !session.workspace?.visible) return;
+    setMoving(true);
+    void windowShare.moveActive(sessionId).then(result => {
+      toast.success({
+        title: result === 'sent' ? tr('窗口已移到扩展屏') : tr('窗口已移回 Mac'),
+        description: result === 'sent' ? tr('下次从这台 Mac 开启扩展屏时，只恢复仍打开且位置未变的窗口。') : undefined,
+      });
+    }).catch(error => {
+      const title = tr('无法移动窗口');
+      const description = describe(error);
+      toast.danger({ title, description: description === title ? undefined : description });
+    }).finally(() => setMoving(false));
+  };
   const stop = (id: string) => {
     void Promise.all(sessions.filter(s => s.peer === id).map(s => windowShare.stop(s.id)))
       .catch(error => toast.danger({ title: tr('无法停止扩展屏'), description: describe(error) }));
@@ -230,5 +247,5 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   const active = useMemo(() => new Set(sessions.map(s => s.peer)), [sessions]);
   const connecting = sessions.find(s => s.state === 'connecting')?.peer;
   return { role, status, active, start, stop, restore, control, grants, saving, setAccess, pending, needsRecording, paused, connecting,
-    live: { localDeviceId, sessions } } as const;
+    moveActive, moving, live: { localDeviceId, sessions } } as const;
 }

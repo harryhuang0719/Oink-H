@@ -76,6 +76,8 @@ pub struct Settings {
     /// Local-only consent for a paired display to request this desktop.
     /// Scope is the digest of this group and the two signed membership records.
     pub(crate) display_request_scopes: Vec<String>,
+    /// Source-local preferences only, scoped to the same membership lifetimes as grants.
+    pub(crate) display_startup_modes: std::collections::BTreeMap<String, crate::window_share::StartupMode>,
     pub received_files_cleanup: crate::api::ReceivedFilesCleanup,
     pub log_level: LogLevel,
     pub log_max_mb: LogMaxMb,
@@ -132,6 +134,7 @@ impl Default for Settings {
             clipboard: Some(crate::clip::default_settings()),
             file_provider_placeholder_pool: true,
             display_request_scopes: Vec::new(),
+            display_startup_modes: Default::default(),
             received_files_cleanup: Default::default(),
             log_level: LogLevel::Info,
             log_max_mb: LogMaxMb::default(),
@@ -310,7 +313,7 @@ impl AgentConfig {
         }
         Ok(config)
     }
-    /// Remove obsolete grants on unpair and after interrupted roster changes.
+    /// Remove obsolete display grants and mode preferences on membership changes.
     /// Failure to save cannot extend a grant: every use also checks its live scope.
     pub(crate) fn prune_display_access(
         &mut self,
@@ -318,7 +321,8 @@ impl AgentConfig {
         roster: &oink_network::roster::Roster,
     ) {
         let saved = &mut self.settings.display_request_scopes;
-        let before = saved.len();
+        let modes = &mut self.settings.display_startup_modes;
+        let before = saved.len() + modes.len();
         if before == 0 {
             return;
         }
@@ -334,15 +338,17 @@ impl AgentConfig {
                     )
                 })
                 .collect::<Vec<_>>();
+            modes.retain(|key, _| current.contains(key));
             current.retain(|key| saved.contains(key));
             *saved = current;
         } else {
             saved.clear();
+            modes.clear();
         }
-        if saved.len() != before
+        if saved.len() + modes.len() != before
             && let Err(error) = self.save()
         {
-            tracing::warn!(%error, "could not remove expired display grants from local settings");
+            tracing::warn!(%error, "could not remove expired display memberships from local settings");
         }
     }
 
@@ -1294,6 +1300,7 @@ mod tests {
                         | crate::api::HotkeyAction::OpenWindow
                         | crate::api::HotkeyAction::MovePointerNext
                         | crate::api::HotkeyAction::ToggleDisplayDesktop
+                        | crate::api::HotkeyAction::MoveActiveWindow
                 )
         }));
         assert!(s.show_status_icon);

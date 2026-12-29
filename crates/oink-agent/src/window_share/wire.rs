@@ -45,6 +45,15 @@ pub(crate) enum Action {
         id: String,
         viewer_display: String,
     },
+    /// Optional observations only. No window handles, timestamps or input commands.
+    Encoder {
+        id: String,
+        sample: EncoderSample,
+    },
+    Playback {
+        id: String,
+        sample: ViewerSample,
+    },
     /// Viewer → source: the picture area the extended display should match.
     ViewerSize {
         id: String,
@@ -67,11 +76,16 @@ impl Action {
             | Self::Geometry { id, .. }
             | Self::Control { id, .. }
             | Self::ViewerState { id, .. }
+            | Self::Encoder { id, .. }
+            | Self::Playback { id, .. }
             | Self::Dock { id, .. }
             | Self::ViewerSize { id, .. }
             | Self::Close { id, .. } => id,
             Self::Input { input } => &input.session_id,
         }
+    }
+    pub(crate) fn measurement(&self) -> bool {
+        matches!(self, Self::Encoder { .. } | Self::Playback { .. })
     }
     pub(crate) fn valid(&self) -> bool {
         valid_session_id(self.id())
@@ -89,6 +103,8 @@ impl Action {
                     source_display_key,
                     ..
                 } => geometry.valid() && source_display_key.as_deref().is_none_or(valid_source_display_key),
+                Self::Encoder { sample, .. } => sample.valid(),
+                Self::Playback { sample, .. } => sample.valid(),
                 Self::ViewerSize { size, .. } => size.valid(),
                 Self::Input { input } => input.valid(),
                 Self::Close { reason, .. } => reason.as_ref().is_none_or(|r| r.len() <= 1024),
@@ -122,6 +138,71 @@ pub(crate) fn decode(message: Message) -> v1::Result<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_measurements_are_bounded_and_never_grant_window_control() {
+        let id = "8".repeat(32);
+        let playback = ViewerSample {
+            revision: 3,
+            presented_fps_x10: 596,
+            decode_us: Some(4770),
+            ..Default::default()
+        };
+        let encoder = EncoderSample {
+            revision: 3,
+            sent_fps_x10: 600,
+            target_fps: 60,
+            encode_us: None,
+            reason: DisplayPace::Network,
+            ..Default::default()
+        };
+        for action in [
+            Action::Encoder {
+                id: id.clone(),
+                sample: encoder,
+            },
+            Action::Playback {
+                id: id.clone(),
+                sample: playback,
+            },
+        ] {
+            assert_eq!(decode(encode(&action).unwrap()).unwrap(), action);
+            let mut obj = serde_json::to_value(action).unwrap();
+            obj["sample"]["window_id"] = 4.into();
+            assert!(serde_json::from_value::<Action>(obj).is_err());
+        }
+        assert!(
+            encode(&Action::Playback {
+                id: id.clone(),
+                sample: ViewerSample {
+                    revision: 0,
+                    ..playback
+                }
+            })
+            .is_err()
+        );
+        assert!(
+            encode(&Action::Encoder {
+                id: id.clone(),
+                sample: EncoderSample {
+                    target_fps: 9999,
+                    ..encoder
+                }
+            })
+            .is_err()
+        );
+        assert!(
+            encode(&Action::Playback {
+                id: id.clone(),
+                sample: ViewerSample {
+                    present_us: Some(u32::MAX),
+                    ..playback
+                }
+            })
+            .is_err()
+        );
+        assert!(serde_json::from_value::<Action>(serde_json::json!({"kind":"window_move_active","id":id})).is_err());
+    }
+
     #[test]
     fn workspace_messages_are_bounded_and_cannot_carry_an_untyped_command() {
         let id = "a".repeat(32);

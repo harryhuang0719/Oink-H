@@ -8,7 +8,8 @@ import { revealWhenReady } from '../window/ready';
 import { viewer, type ResolutionRequest } from './api';
 import { shareErrorText } from './errors';
 import { fixedResolutions, resolutionOptions } from './extendScreen';
-import { PRESENTED_WINDOW_MS, presentedSampler } from './presented';
+import { DisplayMonitor } from './DisplayMonitor';
+import { PLAYBACK_WINDOW_MS, PRESENTED_WINDOW_MS, presentedSampler } from './presented';
 import { receiveWindow } from './receiver';
 import {
   frameMatchesGeometry, newerNativeStatus, pictureRect,
@@ -31,15 +32,11 @@ function retainInitialOffer(previous: WindowSession | null, next: WindowSession)
 type Choice = { value: ViewerTransport; epoch: number };
 const preferenceKey = (peer: string) => `oink.viewer.resolution.${peer}`;
 
-function choiceFor(session: WindowSession, epoch: number): Choice {
-  if (session.display) {
-    try {
-      const saved = localStorage.getItem(preferenceKey(session.peer));
-      const option = resolutionOptions().find(option => option.value === saved);
-      if (option) return { value: option.value, epoch };
-    } catch { /* A WebView may block persistent storage. */ }
-  }
-  return { value: 'fixed_1200p', epoch };
+function savedResolution(peer: string): ViewerTransport | undefined {
+  try {
+    const saved = localStorage.getItem(preferenceKey(peer));
+    return resolutionOptions().find(option => option.value === saved)?.value;
+  } catch { return undefined; } // A WebView may block persistent storage.
 }
 
 function remember(peer: string, value: ViewerTransport) {
@@ -113,7 +110,10 @@ export function ViewerApp() {
     let pendingSession: WindowSession | null = null;
     const pending: { request?: ResolutionRequest } = {};
     let epoch = 0;
-    const generation = (window as Window & { __OINK_WINDOW_GENERATION__?: number }).__OINK_WINDOW_GENERATION__;
+    const { __OINK_WINDOW_GENERATION__: generation, __OINK_VIEWER_PEER__: peer } = window as Window & {
+      __OINK_WINDOW_GENERATION__?: number;
+      __OINK_VIEWER_PEER__?: string;
+    };
     const stopReveal = revealWhenReady(() => { void shell.ready(); });
     document.documentElement.dataset.view = 'viewer';
     const applyRequest = (request: ResolutionRequest, fromAttach = false) => {
@@ -155,7 +155,10 @@ export function ViewerApp() {
         }),
       ]);
       if (stopped) return;
-      const attached = await viewer.attach();
+      // Native playback can answer the offer before attach resolves. Hand it
+      // this viewer's stored choice now, never a temporary 1200p selection.
+      const initialResolution = peer ? savedResolution(peer) : undefined;
+      const attached = await viewer.attach(initialResolution);
       if (stopped) return;
       setLanguage(attached.language);
       const snapshot = attached.native;
@@ -169,7 +172,9 @@ export function ViewerApp() {
       epoch = attached.control_epoch ?? 0;
       if (pending.request && applyRequest(pending.request)) return;
       if (initial && applyRequest(initial, true)) return;
-      setChoice(choiceFor(current, epoch));
+      const saved = current.display ? (current.peer === peer ? initialResolution : savedResolution(current.peer)) : undefined;
+      const fallback = current.workspace?.enhanced ? current.workspace.resolution : 'fixed_1200p';
+      setChoice({ value: saved ?? fallback, epoch });
     })().catch(() => { if (!stopped) setError(tr('无法打开共享窗口')); });
     return () => { stopped = true; stopReveal(); listeners.forEach(off => off()); };
   }, [setControls]);
@@ -192,39 +197,46 @@ export function ViewerApp() {
   useEffect(() => {
     const element = video.current;
     if (receiver !== 'page' || !element || !session?.id || ended) return;
-    setPresentedRevision(0);
-    lastFrame.current = null;
     if (typeof element.requestVideoFrameCallback !== 'function') {
       setInputCompatible(false);
       return;
     }
     let stopped = false;
     let callback = 0;
-    // Actual presented frames per window for the logs; never the configured target.
+    // Never combine samples across a resize, a new attachment or a pause.
+    const enhanced = !!session.workspace?.enhanced;
     const sampler = presentedSampler();
     const report = setInterval(() => {
+      const { session: current, presentedRevision: revision, choice } = state.current;
+      if (!current || !choice || document.hidden || current.workspace?.visible === false
+        || current.geometry.revision !== session.geometry.revision
+        || (enhanced && (current.state !== 'ready' || revision !== current.geometry.revision))) return;
       const rate = sampler.flush(performance.now());
-      if (!rate) return;
-      const revision = state.current.presentedRevision;
+      if (!rate || rate.window_ms < 100) return;
       if (revision) setRate({ revision, fps: Math.round(rate.presented_frames * 1000 / rate.window_ms) });
-      void viewer.stats(rate).catch(() => { /* A closing viewer drops its last window. */ });
-    }, PRESENTED_WINDOW_MS);
+      void viewer.stats({ ...rate, revision, control_epoch: choice.epoch })
+        .catch(() => { /* A closing viewer drops its last window. */ });
+    }, enhanced ? PLAYBACK_WINDOW_MS : PRESENTED_WINDOW_MS);
     const presented = (now: number, metadata: VideoFrameCallbackMetadata) => {
       if (stopped) return;
       const current = state.current.session;
       const frame = metadata;
-      sampler.frame(now, frame.presentedFrames, element.getVideoPlaybackQuality?.().droppedVideoFrames ?? 0,
-        frame.width, frame.height);
+      const revision = current && frameMatchesGeometry(current.geometry, frame) ? current.geometry.revision : 0;
+      if (document.hidden || current?.workspace?.visible === false || (enhanced && !revision)) {
+        sampler.reset();
+      } else {
+        sampler.frame(now, frame.presentedFrames, element.getVideoPlaybackQuality?.().droppedVideoFrames ?? 0,
+          frame.width, frame.height);
+      }
       lastFrame.current = { width: frame.width, height: frame.height, rtpTimestamp: frame.rtpTimestamp };
       setInputCompatible(frame.rtpTimestamp !== undefined);
-      if (current && frameMatchesGeometry(current.geometry, frame)) {
-        setPresentedRevision(current.geometry.revision);
-      }
+      setPresentedRevision(revision);
       callback = element.requestVideoFrameCallback(presented);
     };
     callback = element.requestVideoFrameCallback(presented);
     return () => { stopped = true; clearInterval(report); element.cancelVideoFrameCallback(callback); };
-  }, [receiver, session?.id, ended]);
+  }, [receiver, session?.id, session?.geometry.revision, session?.workspace?.enhanced,
+    session?.workspace?.visible, choice?.epoch, hidden, ended]);
   useEffect(() => {
     if (!session) return;
     setPresentedRevision(lastFrame.current && frameMatchesGeometry(session.geometry, lastFrame.current)
@@ -322,6 +334,7 @@ export function ViewerApp() {
     </div>
     <footer ref={toolbar} {...focusProps} className="window-viewer__toolbar" hidden={fullscreen && !overlay}>
       <ViewerControls name={name} title={display ? name : session?.source_window.title}
+        session={session} toolbarVisible={!hidden && (!fullscreen || overlay)}
         geometry={geometry} fps={rate && rate.revision === geometry?.revision ? rate.fps : null}
         display={display} ended={ended} fullscreen={fullscreen} inputCompatible={inputCompatible} switchFailed={switchFailed}
         transport={choice?.value ?? 'fixed_1200p'} choose={value => {
@@ -392,6 +405,9 @@ function useToolbar(fullscreen: boolean, native: boolean, pinned: boolean, chang
 }
 
 interface ControlProps {
+  session: WindowSession | null;
+  toolbarVisible: boolean;
+  preview?: boolean;
   name: string;
   title?: string;
   geometry: { width: number; height: number } | null;
@@ -408,12 +424,12 @@ interface ControlProps {
   stop: () => void;
 }
 
-function ViewerControls({ name, title, geometry, fps, display, ended, fullscreen, inputCompatible,
+function ViewerControls({ session, toolbarVisible, preview, name, title, geometry, fps, display, ended, fullscreen, inputCompatible,
   switchFailed, transport, choose, switchDesktop, toggleFullscreen, stop }: ControlProps) {
   const stopLabel = ended ? tr('关闭') : display ? tr('停止扩展屏') : tr('停止共享窗口');
   const fullLabel = fullscreen ? tr('退出全屏') : tr('全屏');
   const pointerSelection = useRef(false);
-  const options = display ? resolutionOptions() : [];
+  const options = display ? resolutionOptions(!!session?.workspace?.enhanced) : [];
   return <>
     <span className="window-viewer__source" title={title}>
       <bdi>{name}</bdi>
@@ -423,6 +439,7 @@ function ViewerControls({ name, title, geometry, fps, display, ended, fullscreen
     </span>
     {!inputCompatible && <span role="status">{tr('请更新系统浏览器组件以启用窗口控制')}</span>}
     {switchFailed && <span role="alert">{tr('操作失败')}</span>}
+    {toolbarVisible && session && <DisplayMonitor session={session} viewer preview={preview} />}
     <span className="window-viewer__actions">
       {display && <select aria-label={tr('传输分辨率')} disabled={ended} value={transport}
         title={options.find(option => option.value === transport)?.label}
@@ -465,6 +482,16 @@ export function ViewerPreview() {
   const { toolbar, overlay, focusProps } = useToolbar(fullscreen, false, ended, setFullscreen);
   useEffect(() => { document.documentElement.dataset.view = 'viewer'; }, []);
   const name = tr('{0} 的扩展屏', 'MacBook Pro');
+  const { width, height } = transport === 'follow'
+    ? { width: window.innerWidth, height: window.innerHeight - (fullscreen ? 0 : 44) } : fixedResolutions[transport];
+  const rect = { x: 0, y: 0, width, height };
+  const session: WindowSession = {
+    id: 'viewer-preview', peer: 'preview-mac', direction: 'viewer', display: true,
+    state: ended ? 'closed' : 'ready', error: null, offer_sdp: null,
+    source_window: { id: 1, pid: 1, app_name: 'MacBook Pro', title: name, rect },
+    geometry: { revision: 1, width, height, rect, rtp_timestamp: 1 },
+    workspace: { enhanced: true, visible: !windows, resolution: transport, docked_to: null },
+  };
   return <OinkProvider defaultTheme="dark" defaultAccent={DEFAULT_ACCENT.value} locale={language === 'zh-Hans' ? 'zh-CN' : 'en-US'}>
     <main className="window-viewer" data-fullscreen={fullscreen}>
       <div className="window-viewer__stage">
@@ -472,9 +499,10 @@ export function ViewerPreview() {
         {ended && <div className="window-viewer__status">{tr('扩展屏已结束')}</div>}
       </div>
       <footer ref={toolbar} {...focusProps} className="window-viewer__toolbar" hidden={windows || (fullscreen && !overlay)}>
-        <ViewerControls name={name} title={name} geometry={ended ? null : transport === 'follow'
-          ? { width: window.innerWidth, height: window.innerHeight - (fullscreen ? 0 : 44) } : fixedResolutions[transport]}
-          fps={transport === 'follow' ? 58 : 30} display ended={ended} fullscreen={fullscreen} inputCompatible switchFailed={false}
+        <ViewerControls name={name} title={name} geometry={ended ? null : session.geometry}
+          session={session} toolbarVisible={!windows && (!fullscreen || overlay)} preview
+          fps={transport === 'follow' || transport === 'fixed_1800p' ? 59 : 30}
+          display ended={ended} fullscreen={fullscreen} inputCompatible switchFailed={false}
           transport={transport} choose={setTransport} switchDesktop={() => setWindows(true)}
           toggleFullscreen={() => setFullscreen(!fullscreen)} stop={() => setEnded(!ended)} />
       </footer>

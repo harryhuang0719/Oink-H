@@ -3,11 +3,14 @@
 //! copy of the host. The parent retains capture, input, permissions and AX.
 
 use super::{
-    oink_vdisplay_create, oink_vdisplay_destroy, oink_vdisplay_keeps_awake, oink_vdisplay_refresh_rate,
-    oink_vdisplay_resize, take_string,
+    oink_vdisplay_alloc, oink_vdisplay_destroy, oink_vdisplay_keeps_awake, oink_vdisplay_set_mode,
+    oink_vdisplay_source_hz, take_string,
 };
-use anyhow::{Context, Result, bail};
-use oink_foundation::process::same_executable_parent;
+use anyhow::{Context, Result, bail, ensure};
+use oink_foundation::{
+    process::same_executable_parent,
+    window_share::{DEFAULT_VIDEO_FPS, MAX_VIDEO, MAX_VIDEO_EDGE, MAX_VIDEO_FPS, MIN_SCREEN_POINTS},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     env,
@@ -29,16 +32,82 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BYTES: usize = 2048;
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Create {
     serial: u32,
-    points: (u32, u32),
+    mode: Mode,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Resize {
-    points: (u32, u32),
-    density: u32,
-    hz: u32,
+#[serde(deny_unknown_fields)]
+struct Started {
+    id: u32,
+    mode: Mode,
+    keeps_awake: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Mode {
+    pub points: (u32, u32),
+    pub density: u32,
+    pub hz: u32,
+}
+
+impl Mode {
+    fn validate(self) -> Result<()> {
+        let (w, h) = self.points;
+        ensure!(
+            matches!(self.density, 1 | 2)
+                && (DEFAULT_VIDEO_FPS..=MAX_VIDEO_FPS).contains(&self.hz)
+                && (MIN_SCREEN_POINTS.0..=MAX_VIDEO_EDGE / self.density).contains(&w)
+                && (MIN_SCREEN_POINTS.1..=MAX_VIDEO_EDGE / self.density).contains(&h)
+                && w * h * self.density * self.density <= MAX_VIDEO.0 * MAX_VIDEO.1,
+            "invalid virtual display mode"
+        );
+        Ok(())
+    }
+
+    // Keep the logical desktop unchanged. For a 60 Hz Retina request, prefer
+    // the previous release's 2×30 mode over giving up the backing resolution.
+    fn candidates(self) -> impl Iterator<Item = Self> {
+        // SAFETY: Pure calculation on a validated frame rate.
+        let clock = unsafe { oink_vdisplay_source_hz(self.hz) };
+        [
+            (clock != self.hz).then_some(Self { hz: clock, ..self }),
+            Some(self),
+            (self.hz != 60).then_some(Self { hz: 60, ..self }),
+            (self.density == 2 && self.hz == 60).then_some(Self {
+                hz: DEFAULT_VIDEO_FPS,
+                ..self
+            }),
+            (self.density == 2).then_some(Self {
+                density: 1,
+                hz: 60,
+                ..self
+            }),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn configure(self, mut apply: impl FnMut(Self) -> Result<bool>) -> Result<Self> {
+        self.validate()?;
+        for mode in self.candidates() {
+            if apply(mode)? {
+                return Ok(mode);
+            }
+        }
+        bail!("virtual display did not reach its resolution")
+    }
+
+    fn verify_reply(self, actual: Self) -> Result<Self> {
+        ensure!(
+            self.candidates().any(|mode| mode == actual),
+            "unexpected virtual display mode"
+        );
+        Ok(actual)
+    }
 }
 
 fn send(socket: &mut UnixStream, message: &impl Serialize) -> io::Result<()> {
@@ -67,7 +136,9 @@ pub(super) struct Owner {
 }
 
 impl Owner {
-    pub(super) fn create(serial: u32, points: (u32, u32)) -> Result<(Self, u32)> {
+    pub(super) fn create(serial: u32, mode: Mode) -> Result<(Self, u32, Mode)> {
+        mode.validate()?;
+        ensure!(serial != 0, "invalid virtual display serial");
         let (socket, other) = UnixStream::pair()?;
         socket.set_read_timeout(Some(TIMEOUT))?;
         socket.set_write_timeout(Some(TIMEOUT))?;
@@ -79,19 +150,20 @@ impl Owner {
             .spawn()
             .context("cannot start virtual display owner")?;
         let mut owner = Self { child, socket };
-        let (id, refresh_hz, keeps_awake): (u32, u32, bool) = owner.request(&Create { serial, points })?;
-        tracing::info!(
-            display = id,
-            refresh_hz,
+        let Started {
+            id,
+            mode: actual,
             keeps_awake,
-            ?points,
-            "extended display created"
-        );
-        Ok((owner, id))
+        } = owner.request(&Create { serial, mode })?;
+        ensure!(id != 0, "missing virtual display id");
+        let actual = mode.verify_reply(actual)?;
+        tracing::info!(display = id, keeps_awake, "extended display created");
+        Ok((owner, id, actual))
     }
 
-    pub(super) fn resize(&mut self, points: (u32, u32), density: u32, hz: u32) -> Result<(u32, u32)> {
-        self.request(&Resize { points, density, hz })
+    pub(super) fn resize(&mut self, mode: Mode) -> Result<Mode> {
+        mode.validate()?;
+        mode.verify_reply(self.request(&mode)?)
     }
 
     fn request<T: DeserializeOwned>(&mut self, command: &impl Serialize) -> Result<T> {
@@ -143,40 +215,47 @@ pub fn run_display_owner() -> Option<ExitCode> {
 struct Native(NonNull<c_void>);
 
 impl Native {
-    fn create(request: Create) -> Result<(Self, u32)> {
+    fn create(Create { serial, mode }: Create) -> Result<(Self, Started)> {
+        mode.validate()?;
+        ensure!(serial != 0, "invalid virtual display serial");
         let mut id = 0;
         let mut error = std::ptr::null_mut();
         // SAFETY: Plain arguments with writable out-pointers for the duration of the call.
-        let ptr =
-            unsafe { oink_vdisplay_create(request.serial, request.points.0, request.points.1, &mut id, &mut error) };
+        let ptr = unsafe { oink_vdisplay_alloc(serial, mode.points.0, mode.points.1, &mut id, &mut error) };
         // SAFETY: Consume the optional owned native error once.
         let problem = unsafe { take_string(error) };
         let Some(handle) = NonNull::new(ptr) else {
             bail!(problem.unwrap_or_else(|| "the extended display could not be created".into()));
         };
-        Ok((Self(handle), id))
+        // Allocation installs no default mode. Apply the first settings here,
+        // before publishing the ID, under the same ownership as future changes.
+        let mut display = Self(handle);
+        let mode = mode.configure(|candidate| display.apply(candidate))?;
+        // SAFETY: This worker still owns the configured display.
+        let keeps_awake = unsafe { oink_vdisplay_keeps_awake(handle.as_ptr()) };
+        Ok((display, Started { id, mode, keeps_awake }))
     }
 
-    fn resize(&mut self, request: Resize) -> Result<(u32, u32)> {
+    fn apply(&mut self, mode: Mode) -> Result<bool> {
         let mut error = std::ptr::null_mut();
         // SAFETY: This worker exclusively owns the native display and the error slot.
-        let density = unsafe {
-            oink_vdisplay_resize(
+        let result = unsafe {
+            oink_vdisplay_set_mode(
                 self.0.as_ptr(),
-                request.points.0,
-                request.points.1,
-                request.density,
-                request.hz,
+                mode.points.0,
+                mode.points.1,
+                mode.density,
+                mode.hz,
                 &mut error,
             )
         };
         // SAFETY: Consume the optional owned native error once.
         let problem = unsafe { take_string(error) };
-        if density == 0 {
-            bail!(problem.unwrap_or_else(|| "the extended display could not be resized".into()));
+        match result {
+            1 => Ok(true),
+            0 => Ok(false), // Only an unsupported mode permits another attempt.
+            _ => bail!(problem.unwrap_or_else(|| "the extended display could not be configured".into())),
         }
-        // SAFETY: The preceding native mode change completed on this handle.
-        Ok((density, unsafe { oink_vdisplay_refresh_rate(self.0.as_ptr()) }))
     }
 }
 
@@ -194,29 +273,118 @@ fn serve(mut socket: UnixStream) -> Result<()> {
     if !same_executable_parent(&socket) {
         bail!("display owner lost its parent");
     }
-    let (mut display, id) = match Native::create(create) {
+    let (mut display, started) = match Native::create(create) {
         Ok(created) => created,
         Err(error) => return Ok(send(&mut socket, &Err::<(), _>(error.to_string()))?),
-    };
-    // SAFETY: The display was just created and remains owned on this thread.
-    let started = unsafe {
-        (
-            id,
-            oink_vdisplay_refresh_rate(display.0.as_ptr()),
-            oink_vdisplay_keeps_awake(display.0.as_ptr()),
-        )
     };
     send(&mut socket, &Ok::<_, String>(started))?;
     // Idle sessions require neither polling nor a heartbeat. Closing the sole
     // other end wakes this read even when the main process was force-quit.
     socket.set_read_timeout(None)?;
     loop {
-        let request = match receive::<Resize>(&mut socket) {
+        let request = match receive::<Mode>(&mut socket) {
             Ok(value) => value,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let result = display.resize(request).map_err(|error| error.to_string());
+        let result = request
+            .configure(|candidate| display.apply(candidate))
+            .map_err(|error| error.to_string());
         send(&mut socket, &result)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RETINA: Mode = Mode {
+        points: (1440, 900),
+        density: 2,
+        hz: 60,
+    };
+
+    #[test]
+    fn initial_settings_are_direct_and_degrade_only_on_rejection() {
+        let mut attempts = Vec::new();
+        let accepted = RETINA
+            .configure(|mode| {
+                attempts.push(mode);
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(accepted, RETINA);
+        assert_eq!(attempts, [RETINA]);
+
+        attempts.clear();
+        let reduced = RETINA
+            .configure(|mode| {
+                attempts.push(mode);
+                Ok(mode.hz == 30)
+            })
+            .unwrap();
+        assert_eq!(reduced, Mode { hz: 30, ..RETINA });
+        assert_eq!(attempts, [RETINA, reduced]);
+
+        let single = RETINA.configure(|mode| Ok(mode.density == 1)).unwrap();
+        assert_eq!(single, Mode { density: 1, ..RETINA });
+        assert!(RETINA.configure(|_| Ok(false)).is_err());
+        attempts.clear();
+        let error = RETINA
+            .configure(|mode| {
+                attempts.push(mode);
+                bail!("stale_extended_display")
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "stale_extended_display");
+        assert_eq!(attempts, [RETINA]);
+    }
+
+    #[test]
+    fn invalid_modes_never_reach_a_native_callback() {
+        for mode in [
+            Mode {
+                points: (0, 900),
+                ..RETINA
+            },
+            Mode {
+                points: (1440, u32::MAX),
+                ..RETINA
+            },
+            Mode {
+                points: (2048, 2048),
+                ..RETINA
+            },
+            Mode { hz: 0, ..RETINA },
+            Mode { hz: 241, ..RETINA },
+            Mode { density: 0, ..RETINA },
+            Mode { density: 3, ..RETINA },
+        ] {
+            assert!(mode.configure(|_| panic!("attempted {mode:?}")).is_err());
+        }
+    }
+
+    #[test]
+    fn holder_rejects_stale_or_unrelated_replies_and_legacy_creation_messages() {
+        let (mut parent, mut child) = UnixStream::pair().unwrap();
+        send(&mut parent, &serde_json::json!({"serial":1,"points":[1920,1200]})).unwrap();
+        assert!(receive::<Create>(&mut child).is_err());
+        let follow = Mode {
+            points: (1392, 833),
+            ..RETINA
+        };
+        send(
+            &mut parent,
+            &Create {
+                serial: 1,
+                mode: follow,
+            },
+        )
+        .unwrap();
+        let request = receive::<Create>(&mut child).unwrap();
+        assert!(request.mode.verify_reply(RETINA).is_err());
+        assert!(request.mode.verify_reply(Mode { hz: 120, ..follow }).is_err());
+        assert!(request.mode.verify_reply(Mode { density: 0, ..follow }).is_err());
+        assert_eq!(request.mode.verify_reply(follow).unwrap(), follow);
     }
 }

@@ -222,8 +222,13 @@ it('persists the escape hold key as a local single-key shortcut override', async
   expect(mocks.input).toHaveBeenCalledExactlyOnceWith({hotkeys:[{...h,keys:['X']}]});
 });
 
-it.each(['Mouse4', 'Control+Shift+D'])('saves and clears a display shortcut (%s) without changing other bindings', async keys => {
-  const display = {action:'toggle_display_desktop',keys:[],enabled:false};
+it.each([
+  ['toggle_display_desktop','displayDesktop','Mouse4'],
+  ['toggle_display_desktop','displayDesktop','Control+Shift+D'],
+  ['move_active_window','moveActiveWindow','Mouse5'],
+  ['move_active_window','moveActiveWindow','Control+Shift+W'],
+] as const)('saves and clears %s (%s, %s) without changing other bindings', async (action, id, keys) => {
+  const display = {action,keys:[],enabled:false};
   const other = {action:'switch_layout',profile:'home',keys:['Ctrl','Alt','D'],enabled:true};
   mocks.state.input = {...(mocks.state.input as object), hotkeys:[other,display]};
   mocks.input.mockImplementationOnce(async patch => {
@@ -231,12 +236,12 @@ it.each(['Mouse4', 'Control+Shift+D'])('saves and clears a display shortcut (%s)
     mocks.listeners.forEach(listener => listener());
   });
   const mounted = renderHook(usePreferences);
-  await act(async () => mounted.result.current.set('shortcuts', {...mounted.result.current.prefs.shortcuts,displayDesktop:{on:true,keys}}));
+  await act(async () => mounted.result.current.set('shortcuts', {...mounted.result.current.prefs.shortcuts,[id]:{on:true,keys}}));
   expect(mocks.input).toHaveBeenCalledWith({hotkeys:[other,{...display,enabled:true,keys:keys.replace('Control','Ctrl').split('+')}]});
   mounted.unmount();
   const {result} = renderHook(usePreferences);
-  expect(result.current.prefs.shortcuts.displayDesktop).toEqual({on:true,keys});
-  await act(async () => result.current.set('shortcuts', {...result.current.prefs.shortcuts,displayDesktop:{on:true,keys:''}}));
+  expect(result.current.prefs.shortcuts[id]).toEqual({on:true,keys});
+  await act(async () => result.current.set('shortcuts', {...result.current.prefs.shortcuts,[id]:{on:true,keys:''}}));
   expect(mocks.input).toHaveBeenLastCalledWith({hotkeys:[other,{...display,enabled:true}]});
 });
 

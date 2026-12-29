@@ -207,10 +207,11 @@ export function SideContextMenu({ devices, screens = [], onHideScreen, onScreens
             ? display.grants.find(row => row.peer === d.id && (row.allowed || (!ro && display.status.get(d.id) === 'supported'))) : undefined;
         const displayItems = <>
           {action?.switchDesktop && <MenuItem icon={glyph('screen')} onSelect={action.switchDesktop.run}>{action.switchDesktop.label}</MenuItem>}
+          {action?.move && <MenuItem icon={glyph('screen')} disabled={action.move.disabled} onSelect={action.move.run}>{action.move.label}</MenuItem>}
           {action?.resolution && <MenuSub icon={glyph('screen')} label={tr('传输分辨率')}>
             <MenuRadioGroup aria-label={tr('传输分辨率')} value={action.resolution.value}
               onChange={value => action.resolution?.change(value as ViewerTransport)}>
-              {resolutionOptions().map(option => <MenuRadioItem key={option.value} value={option.value} closeOnSelect>{option.label}</MenuRadioItem>)}
+              {resolutionOptions(action.resolution.enhanced).map(option => <MenuRadioItem key={option.value} value={option.value} closeOnSelect>{option.label}</MenuRadioItem>)}
             </MenuRadioGroup>
           </MenuSub>}
           {action && <MenuItem icon={glyph('screen')} disabled={action.disabled} onSelect={action.run}>{action.label}</MenuItem>}

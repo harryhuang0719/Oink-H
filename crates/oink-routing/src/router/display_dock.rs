@@ -16,6 +16,10 @@ pub(super) struct State {
     verified: bool,
     excluded: Option<ScreenId>,
     base: Option<Arc<dyn LayoutQuery>>,
+    // The last real Mac position displaced by the terminal cursor. The
+    // peer's native device cursor and the hidden source's exit stay separate.
+    home: Option<(ScreenPos, Point)>,
+    deferred: bool,
 }
 
 impl Router {
@@ -25,6 +29,7 @@ impl Router {
             self.dock.peer_boot = None;
             self.dock.retired = false;
             self.dock.verified = false;
+            self.dock.home = None;
             self.refresh_display_dock();
         }
     }
@@ -209,26 +214,56 @@ impl Router {
     }
 
     pub(super) fn dock_excludes_entry(&self, display: &str, at: Point) -> bool {
-        self.dock_excludes(self.me(), display) || self.excluded_local_display().is_some_and(|d| d.bounds.contains(at))
+        self.dock_excludes(self.me(), display) || self.retired_dock_point(at)
     }
 
-    /// W0 is terminal: update only a local cursor actually placed on the
-    /// extension. Never claim the pointer back from a Windows/third-party holder.
-    pub(super) fn record_dock_pointer(&mut self, at: Point) {
-        if let Some(b) = &self.dock.binding
-            && b.source == self.me()
-            && self.has_pointer_focus()
-            && self
-                .displays
-                .iter()
-                .any(|d| d.key == b.source_display && d.is_virtual && !d.is_primary && d.bounds.contains(at))
+    pub(super) fn retired_dock_point(&self, at: Point) -> bool {
+        self.excluded_local_display().is_some_and(|d| d.bounds.contains(at))
+    }
+
+    /// W0 is terminal. A receipt can move the native hidden pointer, never
+    /// the I0 holder or its saved exit. After native verification, stale W0
+    /// geometry cannot place a move/press on a different desktop.
+    pub(super) fn record_dock_pointer(
+        &mut self,
+        at: Point,
+        geometry: oink_foundation::window_share::WindowRect,
+    ) -> bool {
+        let Some(b) = self.dock.binding.as_ref().filter(|b| b.source == self.me()) else {
+            return true;
+        };
+        let Some(d) = self.displays.iter().find(|d| d.key == b.source_display) else {
+            return false;
+        };
+        if !d.is_virtual
+            || d.is_primary
+            || !d.bounds.contains(at)
+            || d.bounds != Rect::new(geometry.x, geometry.y, geometry.width, geometry.height)
         {
+            return false;
+        }
+        if self.has_pointer_focus() {
+            if let Some(pointer) = &self.pointer {
+                if pointer.screen.display != b.source_display {
+                    self.dock.home = Some((pointer.clone(), at));
+                } else if let Some((_, last)) = &mut self.dock.home {
+                    *last = at;
+                }
+            }
             self.pointer = Some(ScreenPos::new(ScreenId::new(b.source, &b.source_display), at));
             self.local_cursor = self.pointer.clone();
+        }
+        true
+    }
+
+    pub(super) fn resume_dock_return(&mut self) {
+        if self.dock.deferred && !self.pointer_buttons_held() && !self.dnd_pointer_active() {
+            self.rehome_dock_cursor();
         }
     }
 
     fn rehome_dock_cursor(&mut self) {
+        self.dock.deferred = false;
         let Some(id) = self.dock.excluded.as_ref().filter(|s| s.device == self.me()) else {
             return;
         };
@@ -240,15 +275,53 @@ impl Router {
         if !pointer && !saved && !exit && !parked {
             return;
         }
-        let Some(home) = self
-            .displays
-            .iter()
-            .filter(|d| d.key != id.display)
-            .max_by_key(|d| (d.is_primary, !d.is_virtual))
-        else {
+        let active = self.gap.is_none()
+            && if self.holder == self.me() || self.fresh_join {
+                pointer
+            } else {
+                saved && self.mouse_local() && !self.local_mouse_hidden
+            };
+        // Never turn an outstanding native DOWN into an unsolicited drag.
+        // Retry only this ownership decision after the final release, using
+        // the then-current pointer, visibility and display facts.
+        if active && (self.pointer_buttons_held() || self.dnd_pointer_active()) {
+            self.dock.deferred = true;
             return;
+        }
+        let remembered = self.dock.home.take().filter(|(p, last)| {
+            self.pointer.as_ref().is_some_and(|current| current.local == *last)
+                && self
+                    .displays
+                    .iter()
+                    .any(|d| d.key == p.screen.display && !d.is_virtual && d.bounds.contains(p.local))
+        });
+        let at = if let Some((p, _)) = remembered {
+            p
+        } else {
+            // No W0 takeover: project a native seam crossing back to its
+            // nearest actual screen, preserving the along-edge coordinate.
+            let old = [&self.pointer, &self.local_cursor, &self.exit_point]
+                .into_iter()
+                .find(|p| affected(p))
+                .and_then(|p| p.as_ref())
+                .map(|p| p.local);
+            let Some(home) = self.displays.iter().filter(|d| d.key != id.display).min_by(|a, b| {
+                let distance = |d: &DisplayInfo| {
+                    old.map_or(0., |p| {
+                        let c = d.bounds.clamp(p);
+                        (p.x - c.x).hypot(p.y - c.y)
+                    })
+                };
+                a.is_virtual
+                    .cmp(&b.is_virtual)
+                    .then_with(|| distance(a).total_cmp(&distance(b)))
+                    .then_with(|| b.is_primary.cmp(&a.is_primary))
+            }) else {
+                return;
+            };
+            let pos = old.map_or_else(|| home.bounds.center(), |p| native_point(home.bounds, p));
+            ScreenPos::new(ScreenId::new(self.me(), &home.key), pos)
         };
-        let at = ScreenPos::new(ScreenId::new(self.me(), &home.key), home.bounds.center());
         if pointer {
             self.pointer = Some(at.clone());
         }
@@ -263,13 +336,7 @@ impl Router {
         }
         // gap_cancel restores the corrected pointer atomically. A remote
         // holder keeps its cursor; only our saved return points changed.
-        if self.gap.is_none()
-            && (if self.holder == self.me() || self.fresh_join {
-                pointer
-            } else {
-                saved && self.mouse_local() && !self.local_mouse_hidden
-            })
-        {
+        if active {
             self.out.push(Output::Inject(InjectEvent::MoveTo { pos: at.local }));
         }
     }
@@ -277,9 +344,13 @@ impl Router {
     /// macOS has already moved before the tap sees a motion. Project back to
     /// the real edge first, then let normal portals, resistance, gaps and drag
     /// policy decide. A wall must warp back, not merely swallow the event.
-    pub(super) fn dock_wall(&self, at: Point) -> Option<Point> {
+    pub(super) fn dock_wall(&mut self, at: Point) -> Option<Point> {
         let hidden = self.excluded_local_display()?;
         if !hidden.bounds.contains(at) || self.gap.is_some() {
+            return None;
+        }
+        if self.pointer_buttons_held() || self.dnd_pointer_active() {
+            self.dock.deferred = true;
             return None;
         }
         let cursor = if self.holder == self.me() || self.fresh_join {
@@ -294,10 +365,14 @@ impl Router {
             .iter()
             .filter(|d| d.key != hidden.key)
             .max_by_key(|d| (cursor.as_ref().is_some_and(|p| p.screen.display == d.key), d.is_primary))?;
-        // A real, representable native coordinate even after platform rounding.
-        Some(Point::new(
-            at.x.clamp(d.bounds.x, (d.bounds.right() - 1.).max(d.bounds.x)),
-            at.y.clamp(d.bounds.y, (d.bounds.bottom() - 1.).max(d.bounds.y)),
-        ))
+        Some(native_point(d.bounds, at))
     }
+}
+
+// Stay inside half-open native bounds even after platform rounding.
+fn native_point(bounds: Rect, at: Point) -> Point {
+    Point::new(
+        at.x.clamp(bounds.x, (bounds.right() - 1.).max(bounds.x)),
+        at.y.clamp(bounds.y, (bounds.bottom() - 1.).max(bounds.y)),
+    )
 }

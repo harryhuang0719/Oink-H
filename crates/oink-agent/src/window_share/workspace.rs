@@ -72,6 +72,9 @@ impl Session {
         if workspace.visible == visible && workspace.resolution == resolution {
             return false;
         }
+        if workspace.visible != visible {
+            self.metrics = Default::default();
+        }
         if workspace.visible && !visible {
             self.drag.finish(Instant::now());
             self.input_active = false;
@@ -83,7 +86,7 @@ impl Session {
 }
 
 impl Owner {
-    fn workspace_session(&self, id: &str, ready: bool) -> Option<&Session> {
+    pub(super) fn workspace_session(&self, id: &str, ready: bool) -> Option<&Session> {
         let session = self.session.as_ref()?;
         (session.accepts_workspace(id, ready)
             && !lock(&self.handle.snapshot).input_blocked(id)
@@ -199,12 +202,9 @@ impl Owner {
             }
             sender.set_viewer_visible(visible).map_err(|error| error.to_string())?;
         }
-        if self
-            .session
-            .as_mut()
-            .expect("validated source")
-            .observe_viewer(visible, resolution)
-        {
+        let session = self.session.as_mut().expect("validated source");
+        session.viewer_reported = true;
+        if session.observe_viewer(visible, resolution) {
             self.publish();
         }
         Ok(())

@@ -3,7 +3,8 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { OinkProvider, Toaster, toast } from 'oink-ui';
 import { agent } from '../api/store';
-import type { DiagnosticRecorderStatus, Overview } from '../api/types';
+import { transport } from '../api/transport';
+import type { DiagnosticRecorderStatus, InputSettings, Overview } from '../api/types';
 import { ApiFailure, api as backend, shell } from '../api/client';
 import type { AutoUnlockStatus } from '../api/client';
 import { setLanguage, tr } from '../i18n';
@@ -23,7 +24,7 @@ beforeAll(() => {
 afterEach(() => { toast.dismiss(); cleanup(); vi.restoreAllMocks(); agent.adopt('overview', null); agent.adopt('receivedFiles',null); agent.adopt('diagnostics', null); });
 const prefs = { prefs: DEFAULT_PREFS, set() {}, canEdit: () => true } as unknown as PrefsApi;
 const perms: Record<PermissionId, PermState> = { accessibility: 'granted', input: 'granted', network: 'not_required', files: 'granted', audio: 'granted', screen: 'not_granted' };
-const view = (platform: 'mac' | 'win' = 'mac', query = '') => <OinkProvider defaultMotion="reduced"><SettingsPage open platform={platform} api={prefs} capsIme={false} query={query} jump={null} onActive={() => {}} version="test" upgrade={{available:false,next:''}} perms={perms} onGrant={() => {}} onLog={() => {}} onAbout={() => {}} onBlocklist={() => {}}/><Toaster/></OinkProvider>;
+const view = (platform: 'mac' | 'win' = 'mac', query = '', api = prefs) => <OinkProvider defaultMotion="reduced"><SettingsPage open platform={platform} api={api} capsIme={false} query={query} jump={null} onActive={() => {}} version="test" upgrade={{available:false,next:''}} perms={perms} onGrant={() => {}} onLog={() => {}} onAbout={() => {}} onBlocklist={() => {}}/><Toaster/></OinkProvider>;
 const usage = (total: number) => ({ categories: [], total_bytes: total, incomplete: true });
 
 it.each(['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko', 'pt-BR'] as const)('shows cached files without an incomplete note or an open-folder button in %s', async language => {
@@ -295,6 +296,47 @@ it.each(['mac', 'win'] as const)('finds the display switch without reserving a k
   expect(within(row).getByRole('button').getAttribute('aria-disabled')).toBe('true');
   fireEvent.click(toggle);
   expect(update).toHaveBeenCalledWith('shortcuts', expect.objectContaining({displayDesktop:{on:true,keys:''}}));
+  const move = container.querySelector<HTMLElement>('[data-item="sc-moveActiveWindow"]');
+  if (platform === 'win') {
+    expect(move).toBeNull();
+  } else {
+    expect(within(move!).getByRole('button').getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(within(move!).getByRole('switch', {checked:false}));
+    expect(update).toHaveBeenCalledWith('shortcuts', expect.objectContaining({moveActiveWindow:{on:true,keys:''}}));
+  }
+});
+
+it('rejects occupied move-window chords and clears the recorded side button with Backspace', () => {
+  setLanguage('zh-Hans');
+  vi.spyOn(transport, 'onEvent').mockResolvedValue(vi.fn());
+  vi.spyOn(transport, 'call').mockResolvedValue(null);
+  const set = vi.fn();
+  const shortcuts = {...DEFAULT_PREFS.shortcuts, moveActiveWindow:{on:true, keys:'Mouse5'}};
+  const input = agent.get().input;
+  agent.adopt('input', {
+    keyboard_release_keys:['Ctrl','Alt','Shift','U'],
+    hotkeys:[
+      {action:'move_active_window',keys:['Mouse5'],enabled:true},
+      {action:'toggle_display_desktop',keys:['Shift','Ctrl','D'],enabled:false},
+    ],
+  } as unknown as InputSettings);
+  try {
+    const {container} = render(view('mac', '扩展屏', {...prefs, set, prefs:{...DEFAULT_PREFS, shortcuts}}));
+    const row = container.querySelector<HTMLElement>('[data-item="sc-moveActiveWindow"]')!;
+    const recorder = within(row).getByRole('button');
+    for (const [key, name] of [['D','切换 Windows 桌面和扩展屏'], ['U','解除本机键盘和鼠标禁用']]) {
+      fireEvent.click(recorder);
+      fireEvent.keyDown(recorder, {key, code:`Key${key}`, ctrlKey:true, shiftKey:true, altKey:key === 'U'});
+      expect(row.textContent).toContain(tr('和「{0}」的快捷键重复', name));
+      expect(set).not.toHaveBeenCalled();
+    }
+    fireEvent.click(recorder);
+    fireEvent.keyDown(recorder, {key:'Backspace',code:'Backspace'});
+    expect(set).toHaveBeenCalledWith('shortcuts', expect.objectContaining({moveActiveWindow:{on:true,keys:''}}));
+  } finally {
+    cleanup();
+    agent.adopt('input', input);
+  }
 });
 
 it.each(['mac', 'win'] as const)('renders the window shortcut off and recovery shortcut read-only on %s', platform => {

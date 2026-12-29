@@ -2,7 +2,7 @@ use crate::capture::{self, CaptureSession, EncodedFrame};
 use crate::cursor::{CHANNEL_LABEL, CursorBitmap, CursorMessage, CursorSample};
 use crate::receiver::CURSOR_SDP_HINT;
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use oink_foundation::window_share::{MAX_SDP_BYTES, WindowGeometry};
+use oink_foundation::window_share::{DisplayPace, EncoderSample, MAX_SDP_BYTES, WindowGeometry};
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::interceptor::{Attribute, Interceptor, PacerBuilder, Packet, Registry, Slot, StreamInfo, TaggedPacket};
 use rtc::media::Sample;
@@ -222,6 +222,7 @@ impl Sender {
         };
         let mut sender = Self::new(bind, on_geometry, on_error, Some(cursor)).await?;
         sender.cursor_geometry = Some(cursor_geometry);
+        lock(&sender.frames.state).rates.revision = geometry.revision;
         *lock(&sender.state.size) = (geometry.width, geometry.height);
         let frames = Arc::clone(&sender.frames);
         let state = Arc::clone(&sender.state);
@@ -245,6 +246,9 @@ impl Sender {
 
         match started {
             Ok(capture) => {
+                // Keep the latest surface, not a prediction chain nobody can read
+                // yet. Resuming the native capture forces a fresh IDR, even at rest.
+                capture.set_viewer_visible(false);
                 let mut pending = Some(capture);
                 {
                     let mut owner = lock(&sender.capture);
@@ -513,11 +517,7 @@ impl Sender {
     /// is minimized. Do not send an old prediction chain on restoration.
     pub fn set_viewer_visible(&self, visible: bool) -> Result<()> {
         self.state.check_open()?;
-        if self.frames.set_viewer_visible(visible)
-            && let Some(capture) = lock(&self.capture).as_ref()
-        {
-            capture.set_viewer_visible(visible);
-        }
+        self.frames.set_viewer_visible(visible, &self.capture);
         Ok(())
     }
 
@@ -526,11 +526,14 @@ impl Sender {
     pub fn set_frame_rate(&self, fps: u32) -> Result<()> {
         ensure!((30..=240).contains(&fps), "display rate must be between 30 and 240 fps");
         self.state.check_open()?;
-        let mut cadence = lock(&self.frames.cadence);
-        if cadence.requested != fps {
+        let mut frames = lock(&self.frames.state);
+        if frames.rates.cadence.requested != fps {
             let session = lock(&self.capture).clone().context("display capture is not running")?;
             session.set_frame_rate(fps)?;
-            cadence.reset(fps);
+            frames.rates.cadence.reset(fps);
+            frames.rates.idle = false;
+            frames.rates.limit = DisplayPace::Steady;
+            frames.rates.clear_measurements();
             self.frames.pacing_update.store(pacing_bps(fps), Ordering::Release);
         }
         Ok(())
@@ -541,18 +544,40 @@ impl Sender {
     pub fn resize(&self, geometry: WindowGeometry) -> Result<()> {
         self.state.check_open()?;
         {
+            let mut frames = lock(&self.frames.state);
+            ensure!(
+                geometry.revision >= frames.rates.revision,
+                "stale display capture geometry"
+            );
             let capture = lock(&self.capture);
-            capture
-                .as_ref()
-                .context("display capture is not running")?
-                .resize(geometry)?;
+            let session = capture.as_ref().context("display capture is not running")?;
+            frames.rates.set_idle(false, |fps| session.set_frame_rate(fps))?;
+            session.resize(geometry)?;
+            self.frames.change_revision(&mut frames, geometry.revision);
         }
         *lock(&self.state.size) = (geometry.width, geometry.height);
         if let Some(cursor_geometry) = &self.cursor_geometry {
             cursor_geometry.send_replace(geometry);
         }
-        self.frames.recover();
+        self.frames.changed.notify_one();
         Ok(())
+    }
+
+    /// Fresh input-link measurements, not cumulative packet loss or media RTT.
+    pub fn update_network(&self, rtt_ms: Option<u32>, loss_pct: Option<f64>) {
+        let mut frames = lock(&self.frames.state);
+        if frames.rates.recent.is_some() && !frames.rates.idle {
+            frames.rates.budget.input.update(Instant::now(), rtt_ms, loss_pct);
+        }
+    }
+
+    /// The most recent complete, visible measurement interval of this sender.
+    pub fn encoder_sample(&self) -> Option<EncoderSample> {
+        let frames = lock(&self.frames.state);
+        if self.state.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        frames.rates.sample(Instant::now())
     }
 
     /// Cumulative counts from screen capture to sent frames, for measuring rates.
@@ -906,7 +931,10 @@ impl CursorLink {
                         match CursorMessage::decode(&message.data) {
                             Some(CursorMessage::ImageAck { id }) => latest.acknowledge_image(id),
                             Some(CursorMessage::PlaybackPressure { sequence, overloaded }) => {
-                                lock(&frames.cadence).feedback(sequence, overloaded, Instant::now());
+                                let mut state = lock(&frames.state);
+                                if state.rates.recent.is_some() && !state.rates.idle {
+                                    state.rates.cadence.feedback(sequence, overloaded, Instant::now());
+                                }
                             }
                             _ => {}
                         }
@@ -1171,9 +1199,10 @@ async fn send_frames(media: Media<'_>) -> Result<()> {
     );
     let negotiated = validate_h264_answer(&codec.rtp_codec.sdp_fmtp_line)?;
     state.negotiated_level.store(negotiated, Ordering::Relaxed);
-    log_negotiated_level(negotiated, *lock(&state.size), lock(&frames.cadence).target);
+    let target = lock(&frames.state).rates.cadence.target;
+    log_negotiated_level(negotiated, *lock(&state.size), target);
     let payload_type = codec.payload_type;
-    frames.restart();
+    frames.start_stream(capture);
     loop {
         if state.closed.load(Ordering::Acquire) {
             return Ok(());
@@ -1190,6 +1219,14 @@ async fn send_frames(media: Media<'_>) -> Result<()> {
             capture.request_keyframe();
         }
         if let Some(queued) = frames.pop() {
+            if queued.motion_after_idle {
+                let mut state = lock(&frames.state);
+                if let Some(session) = lock(capture).as_ref()
+                    && let Err(error) = state.rates.set_idle(false, |fps| session.set_frame_rate(fps))
+                {
+                    tracing::warn!(%error, "could not resume display cadence");
+                }
+            }
             let frame = queued.frame;
             if !queued.skipped_duration.is_zero() {
                 // The pinned H.264 packetizer advances its clock for an empty
@@ -1215,6 +1252,7 @@ async fn send_frames(media: Media<'_>) -> Result<()> {
                     frames.sent_bytes.fetch_add(sample.data.len() as u64, Ordering::Relaxed);
                     if queued.idr {
                         frames.sent_keyframes.fetch_add(1, Ordering::Relaxed);
+                        frames.sent_revision.store(frame.geometry.revision, Ordering::Release);
                     }
                 }
             }
@@ -1340,7 +1378,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 struct FrameQueue {
     state: Mutex<Frames>,
     hidden: AtomicBool,
-    cadence: Mutex<FrameRate>,
     pacing_update: AtomicU64,
     changed: Notify,
     /// Encoded frames queued for sending.
@@ -1354,6 +1391,7 @@ struct FrameQueue {
     packets: AtomicU64,
     repairs: AtomicU64,
     sent_keyframes: AtomicU64,
+    sent_revision: AtomicU64,
     overflows: AtomicU64,
     keyframe_requests: AtomicU64,
     skipped_waiting: AtomicU64,
@@ -1362,6 +1400,8 @@ struct FrameQueue {
 #[derive(Default)]
 struct Frames {
     frames: VecDeque<QueuedFrame>,
+    connected: bool,
+    rates: RateMonitor,
     chain: Chain,
     closed: bool,
     skipped_duration: Duration,
@@ -1369,6 +1409,7 @@ struct Frames {
 
 struct QueuedFrame {
     frame: EncodedFrame,
+    motion_after_idle: bool,
     skipped_duration: Duration,
     idr: bool,
 }
@@ -1398,12 +1439,37 @@ impl Frames {
 }
 
 impl FrameQueue {
-    fn set_viewer_visible(&self, visible: bool) -> bool {
+    fn start_stream(&self, capture: &CaptureOwner) {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return;
+        }
+        state.connected = true;
+        if !self.hidden.load(Ordering::Acquire)
+            && let Some(session) = lock(capture).as_ref()
+        {
+            session.set_viewer_visible(true);
+            // Resume itself forces an IDR. Do not race it with another one.
+            state.chain = Chain::Requested(Instant::now());
+        }
+    }
+
+    fn set_viewer_visible(&self, visible: bool, capture: &CaptureOwner) -> bool {
         let mut state = lock(&self.state);
         if self.hidden.swap(!visible, Ordering::AcqRel) != visible {
             return false;
         }
         self.invalidate(&mut state);
+        state.rates.clear_measurements();
+        self.sent_revision.store(0, Ordering::Release);
+        if state.connected
+            && let Some(session) = lock(capture).as_ref()
+        {
+            session.set_viewer_visible(visible);
+            if visible {
+                state.chain = Chain::Requested(Instant::now());
+            }
+        }
         drop(state);
         if visible {
             self.changed.notify_one();
@@ -1420,8 +1486,16 @@ impl FrameQueue {
         }
         let idr = contains_idr(&frame.data);
         let mut state = lock(&self.state);
-        if state.closed || self.hidden.load(Ordering::Acquire) {
+        if !state.connected || state.closed || self.hidden.load(Ordering::Acquire) {
             return Ok(());
+        }
+        // Native geometry changes are asynchronous. A late callback from the
+        // old origin must neither reopen the old chain nor relabel its rates.
+        if frame.geometry.revision < state.rates.revision {
+            return Ok(());
+        }
+        if frame.geometry.revision > state.rates.revision {
+            self.change_revision(&mut state, frame.geometry.revision);
         }
         if state.frames.len() == FRAME_QUEUE_LIMIT {
             self.overflows.fetch_add(1, Ordering::Relaxed);
@@ -1452,8 +1526,10 @@ impl FrameQueue {
             state.chain = Chain::Ready;
             let skipped_duration = state.skipped_duration;
             state.skipped_duration = Duration::ZERO;
+            let motion_after_idle = state.rates.idle && motion_interval(frame.duration);
             state.frames.push_back(QueuedFrame {
                 frame,
+                motion_after_idle,
                 skipped_duration,
                 idr,
             });
@@ -1508,19 +1584,16 @@ impl FrameQueue {
         self.changed.notify_one();
     }
 
-    fn restart(&self) {
-        let mut state = lock(&self.state);
-        self.skipped.fetch_add(state.frames.len() as u64, Ordering::Relaxed);
-        state.frames.clear();
-        state.skipped_duration = Duration::ZERO;
-        state.chain = Chain::NeedIdr;
-        drop(state);
-        self.changed.notify_one();
+    fn change_revision(&self, state: &mut Frames, revision: u64) {
+        self.invalidate(state);
+        state.rates.revision = revision;
+        state.rates.clear_measurements();
     }
 
     fn close(&self) {
         let mut state = lock(&self.state);
         state.closed = true;
+        state.rates.clear_measurements();
         state.frames.clear();
         drop(state);
         self.changed.notify_waiters();
@@ -1644,7 +1717,8 @@ impl FrameRate {
         b: VideoCounters,
         now: Instant,
         interval: Duration,
-    ) -> Option<(u32, &'static str)> {
+        network: bool,
+    ) -> Option<(u32, DisplayPace)> {
         if self.requested <= DEFAULT_FRAME_RATE {
             return None;
         }
@@ -1666,18 +1740,13 @@ impl FrameRate {
         let behind = encoded.saturating_sub(repeats) * 10 < demand * 9;
         let slow = mean_encode_us(a, b) * u64::from(self.target) > 1_000_000;
         let encoder = drops >= 2 || (behind && (busy * 20 >= demand.max(1) || slow));
-        let packets = b.packets.saturating_sub(a.packets);
-        let repairs = b.repairs.saturating_sub(a.repairs);
-        let network = b.overflows > a.overflows
-            || b.keyframe_requests > a.keyframe_requests
-            || (repairs >= 10 && repairs * 100 >= packets);
         let active = demand >= 12;
         let reason = if active && self.overloaded_reports >= 2 {
-            Some("viewer")
+            Some(DisplayPace::Viewer)
         } else if active && encoder {
-            Some("encoder")
+            Some(DisplayPace::Encoder)
         } else if active && network {
-            Some("network")
+            Some(DisplayPace::Network)
         } else {
             None
         };
@@ -1686,7 +1755,7 @@ impl FrameRate {
             self.stressed += 1;
             // Viewer reports each already represent two seconds. Count two
             // different reports, not a single report sampled twice.
-            if self.stressed < 2 && reason != "viewer" {
+            if self.stressed < 2 && reason != DisplayPace::Viewer {
                 return None;
             }
             self.stressed = 0;
@@ -1707,7 +1776,7 @@ impl FrameRate {
         }
         self.stable = 0;
         let next = RATE_STEPS.iter().copied().find(|&fps| fps > self.target)?;
-        Some((next.min(self.requested), "recovery"))
+        Some((next.min(self.requested), DisplayPace::Steady))
     }
 }
 
@@ -1719,34 +1788,88 @@ fn mean_encode_us(a: VideoCounters, b: VideoCounters) -> u64 {
         .unwrap_or_default()
 }
 
+// A missed one-second tick is tolerable; a delayed process must not reuse
+// samples from before sleep as current input-link or encoder measurements.
+const MEASUREMENT_EXPIRY: Duration = Duration::from_millis(2500);
+
+#[derive(Default)]
+struct InputPressure {
+    at: Option<Instant>,
+    recent: u8,
+    pending: bool,
+}
+
+impl InputPressure {
+    fn update(&mut self, now: Instant, rtt_ms: Option<u32>, loss_pct: Option<f64>) {
+        let loss = loss_pct.filter(|v| (0.0..=100.0).contains(v));
+        if rtt_ms.is_none() && loss.is_none() {
+            *self = Self::default();
+            return;
+        }
+        if self.at.is_some_and(|at| now.duration_since(at) > MEASUREMENT_EXPIRY) {
+            self.recent = 0;
+        }
+        // Normal LAN RTT is 5–12 ms. Two high samples in three capture
+        // intermittent queues without reacting to a single 200+ ms outlier.
+        let high = rtt_ms.is_some_and(|ms| ms >= 50) || loss.is_some_and(|pct| pct >= 2.);
+        self.recent = ((self.recent << 1) | u8::from(high)) & 0b111;
+        self.at = Some(now);
+        self.pending = true;
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        std::mem::take(&mut self.pending)
+            && self.at.is_some_and(|at| now.duration_since(at) <= MEASUREMENT_EXPIRY)
+            && self.recent & 1 != 0
+            && self.recent.count_ones() >= 2
+    }
+}
+
 /// Change compression only on sustained recovery pressure. A resize IDR,
 /// a single lost packet and an idle desktop are not bandwidth estimates.
 struct VideoBudget {
     percent: u32,
     pressure: u32,
     stable: u32,
+    input: InputPressure,
+    congested: bool,
 }
 
-impl VideoBudget {
-    fn new() -> Self {
+impl Default for VideoBudget {
+    fn default() -> Self {
         Self {
             percent: 100,
             pressure: 0,
             stable: 0,
+            input: InputPressure::default(),
+            congested: false,
         }
     }
+}
 
-    fn observe(&mut self, a: VideoCounters, b: VideoCounters) -> Option<u32> {
+impl VideoBudget {
+    fn observe(&mut self, a: VideoCounters, b: VideoCounters, now: Instant) -> Option<u32> {
         let packets = b.packets.saturating_sub(a.packets);
         let repairs = b.repairs.saturating_sub(a.repairs);
         let requests = b.keyframe_requests.saturating_sub(a.keyframe_requests);
         let overflow = b.overflows.saturating_sub(a.overflows);
-        let active = packets >= 100;
-        let stress = requests > 0 || overflow > 0 || (repairs >= 10 && repairs * 100 >= packets);
+        let moving = b.capture.screen_frames.saturating_sub(a.capture.screen_frames) >= 12;
+        if !moving {
+            self.input = InputPressure::default();
+        }
+        let input = self.input.take(now);
+        let stress = input || requests > 0 || overflow > 0 || (repairs >= 10 && repairs * 100 >= packets);
         let old = self.percent;
-        if active && stress {
+        // Lower compression cost first. Only continued trouble at a reduced
+        // budget counts toward a cadence downshift.
+        self.congested = (input || packets >= 100) && stress && old < 100;
+        if (input || packets >= 100) && stress {
             self.stable = 0;
-            self.pressure += if requests >= 2 || overflow >= 2 { 2 } else { 1 };
+            self.pressure += if (input && old == 100) || requests >= 2 || overflow >= 2 {
+                2
+            } else {
+                1
+            };
             if self.pressure >= 2 {
                 self.percent = (self.percent * 4 / 5).max(50);
                 self.pressure = 0;
@@ -1767,65 +1890,202 @@ impl VideoBudget {
     }
 }
 
+/// Native idle repeats are at least 250 ms apart. After a long pause the
+/// first new picture is sent immediately, the second wakes full cadence.
+fn motion_interval(duration: Duration) -> bool {
+    duration < Duration::from_millis(200)
+}
+
+#[derive(Default)]
+struct RateMonitor {
+    revision: u64,
+    recent: Option<(Instant, VideoCounters)>,
+    sample: Option<(Instant, EncoderSample)>,
+    cadence: FrameRate,
+    budget: VideoBudget,
+    limit: DisplayPace,
+    quiet: u8,
+    idle: bool,
+}
+
+impl RateMonitor {
+    fn clear_measurements(&mut self) {
+        self.recent = None;
+        self.sample = None;
+        self.quiet = 0;
+        self.cadence.stressed = 0;
+        self.cadence.stable = 0;
+        self.cadence.overloaded_reports = 0;
+        self.budget = VideoBudget {
+            percent: self.budget.percent,
+            ..Default::default()
+        };
+    }
+
+    fn sample(&self, now: Instant) -> Option<EncoderSample> {
+        self.sample
+            .filter(|(at, _)| now.duration_since(*at) <= MEASUREMENT_EXPIRY)
+            .map(|(_, sample)| sample)
+    }
+
+    fn reason(&self) -> DisplayPace {
+        if self.idle {
+            DisplayPace::Idle
+        } else if self.limit != DisplayPace::Steady {
+            self.limit
+        } else if self.budget.percent < 100 {
+            DisplayPace::Network
+        } else {
+            DisplayPace::Steady
+        }
+    }
+
+    // The hardware guard already limits static pictures to ~4 fps. Reduce
+    // timer wakeups too, but keep the encoder ceiling and RTP pacer ready.
+    fn set_idle(&mut self, idle: bool, schedule: impl FnOnce(u32) -> Result<()>) -> Result<()> {
+        if idle == self.idle {
+            return Ok(());
+        }
+        if self.cadence.target > DEFAULT_FRAME_RATE {
+            schedule(if idle { DEFAULT_FRAME_RATE } else { self.cadence.target })?;
+        }
+        self.idle = idle;
+        self.quiet = 0;
+        Ok(())
+    }
+
+    fn quiet_desktop(&mut self, a: VideoCounters, b: VideoCounters) -> bool {
+        if b.capture.screen_frames.saturating_sub(a.capture.screen_frames) <= 1
+            && b.capture.repeated > a.capture.repeated
+        {
+            self.quiet = self.quiet.saturating_add(1);
+        } else {
+            self.quiet = 0;
+        }
+        self.quiet >= 2
+    }
+
+    fn measure(&mut self, now: Instant, b: VideoCounters) -> Option<(VideoCounters, Duration)> {
+        let (at, a) = self.recent.replace((now, b))?;
+        let elapsed = now.duration_since(at);
+        if elapsed.is_zero() || elapsed > MEASUREMENT_EXPIRY {
+            self.clear_measurements();
+            self.recent = Some((now, b));
+            return None;
+        }
+        if b.sent > a.sent && b.capture.target_fps != 0 {
+            let sample = EncoderSample {
+                revision: self.revision,
+                sent_fps_x10: (rate(a.sent, b.sent, elapsed) * 10.).round() as u32,
+                target_fps: b.capture.target_fps as u32,
+                encode_us: (b.capture.encoded > a.capture.encoded).then(|| mean_encode_us(a, b) as u32),
+                bitrate_kbps: (rate(a.sent_bytes, b.sent_bytes, elapsed) * 8. / 1000.).round() as u32,
+                reason: self.reason(),
+            };
+            self.sample = Some((now, sample));
+        } else {
+            self.sample = None;
+        }
+        Some((a, elapsed))
+    }
+
+    fn adjust(
+        &mut self,
+        a: VideoCounters,
+        b: VideoCounters,
+        now: Instant,
+        elapsed: Duration,
+        session: &CaptureSession,
+        pacer: &AtomicU64,
+    ) {
+        let expected = if self.idle {
+            DEFAULT_FRAME_RATE
+        } else {
+            self.cadence.target
+        };
+        if b.capture.target_fps != a.capture.target_fps || b.capture.target_fps != u64::from(expected) {
+            // Switching modes can mix two cadences and a new IDR in one tick.
+            self.cadence.stressed = 0;
+            self.cadence.stable = 0;
+            self.cadence.overloaded_reports = 0;
+            self.budget.input = InputPressure::default();
+            return;
+        }
+        let quiet = self.quiet_desktop(a, b);
+        if (quiet || (self.idle && b.capture.screen_frames > a.capture.screen_frames))
+            && let Err(error) = self.set_idle(quiet, |fps| session.set_frame_rate(fps))
+        {
+            tracing::warn!(%error, "could not schedule idle cadence change");
+        }
+        let old = self.budget.percent;
+        if let Some(percent) = self.budget.observe(a, b, now) {
+            if let Err(error) = session.set_bitrate_percent(percent) {
+                self.budget.percent = old;
+                tracing::warn!(%error, percent, "could not schedule display bitrate change");
+            } else {
+                tracing::info!(percent, "adjusting display bitrate");
+            }
+        }
+        // A new bitrate cut is not a clean recovery tick, even before the
+        // slower cadence controller has enough evidence to downshift.
+        if self.budget.percent < old {
+            self.cadence.stable = 0;
+        }
+        if let Some((next, why)) = self.cadence.observe(a, b, now, elapsed, self.budget.congested) {
+            if !self.idle
+                && let Err(error) = session.set_frame_rate(next)
+            {
+                tracing::warn!(%error, next, "could not schedule display rate change");
+                return;
+            }
+            self.cadence.target = next;
+            pacer.store(pacing_bps(next), Ordering::Release);
+            if next == self.cadence.requested || why != DisplayPace::Steady {
+                self.limit = why;
+            }
+        }
+    }
+}
+
 /// Keep the ten-second summary. During motion expose individual seconds so
 /// a burst of stalls is not hidden by an unrelated period of inactivity.
 async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<FrameQueue>) {
     let mut previous = (Instant::now(), counters(&state, &capture, &frames));
-    let mut recent = previous;
-    let mut budget = VideoBudget::new();
-    let mut geometry = None;
     loop {
         tokio::select! {
             _ = state.closed() => return,
             _ = tokio::time::sleep(FEEDBACK_WINDOW) => {}
         }
-        let current = (Instant::now(), counters(&state, &capture, &frames));
-        if frames.hidden.load(Ordering::Acquire) {
-            previous = current;
-            recent = current;
-            geometry = None;
-            continue;
-        }
-        let (width, height) = *lock(&state.size);
-        let (last, b) = (recent.1, current.1);
-        let interval = current.0.duration_since(recent.0);
-        recent = current;
-        let changed = geometry.replace((width, height)) != Some((width, height));
-        if changed {
-            budget.pressure = 0;
-            budget.stable = 0;
-        } else if let Some(percent) = budget.observe(last, b)
-            && let Some(session) = lock(&capture).as_ref()
-        {
-            if let Err(error) = session.set_bitrate_percent(percent) {
-                tracing::warn!(%error, percent, "could not schedule display bitrate change");
-            } else {
-                tracing::info!(percent, width, height, "adjusting display bitrate");
-            }
-        }
-        let (requested_fps, target_fps, reason) = {
-            let mut cadence = lock(&frames.cadence);
-            let mut reason = "steady";
-            let actual = b.capture.target_fps;
-            if changed || actual != last.capture.target_fps || actual != u64::from(cadence.target) {
-                // The preceding second can contain two modes and a new IDR.
-                cadence.stressed = 0;
-                cadence.stable = 0;
-                cadence.overloaded_reports = 0;
-                reason = "configuring";
-            } else if let Some((next, why)) = cadence.observe(last, b, current.0, interval)
-                && let Some(session) = lock(&capture).as_ref()
+        let (current, last, interval, requested_fps, target_fps, reason) = {
+            let mut queue = lock(&frames.state);
+            let revision = frames.sent_revision.load(Ordering::Acquire);
+            if queue.closed
+                || frames.hidden.load(Ordering::Acquire)
+                || revision == 0
+                || revision != queue.rates.revision
             {
-                if let Err(error) = session.set_frame_rate(next) {
-                    tracing::warn!(%error, next, "could not schedule display rate change");
-                } else {
-                    cadence.target = next;
-                    frames.pacing_update.store(pacing_bps(next), Ordering::Release);
-                    reason = why;
-                }
+                continue;
             }
-            (cadence.requested, cadence.target, reason)
+            let current = (Instant::now(), counters(&state, &capture, &frames));
+            let rates = &mut queue.rates;
+            let Some((last, interval)) = rates.measure(current.0, current.1) else {
+                previous = current;
+                continue;
+            };
+            if let Some(session) = lock(&capture).as_ref() {
+                rates.adjust(last, current.1, current.0, interval, session, &frames.pacing_update);
+            }
+            (
+                current,
+                last,
+                interval,
+                rates.cadence.requested,
+                rates.cadence.target,
+                rates.reason(),
+            )
         };
+        let b = current.1;
+        let (width, height) = *lock(&state.size);
         let requests = b.keyframe_requests.saturating_sub(last.keyframe_requests);
         let repairs = b.repairs.saturating_sub(last.repairs);
         if requested_fps > DEFAULT_FRAME_RATE
@@ -1837,7 +2097,7 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
                 requested_fps,
                 target_fps,
                 capture_target_fps = b.capture.target_fps,
-                reason,
+                ?reason,
                 mean_encode_us = mean_encode_us(last, b),
                 encoder_busy = b.capture.encoder_busy.saturating_sub(last.capture.encoder_busy),
                 encoder_dropped = b.capture.encoder_dropped.saturating_sub(last.capture.encoder_dropped),
@@ -2046,8 +2306,17 @@ mod tests {
     fn high_rate_pressure_requires_real_demand_and_persistent_loss() {
         let mut control = FrameRate::default();
         let now = Instant::now();
-        let sample =
-            |state: &mut FrameRate, current| state.observe(VideoCounters::default(), current, now, FEEDBACK_WINDOW);
+        let mut budget = VideoBudget::default();
+        let mut sample = |state: &mut FrameRate, current| {
+            budget.observe(VideoCounters::default(), current, now);
+            state.observe(
+                VideoCounters::default(),
+                current,
+                now,
+                FEEDBACK_WINDOW,
+                budget.congested,
+            )
+        };
         assert_eq!(pacing_bps(60), BASE_PACING_BPS);
         assert_eq!(pacing_bps(120), BASE_PACING_BPS * 2);
         assert_eq!(pacing_bps(240), BASE_PACING_BPS * 4);
@@ -2058,10 +2327,10 @@ mod tests {
         control.reset(60);
         let busy = motion(60, 24, 30);
         assert_eq!(sample(&mut control, busy), None);
-        assert_eq!(sample(&mut control, busy), Some((45, "encoder")));
+        assert_eq!(sample(&mut control, busy), Some((45, DisplayPace::Encoder)));
         control.target = 45;
         assert_eq!(sample(&mut control, busy), None);
-        assert_eq!(sample(&mut control, busy), Some((30, "encoder")));
+        assert_eq!(sample(&mut control, busy), Some((30, DisplayPace::Encoder)));
         control.target = 30;
         assert_eq!(sample(&mut control, busy), None);
         assert_eq!(sample(&mut control, busy), None);
@@ -2074,14 +2343,16 @@ mod tests {
         assert_eq!(sample(&mut control, slow), None);
         assert_eq!(sample(&mut control, motion(120, 120, 0)), None);
         assert_eq!(sample(&mut control, slow), None);
-        assert_eq!(sample(&mut control, slow), Some((90, "encoder")));
+        assert_eq!(sample(&mut control, slow), Some((90, DisplayPace::Encoder)));
         control.target = 90;
         let loss = VideoCounters {
             repairs: 31,
             ..motion(90, 90, 0)
         };
-        assert_eq!(sample(&mut control, loss), None);
-        assert_eq!(sample(&mut control, loss), Some((75, "network")));
+        for _ in 0..3 {
+            assert_eq!(sample(&mut control, loss), None);
+        }
+        assert_eq!(sample(&mut control, loss), Some((75, DisplayPace::Network)));
         control.target = 75;
         let idle = VideoCounters {
             keyframe_requests: 2,
@@ -2090,7 +2361,7 @@ mod tests {
         for _ in 0..7 {
             assert_eq!(sample(&mut control, idle), None);
         }
-        assert_eq!(sample(&mut control, motion(8, 8, 0)), Some((90, "recovery")));
+        assert_eq!(sample(&mut control, motion(8, 8, 0)), Some((90, DisplayPace::Steady)));
     }
 
     #[test]
@@ -2099,7 +2370,13 @@ mod tests {
         control.reset(100);
         let now = Instant::now();
         let sample = |state: &mut FrameRate, at| {
-            state.observe(VideoCounters::default(), motion(100, 100, 0), at, FEEDBACK_WINDOW)
+            state.observe(
+                VideoCounters::default(),
+                motion(100, 100, 0),
+                at,
+                FEEDBACK_WINDOW,
+                false,
+            )
         };
         control.feedback(u32::MAX, true, now);
         control.feedback(u32::MAX, true, now);
@@ -2107,7 +2384,7 @@ mod tests {
         assert_eq!(sample(&mut control, now), None);
         assert_eq!(sample(&mut control, now), None);
         control.feedback(0, true, now);
-        assert_eq!(sample(&mut control, now), Some((90, "viewer")));
+        assert_eq!(sample(&mut control, now), Some((90, DisplayPace::Viewer)));
         control.target = 90;
         assert_eq!(sample(&mut control, now), None);
         control.feedback(1, true, now);
@@ -2120,7 +2397,183 @@ mod tests {
         for _ in 0..7 {
             assert_eq!(sample(&mut control, later), None);
         }
-        assert_eq!(sample(&mut control, later), Some((100, "recovery")));
+        assert_eq!(sample(&mut control, later), Some((100, DisplayPace::Steady)));
+    }
+
+    #[test]
+    fn input_jitter_uses_distinct_readings_then_relieves_bitrate_before_cadence() {
+        let mut budget = VideoBudget::default();
+        let mut cadence = FrameRate::default();
+        cadence.reset(60);
+        let base = VideoCounters::default();
+        let active = motion(60, 60, 0);
+        let mut now = Instant::now();
+        let mut tick = |ms| {
+            now += FEEDBACK_WINDOW;
+            budget.input.update(now, Some(ms), None);
+            budget.observe(base, active, now);
+            if let Some((next, _)) = cadence.observe(base, active, now, FEEDBACK_WINDOW, budget.congested) {
+                cadence.target = next;
+            }
+            (budget.percent, cadence.target)
+        };
+        for ms in [6, 11, 231, 8, 12, 85, 10] {
+            assert_eq!(tick(ms), (100, 60));
+        }
+        assert_eq!(tick(91), (80, 60));
+        assert_eq!(tick(150), (80, 60));
+        assert_eq!(tick(207), (64, 45));
+        for _ in 0..5 {
+            assert_eq!(tick(7), (64, 45));
+        }
+        assert_eq!(tick(9), (74, 45));
+        assert_eq!(tick(9), (74, 45));
+        assert_eq!(tick(9), (74, 60));
+    }
+
+    #[test]
+    fn input_pressure_ignores_expired_missing_and_idle_windows() {
+        let now = Instant::now();
+        let mut budget = VideoBudget::default();
+        let base = VideoCounters::default();
+        let active = motion(60, 60, 0);
+        budget.input.update(now, Some(191), None);
+        budget.input.update(now + FEEDBACK_WINDOW, Some(237), None);
+        let later = now + FEEDBACK_WINDOW + MEASUREMENT_EXPIRY + FEEDBACK_WINDOW;
+        assert_eq!(budget.observe(base, active, later), None);
+        budget.input.update(later, None, Some(2.5));
+        budget.input.update(later + FEEDBACK_WINDOW, None, Some(f64::NAN));
+        assert_eq!(budget.observe(base, active, later + FEEDBACK_WINDOW), None);
+        for i in 2..=4 {
+            let at = later + FEEDBACK_WINDOW * i;
+            budget.input.update(at, Some(120), Some(3.));
+            assert_eq!(budget.observe(base, motion(0, 4, 0), at), None);
+        }
+        let at = later + FEEDBACK_WINDOW * 5;
+        budget.input.update(at, None, Some(3.));
+        assert_eq!(budget.observe(base, active, at), None);
+        budget.input.update(at + FEEDBACK_WINDOW, None, Some(3.));
+        assert_eq!(budget.observe(base, active, at + FEEDBACK_WINDOW), Some(80));
+        assert_eq!(budget.observe(base, active, at + FEEDBACK_WINDOW * 2), None);
+        assert!(!budget.congested);
+    }
+
+    #[test]
+    fn a_static_screen_saves_timer_wakes_and_motion_restores_the_limited_ceiling() {
+        let queue = connected_queue();
+        queue.push(frame(true)).unwrap();
+        queue.pop().unwrap();
+        let mut idle = motion(0, 4, 0);
+        idle.capture.repeated = 4;
+        {
+            let mut state = lock(&queue.state);
+            let rates = &mut state.rates;
+            rates.cadence.reset(60);
+            assert!(!rates.quiet_desktop(VideoCounters::default(), idle));
+            assert!(rates.quiet_desktop(VideoCounters::default(), idle));
+            let mut next = 0;
+            rates
+                .set_idle(true, |fps| {
+                    next = fps;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!((next, rates.reason()), (30, DisplayPace::Idle));
+        }
+        let mut repeat = frame(false);
+        repeat.duration = Duration::from_millis(250);
+        queue.push(repeat).unwrap();
+        assert!(!queue.pop().unwrap().motion_after_idle);
+        queue.push(frame(false)).unwrap();
+        assert!(queue.pop().unwrap().motion_after_idle);
+        let mut state = lock(&queue.state);
+        let rates = &mut state.rates;
+        let mut next = 0;
+        rates
+            .set_idle(false, |fps| {
+                next = fps;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!((next, rates.reason()), (60, DisplayPace::Steady));
+        rates.cadence.target = 45;
+        rates.limit = DisplayPace::Viewer;
+        rates
+            .set_idle(true, |fps| {
+                next = fps;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(next, 30);
+        rates
+            .set_idle(false, |fps| {
+                next = fps;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!((next, rates.reason()), (45, DisplayPace::Viewer));
+    }
+
+    #[test]
+    fn samples_use_elapsed_deltas_and_never_cross_visibility_or_origin_changes() {
+        let queue = connected_queue();
+        let first = frame(true);
+        queue.push(first.clone()).unwrap();
+        let start = Instant::now();
+        let mut a = motion(120, 120, 0);
+        a.sent = 100;
+        a.sent_bytes = 900_000;
+        a.capture.target_fps = 60;
+        let mut b = motion(210, 210, 0);
+        b.sent = 187;
+        b.sent_bytes = 2_400_000;
+        b.capture.target_fps = 60;
+        let now = start + Duration::from_millis(1500);
+        {
+            let mut state = lock(&queue.state);
+            let rates = &mut state.rates;
+            assert!(rates.measure(start, a).is_none());
+            assert!(rates.sample(start).is_none());
+            rates.measure(now, b);
+            assert_eq!(
+                rates.sample(now),
+                Some(EncoderSample {
+                    revision: 1,
+                    sent_fps_x10: 580,
+                    target_fps: 60,
+                    encode_us: Some(9000),
+                    bitrate_kbps: 8000,
+                    reason: DisplayPace::Steady,
+                })
+            );
+            assert!(rates.sample(now + MEASUREMENT_EXPIRY + FEEDBACK_WINDOW).is_none());
+        }
+        let mut moved = first.clone();
+        moved.geometry.revision += 1;
+        moved.geometry.rect.x += 30.;
+        queue.push(moved).unwrap();
+        queue.push(first).unwrap();
+        assert_eq!(queue.pop().unwrap().frame.geometry.revision, 2);
+        assert!(queue.pop().is_none());
+        {
+            let mut state = lock(&queue.state);
+            let rates = &mut state.rates;
+            assert!(rates.sample(now).is_none());
+            assert!(rates.measure(now, b).is_none());
+            b.sent += 1;
+            rates.measure(now + FEEDBACK_WINDOW, b);
+            let sample = rates.sample(now + FEEDBACK_WINDOW).unwrap();
+            assert_eq!(sample.revision, 2);
+            assert_eq!(sample.encode_us, None);
+        }
+        let capture = CaptureOwner::default();
+        queue.set_viewer_visible(false, &capture);
+        queue.set_viewer_visible(true, &capture);
+        let mut state = lock(&queue.state);
+        assert!(state.rates.sample(now + FEEDBACK_WINDOW).is_none());
+        assert!(state.rates.measure(now + FEEDBACK_WINDOW * 2, b).is_none());
+        assert!(state.rates.measure(now + FEEDBACK_WINDOW * 6, b).is_none());
+        assert!(state.rates.sample(now + FEEDBACK_WINDOW * 6).is_none());
     }
 
     #[test]
@@ -2134,7 +2587,8 @@ mod tests {
 
     #[test]
     fn desktop_bitrate_tracks_sustained_recovery_and_returns_to_full_quality() {
-        let mut budget = VideoBudget::new();
+        let mut budget = VideoBudget::default();
+        let now = Instant::now();
         let base = VideoCounters::default();
         let clean = VideoCounters {
             packets: 2500,
@@ -2145,30 +2599,30 @@ mod tests {
             keyframe_requests: 1,
             ..clean
         };
-        assert_eq!(budget.observe(base, damaged), None);
-        assert_eq!(budget.observe(base, clean), None);
-        assert_eq!(budget.observe(base, damaged), None);
-        assert_eq!(budget.observe(base, damaged), Some(80));
+        assert_eq!(budget.observe(base, damaged, now), None);
+        assert_eq!(budget.observe(base, clean, now), None);
+        assert_eq!(budget.observe(base, damaged, now), None);
+        assert_eq!(budget.observe(base, damaged, now), Some(80));
         let loss = VideoCounters { repairs: 35, ..clean };
-        assert_eq!(budget.observe(base, loss), None);
-        assert_eq!(budget.observe(base, loss), Some(64));
+        assert_eq!(budget.observe(base, loss, now), None);
+        assert_eq!(budget.observe(base, loss, now), Some(64));
         let burst = VideoCounters {
             keyframe_requests: 3,
             ..clean
         };
-        assert_eq!(budget.observe(base, burst), Some(51));
-        assert_eq!(budget.observe(base, burst), Some(50));
-        assert_eq!(budget.observe(base, burst), None);
+        assert_eq!(budget.observe(base, burst, now), Some(51));
+        assert_eq!(budget.observe(base, burst, now), Some(50));
+        assert_eq!(budget.observe(base, burst, now), None);
         for _ in 0..5 {
-            assert_eq!(budget.observe(base, clean), None);
+            assert_eq!(budget.observe(base, clean, now), None);
         }
-        assert_eq!(budget.observe(base, clean), Some(60));
+        assert_eq!(budget.observe(base, clean, now), Some(60));
         for _ in 0..24 {
-            budget.observe(base, clean);
+            budget.observe(base, clean, now);
         }
         assert_eq!(budget.percent, 100);
         // Negotiation with no media never cuts the initial picture budget.
-        assert_eq!(budget.observe(base, VideoCounters { overflows: 3, ..base }), None);
+        assert_eq!(budget.observe(base, VideoCounters { overflows: 3, ..base }, now), None);
     }
 
     fn cursor_geometry() -> WindowGeometry {
@@ -2279,7 +2733,7 @@ mod tests {
 
     #[test]
     fn queue_counts_queued_and_never_sent_frames() {
-        let queue = FrameQueue::default();
+        let queue = connected_queue();
         let frame = |idr: bool| EncodedFrame {
             data: if idr {
                 vec![0, 0, 0, 1, 0x65, 0]
@@ -2507,22 +2961,28 @@ mod tests {
         }
     }
 
+    fn connected_queue() -> FrameQueue {
+        let queue = FrameQueue::default();
+        queue.start_stream(&CaptureOwner::default());
+        queue
+    }
+
     #[test]
     fn minimizing_drops_predictions_and_restoring_requires_one_new_decodable_chain() {
-        let queue = FrameQueue::default();
+        let queue = connected_queue();
         queue.push(frame(true)).unwrap();
         queue.push(frame(false)).unwrap();
-        assert!(queue.set_viewer_visible(false));
+        assert!(queue.set_viewer_visible(false, &CaptureOwner::default()));
         queue.on_keyframe_request();
         queue.push(frame(true)).unwrap();
         assert!(!queue.take_keyframe_request());
         assert!(queue.pop().is_none());
-        assert!(queue.set_viewer_visible(true));
+        assert!(queue.set_viewer_visible(true, &CaptureOwner::default()));
         assert!(queue.take_keyframe_request());
         queue.push(frame(false)).unwrap();
         assert!(queue.pop().is_none());
         queue.push(frame(true)).unwrap();
-        assert!(!queue.set_viewer_visible(true));
+        assert!(!queue.set_viewer_visible(true, &CaptureOwner::default()));
         assert!(queue.pop().unwrap().idr);
         queue.push(frame(false)).unwrap();
         assert!(!queue.pop().unwrap().idr);
@@ -2530,7 +2990,7 @@ mod tests {
 
     #[test]
     fn starts_on_idr_and_does_not_forward_a_broken_prediction_chain() {
-        let queue = FrameQueue::default();
+        let queue = connected_queue();
         queue.push(frame(false)).unwrap();
         assert!(queue.pop().is_none());
         assert!(queue.take_keyframe_request());
@@ -2559,7 +3019,7 @@ mod tests {
 
     #[test]
     fn feedback_keeps_a_queued_keyframe_and_its_dependants() {
-        let queue = FrameQueue::default();
+        let queue = connected_queue();
         queue.push(frame(true)).unwrap();
         queue.pop().unwrap();
         queue.push(frame(false)).unwrap();
@@ -2578,7 +3038,7 @@ mod tests {
 
     #[test]
     fn a_single_request_covers_in_flight_deltas_and_duplicate_feedback() {
-        let queue = FrameQueue::default();
+        let queue = connected_queue();
         queue.push(frame(true)).unwrap();
         queue.pop().unwrap();
         queue.push(frame(false)).unwrap();
@@ -2596,7 +3056,7 @@ mod tests {
 
     #[test]
     fn overflow_keeps_the_latest_unbroken_chain_without_another_request() {
-        let queue = FrameQueue::default();
+        let queue = connected_queue();
         for idr in [true, false, true, false] {
             queue.push(frame(idr)).unwrap();
         }
@@ -2620,7 +3080,7 @@ mod tests {
 
     #[test]
     fn close_discards_buffer_and_rejects_new_media_work() {
-        let queue = FrameQueue::default();
+        let queue = connected_queue();
         queue.push(frame(true)).unwrap();
         queue.close();
         queue.push(frame(true)).unwrap();
@@ -2628,12 +3088,16 @@ mod tests {
     }
 
     #[test]
-    fn connection_start_discards_preconnection_time() {
+    fn connection_wait_keeps_no_media_or_clock_debt() {
         let queue = FrameQueue::default();
-        for _ in 0..200 {
-            queue.push(frame(false)).unwrap();
+        for i in 0..200 {
+            queue.push(frame(i % 60 == 0)).unwrap();
         }
-        queue.restart();
+        assert!(queue.pop().is_none());
+        assert_eq!(queue.queued.load(Ordering::Relaxed), 0);
+        assert_eq!(queue.overflows.load(Ordering::Relaxed), 0);
+        assert_eq!(queue.skipped.load(Ordering::Relaxed), 0);
+        queue.start_stream(&CaptureOwner::default());
         queue.push(frame(true)).unwrap();
         assert_eq!(queue.pop().unwrap().skipped_duration, Duration::ZERO);
     }

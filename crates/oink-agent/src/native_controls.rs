@@ -3,7 +3,9 @@
 pub mod macos;
 
 use crate::{api::EventFrequency, config::UiLanguage, device_cards::*};
-use oink_foundation::window_share::{DisplayCommand, WindowSession, WindowState, valid_session_id};
+use oink_foundation::window_share::{
+    DisplayCommand, WindowDirection, WindowSession, WindowState, valid_session_id, valid_source_display_key,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -31,11 +33,12 @@ pub struct Model {
     pub tasks: Vec<Item>,
 }
 
-/// The tray needs only the live identity and native visibility, not media or geometry.
+/// Shared projection for ephemeral menu commands and physical shortcuts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplaySwitch {
-    session_id: String,
-    visible: bool,
+    pub(crate) session_id: String,
+    pub(crate) visible: bool,
+    pub(crate) can_move: bool,
 }
 
 pub(crate) fn display_visibility(session: &WindowSession) -> Option<bool> {
@@ -51,9 +54,19 @@ pub(crate) fn display_visibility(session: &WindowSession) -> Option<bool> {
 
 impl DisplaySwitch {
     pub fn from_session(session: &WindowSession) -> Option<Self> {
+        let visible = display_visibility(session)?;
         Some(Self {
-            visible: display_visibility(session)?,
+            visible,
             session_id: session.id.clone(),
+            // A v0.8 workspace is sufficient. Viewer visibility alone never
+            // authorizes an action on the peer's windows.
+            can_move: cfg!(target_os = "macos")
+                && visible
+                && session.direction == WindowDirection::Source
+                && session
+                    .source_display_key
+                    .as_deref()
+                    .is_some_and(valid_source_display_key),
         })
     }
 }
@@ -65,17 +78,17 @@ fn display_action(visible: bool) -> &'static str {
 impl Model {
     pub fn with_display(mut self, language: UiLanguage, display: Option<&DisplaySwitch>) -> Self {
         if let Some(display) = display {
-            let id = display_action(display.visible);
-            self.tasks.insert(
-                0,
-                Item {
-                    id,
-                    command: Some(format!("{id}:{}", display.session_id)),
-                    label: label(language, id).into(),
-                    checked: None,
-                    enabled: true,
-                },
-            );
+            let item = |id| Item {
+                id,
+                command: Some(format!("{id}:{}", display.session_id)),
+                label: label(language, id).into(),
+                checked: None,
+                enabled: true,
+            };
+            self.tasks.insert(0, item(display_action(display.visible)));
+            if display.can_move {
+                self.tasks.insert(1, item("move-window"));
+            }
         }
         self
     }
@@ -104,6 +117,63 @@ pub(crate) fn switch_display(
             message: "display switch is unavailable".into(),
         })?;
     api.window_display_control(session_id.to_owned(), command)
+}
+
+/// A tracked menu or queued key press can outlive its workspace. Never resolve
+/// an old command against the replacement session or reveal a hidden viewer.
+pub(crate) fn move_active_window(api: &dyn crate::api::AgentApi, session_id: &str) -> crate::api::ApiResult<()> {
+    let display = api
+        .window_share_sessions()?
+        .first()
+        .filter(|session| session.id == session_id)
+        .and_then(DisplaySwitch::from_session)
+        .filter(|display| display.can_move)
+        .ok_or_else(|| crate::api::ApiError::Unavailable {
+            message: "No visible extended display for this window".into(),
+        })?;
+    let result = api.window_move_active(display.session_id);
+    // Keep focus on the frontmost app. No window title, peer notification,
+    // helper activation or fallback to another app.
+    #[cfg(target_os = "macos")]
+    if result.is_err()
+        && let Err(error) = notify_move_failed(api)
+    {
+        tracing::warn!(?error, "window move notice unavailable");
+    }
+    result.map(|_| ())
+}
+
+#[cfg(target_os = "macos")]
+fn notify_move_failed(api: &dyn crate::api::AgentApi) -> crate::api::ApiResult<()> {
+    use crate::api::{Notification, NotificationLevel};
+    let prefs = api.ui_preferences()?;
+    if !prefs.notification_level.allows(NotificationLevel::Notice) {
+        return Ok(());
+    }
+    // An unspecified destination follows group pointer focus, possibly a peer.
+    let local = api.overview()?.this_device.id;
+    let Some(screen) = api
+        .layout()?
+        .geometry
+        .screens
+        .into_iter()
+        .filter(|s| s.key.device == local && !s.display.is_virtual)
+        .max_by_key(|s| s.display.is_primary)
+    else {
+        return Ok(());
+    };
+    let system = objc2_foundation::NSLocale::preferredLanguages()
+        .firstObject()
+        .map_or_else(String::new, |s| s.to_string());
+    let language = prefs.ui_language.resolve(&system);
+    api.notify(Notification {
+        level: NotificationLevel::Notice,
+        title: label(language, "move-failed").into(),
+        description: label(language, "move-hint").into(),
+        screen: Some(screen.key),
+        persistent: false,
+    })?;
+    Ok(())
 }
 
 const POINTER_RATES: [(&str, EventFrequency); 4] = [
@@ -257,6 +327,30 @@ fn label(language: UiLanguage, id: &str) -> &'static str {
             "Windows로 전환",
             "切換到 Windows 桌面",
             "Alternar para o Windows",
+        ],
+        "move-window" => [
+            "Move active window between displays",
+            "在扩展屏和 Mac 之间移动当前窗口",
+            "現在のウインドウをディスプレイ間で移動",
+            "디스플레이 간에 현재 윈도우 이동",
+            "在延伸螢幕和 Mac 之間移動目前視窗",
+            "Mover a janela ativa entre telas",
+        ],
+        "move-failed" => [
+            "Couldn't move the active window",
+            "无法移动当前窗口",
+            "現在のウインドウを移動できませんでした",
+            "현재 윈도우를 이동할 수 없습니다",
+            "無法移動目前視窗",
+            "Não foi possível mover a janela ativa",
+        ],
+        "move-hint" => [
+            "Select a movable window outside full screen and try again.",
+            "请选择可移动的非全屏窗口，然后重试。",
+            "フルスクリーンではない移動可能なウインドウを選択して、もう一度お試しください。",
+            "전체 화면이 아닌 이동 가능한 윈도우를 선택하고 다시 시도하세요.",
+            "請選擇可移動的非全螢幕視窗，然後再試一次。",
+            "Escolha uma janela móvel fora da tela cheia e tente novamente.",
         ],
         "display-return" => [
             "Return to extended display",
@@ -610,6 +704,10 @@ pub fn dispatch(api: &dyn crate::api::AgentApi, id: &str) -> crate::api::ApiResu
         switch_display(api, session_id, Some(action))?;
         return Ok(None);
     }
+    if let Some(session_id) = id.strip_prefix("move-window:") {
+        move_active_window(api, session_id)?;
+        return Ok(None);
+    }
     if let Some(rate) = rate_command(id) {
         api.set_input_settings(
             serde_json::from_value(serde_json::json!({"event_frequency": rate})).expect("typed motion frequency"),
@@ -778,9 +876,7 @@ mod tests {
     }
     #[test]
     fn display_menu_follows_native_visibility_and_rejects_obsolete_items() {
-        use oink_foundation::window_share::{
-            DisplayWorkspace, WindowDirection, WindowGeometry, WindowInfo, WindowRect,
-        };
+        use oink_foundation::window_share::{DisplayWorkspace, WindowGeometry, WindowInfo, WindowRect};
         let rect = WindowRect {
             x: -1668.,
             y: 0.,
@@ -848,6 +944,33 @@ mod tests {
             assert!(resolve_display(&session, id, Some(action)).is_none());
             assert!(resolve_display(&session, id, None).is_none());
             session.id = "a".repeat(32);
+        }
+        session.source_display_key = Some("12345678-90AB-CDEF-0123-456789ABCDEF".into());
+        for (direction, visible, eligible) in [
+            (WindowDirection::Source, true, cfg!(target_os = "macos")),
+            (WindowDirection::Source, false, false),
+            (WindowDirection::Viewer, true, false),
+        ] {
+            session.direction = direction;
+            let workspace = session.workspace.as_mut().unwrap();
+            workspace.visible = visible;
+            for enhanced in [false, true] {
+                session.workspace.as_mut().unwrap().enhanced = enhanced;
+                let display = DisplaySwitch::from_session(&session).unwrap();
+                let menu = Model::default().with_display(UiLanguage::English, Some(&display));
+                let command = menu.tasks.iter().find(|task| task.id == "move-window");
+                assert_eq!(command.is_some(), eligible);
+                if let Some(task) = command {
+                    assert_eq!(task.command(), format!("move-window:{}", session.id));
+                    assert!(launch_command([ARGUMENT.into(), task.command().into()]).is_none());
+                    assert!(shell_command(task.command()).is_none());
+                }
+            }
+        }
+        session.direction = WindowDirection::Source;
+        for key in [None, Some("unrelated".into())] {
+            session.source_display_key = key;
+            assert!(!DisplaySwitch::from_session(&session).unwrap().can_move);
         }
         session.display = false;
         assert!(DisplaySwitch::from_session(&session).is_none());
@@ -981,7 +1104,10 @@ mod tests {
 
     #[test]
     fn every_menu_label_is_translated_in_every_language() {
-        const IDS: [&str; 37] = [
+        const IDS: [&str; 40] = [
+            "move-window",
+            "move-failed",
+            "move-hint",
             "display-windows",
             "display-return",
             "pointer-rate",
@@ -1099,6 +1225,9 @@ mod dispatch_tests {
         assert!(dispatch(&node, &format!("display-return:{stale}")).is_err());
         assert!(dispatch(&node, &format!("display-windows:{stale}")).is_err());
         node.on_hotkey(&format!("toggle_display_desktop:{stale}"));
+        assert!(dispatch(&node, &format!("move-window:{stale}")).is_err());
+        node.on_hotkey(&format!("move_active_window:{stale}"));
+        node.on_hotkey("move_active_window");
         assert!(node.window_share_sessions().unwrap().is_empty());
         node.shutdown().await;
     }

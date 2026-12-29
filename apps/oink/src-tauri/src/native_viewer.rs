@@ -3,7 +3,7 @@
 //! top of the page. Nothing buffers them on the way. Windows only; elsewhere,
 //! and whenever this cannot start, the page's own WebRTC receiver shows the stream.
 
-use oink_foundation::window_share::WindowGeometry;
+use oink_foundation::window_share::{ViewerSample, WindowGeometry};
 use oink_present::{CursorBitmap, CursorOverlay, Event, Frame, Presenter, Rect, Stats, Window};
 use oink_video::cursor::{CursorBitmap as SourceBitmap, CursorSample};
 use oink_video::receiver::{ErrorCallback, FrameCallback, ReceivedFrame, Receiver, ReceiverCounters};
@@ -65,6 +65,10 @@ struct State {
     cursor: CursorState,
     /// What the page was last told.
     status: Status,
+    visible: bool,
+    /// A single statistics window cannot describe two geometries or a
+    /// minimize/restore cycle, even if the final picture has the same size.
+    interrupted: bool,
     closed: bool,
 }
 
@@ -128,11 +132,23 @@ impl State {
         if status == self.status {
             return false;
         }
+        self.interrupted |=
+            self.status.presented_revision != 0 && self.status.presented_revision != status.presented_revision;
         self.status = Status {
             sequence: status.sequence + 1,
             ..status
         };
         true
+    }
+
+    fn take_revision(&mut self, stats: &Stats) -> Option<u64> {
+        let interrupted = std::mem::take(&mut self.interrupted);
+        (self.visible
+            && !interrupted
+            && self.status.error.is_none()
+            && self.status.presented_revision != 0
+            && (stats.presented == 0 || stats.picture == (self.geometry.width, self.geometry.height)))
+            .then_some(self.status.presented_revision)
     }
 }
 
@@ -143,7 +159,6 @@ struct Shared {
     label: String,
     state: Mutex<State>,
     cursor_presenter: OnceLock<Weak<Presenter>>,
-    visible: AtomicBool,
 }
 
 impl Shared {
@@ -223,6 +238,7 @@ impl NativeViewer {
     pub async fn start(
         app: &AppHandle,
         label: &str,
+        generation: u32,
         window: Window,
         geometry: WindowGeometry,
         offer: &str,
@@ -236,10 +252,11 @@ impl NativeViewer {
                 error: None,
                 cursor: CursorState::default(),
                 status: Status::default(),
+                visible: false,
+                interrupted: false,
                 closed: false,
             }),
             cursor_presenter: OnceLock::new(),
-            visible: AtomicBool::new(false),
         });
         let keyframes: Arc<OnceLock<Weak<Receiver>>> = Arc::new(OnceLock::new());
         let events = Arc::clone(&shared);
@@ -316,6 +333,7 @@ impl NativeViewer {
         let receiver = Arc::new(receiver);
         let _ = keyframes.set(Arc::downgrade(&receiver));
         tauri::async_runtime::spawn(report(
+            generation,
             Arc::downgrade(&shared),
             Arc::downgrade(&presenter),
             Arc::downgrade(&receiver),
@@ -347,9 +365,15 @@ impl NativeViewer {
     /// visible there if `shown` and a picture exists; hidden, the page's own
     /// status shows through. Without a rectangle it is only hidden.
     pub fn place(&self, rect: Option<Rect>, shown: bool, toolbar_top: Option<i32>) {
-        let status = self.status();
-        let visible = rect.is_some() && shown && status.playing && status.error.is_none();
-        self.shared.visible.store(visible, Ordering::Relaxed);
+        let visible = {
+            let mut state = lock(&self.shared.state);
+            let visible = rect.is_some() && shown && state.status.playing && state.status.error.is_none();
+            if state.visible && !visible {
+                state.interrupted = true;
+            }
+            state.visible = visible;
+            visible
+        };
         match rect {
             Some(rect) => {
                 self.presenter.place(rect, visible);
@@ -393,8 +417,27 @@ fn playback_pressure(stats: &Stats, received: u64, seconds: f64, visible: bool) 
         || (replaced >= 0.15 && (queue >= budget * 0.5 || decode + present >= budget * 0.7))
 }
 
+fn measured_sample(stats: &Stats, revision: u64, seconds: f64, overloaded: bool) -> ViewerSample {
+    let mean = |total: u64, count: u64| {
+        total
+            .saturating_add(count / 2)
+            .checked_div(count)
+            .and_then(|us| u32::try_from(us).ok())
+    };
+    ViewerSample {
+        revision,
+        presented_fps_x10: (stats.presented as f64 * 10. / seconds).round() as u32,
+        decode_us: mean(stats.decode.total_us, stats.decoded),
+        present_us: mean(stats.present.total_us, stats.presented),
+        receive_to_present_us: mean(stats.total.total_us, stats.presented),
+        // Disjoint counters: waiting for a keyframe vs decoded but replaced.
+        dropped: stats.dropped.saturating_add(stats.superseded).min(u64::from(u32::MAX)) as u32,
+        overloaded,
+    }
+}
+
 /// Logs measured rates and per-stage delays once per window while the session lives.
-async fn report(shared: Weak<Shared>, presenter: Weak<Presenter>, receiver: Weak<Receiver>) {
+async fn report(generation: u32, shared: Weak<Shared>, presenter: Weak<Presenter>, receiver: Weak<Receiver>) {
     let mut previous = (Instant::now(), ReceiverCounters::default());
     loop {
         tokio::time::sleep(REPORT_WINDOW).await;
@@ -403,33 +446,37 @@ async fn report(shared: Weak<Shared>, presenter: Weak<Presenter>, receiver: Weak
         else {
             return;
         };
-        let stats = presenter.take_stats();
+        let (stats, visible, revision) = {
+            let mut state = lock(&shared.state);
+            if state.closed {
+                return;
+            }
+            let stats = presenter.take_stats();
+            let revision = state.take_revision(&stats);
+            (stats, state.visible, revision)
+        };
         let current = (Instant::now(), receiver.counters());
         let seconds = current.0.duration_since(previous.0).as_secs_f64().max(0.001);
         let (a, b) = (previous.1, current.1);
         let received = b.assembly.frames.saturating_sub(a.assembly.frames);
-        let visible = shared.visible.load(Ordering::Relaxed);
-        // Report measured presentation, not the requested rate. A rate for
-        // an old picture must never label a newly negotiated resolution.
-        if visible {
-            let revision = {
-                let state = lock(&shared.state);
-                if state.closed {
-                    return;
-                }
-                state.status.presented_revision
-            };
-            if revision != 0 {
-                let fps = (stats.presented as f64 / seconds).round() as u32;
-                let _ = shared.app.emit_to(
-                    EventTarget::webview_window(shared.label.clone()),
-                    "viewer-rate",
-                    (revision, fps),
-                );
-            }
-        }
-        let overloaded = playback_pressure(&stats, received, seconds, visible);
+        let overloaded = playback_pressure(&stats, received, seconds, revision.is_some());
         receiver.set_playback_pressure(overloaded);
+        if let Some(revision) = revision {
+            let sample = measured_sample(&stats, revision, seconds, overloaded);
+            let fps = (stats.presented as f64 / seconds).round() as u32;
+            let _ = shared.app.emit_to(
+                EventTarget::webview_window(shared.label.clone()),
+                "viewer-rate",
+                (revision, fps),
+            );
+            crate::viewer::playback(
+                &shared.app,
+                &shared.label,
+                generation,
+                crate::viewer::PlaybackSource::Native,
+                sample,
+            );
+        }
         let pair = |mean: f64, max: f64| format!("{mean:.1}/{max:.1}");
         tracing::info!(
             view = %shared.label,
@@ -474,6 +521,44 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use oink_foundation::window_share::WindowRect;
+
+    #[test]
+    fn sampling_uses_presented_pictures_and_each_stages_own_denominator() {
+        let mut stats = Stats {
+            presented: 93,
+            decoded: 100,
+            dropped: 2,
+            superseded: 7,
+            ..Stats::default()
+        };
+        stats.decode.total_us = 100 * 3_200;
+        stats.present.total_us = 93 * 1_311;
+        stats.total.total_us = 93 * 10_000 + 60;
+        let sample = measured_sample(&stats, 4, 2., true);
+        assert_eq!(
+            sample,
+            ViewerSample {
+                revision: 4,
+                presented_fps_x10: 465,
+                decode_us: Some(3_200),
+                present_us: Some(1_311),
+                receive_to_present_us: Some(10_001),
+                dropped: 9,
+                overloaded: true,
+            }
+        );
+        assert_eq!(
+            measured_sample(&Stats::default(), 4, 2., false),
+            ViewerSample {
+                revision: 4,
+                ..ViewerSample::default()
+            }
+        );
+        stats.presented = 0;
+        let stalled = measured_sample(&stats, 4, 2., false);
+        assert_eq!(stalled.decode_us, Some(3_200));
+        assert_eq!((stalled.present_us, stalled.receive_to_present_us), (None, None));
+    }
 
     #[test]
     fn playback_feedback_uses_actual_load_and_ignores_idle_or_hidden_pictures() {
@@ -562,6 +647,8 @@ mod tests {
             error: None,
             cursor: CursorState::default(),
             status: Status::default(),
+            visible: true,
+            interrupted: false,
             closed: false,
         };
         assert!(!state.refresh(), "nothing presented yet");
@@ -573,6 +660,7 @@ mod tests {
         state.geometry = geometry(1, Some(900));
         assert!(state.refresh());
         assert_eq!(state.status.presented_revision, 1);
+        assert_eq!(state.take_revision(&Stats::default()), Some(1));
         state.picture = Some(picture(1600, 900, 2500));
         assert!(!state.refresh(), "more pictures of the same revision change nothing");
         // A resize: the old picture keeps playing but no longer counts.
@@ -586,11 +674,22 @@ mod tests {
         state.picture = Some(picture(1920, 1080, 4000));
         assert!(state.refresh());
         assert_eq!(state.status.presented_revision, 2);
+        assert_eq!(state.take_revision(&Stats::default()), None, "mixed geometry window");
+        assert_eq!(
+            state.take_revision(&Stats {
+                presented: 1,
+                picture: (1600, 900),
+                ..Stats::default()
+            }),
+            None
+        );
+        assert_eq!(state.take_revision(&Stats::default()), Some(2));
         state.error.get_or_insert("first".into());
         assert!(state.refresh());
         state.error.get_or_insert("second".into());
         assert!(!state.refresh(), "only the first failure is reported");
         assert_eq!(state.status.error.as_deref(), Some("first"));
+        assert_eq!(state.take_revision(&Stats::default()), None);
         assert_eq!(state.status.sequence, 5, "one step per reported change");
     }
 

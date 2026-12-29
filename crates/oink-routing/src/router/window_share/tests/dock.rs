@@ -129,8 +129,8 @@ fn dock_switch_recompiles_one_portal_and_preserves_native_source_scale() {
     assert_eq!(left(&mac, 500.), Some(ScreenId::new(MAC, EXT)));
     mac.set_window_share_dock(dock(false));
     assert_eq!(left(&mac, 500.), Some(win.clone()));
-    assert_eq!(mac.local_pointer(), Some(MAIN.center()));
-    assert!(matches!(&mac.out[..], [Output::Inject(InjectEvent::MoveTo { pos })] if *pos == MAIN.center()));
+    assert_eq!(mac.local_pointer(), Some(Point::new(0., 500.)));
+    assert!(matches!(&mac.out[..], [Output::Inject(InjectEvent::MoveTo { pos })] if *pos == Point::new(0., 500.)));
     let mut changed = layout();
     changed.screens.last_mut().unwrap().rect.y = 0.1;
     install(&mut mac, &changed);
@@ -208,7 +208,7 @@ fn dock_visibility_releases_terminal_drag_before_rehome_and_ignores_late_input()
     assert!(matches!(&mac.out[..], [
         Output::Inject(InjectEvent::Button { button: MouseButton::Left, pressed: false }),
         Output::Inject(InjectEvent::MoveTo { pos })
-    ] if *pos == MAIN.center()));
+    ] if *pos == Point::new(200., 200.)));
     assert!(!mac.pointer_buttons_held());
     mac.set_window_share_dock(dock(true));
     mac.set_window_share_source(SESSION.into(), WIN, geometry);
@@ -223,6 +223,199 @@ fn dock_visibility_releases_terminal_drag_before_rehome_and_ignores_late_input()
     mac.set_window_share_dock(None);
     assert_eq!(mac.local_pointer(), Some(Point::new(400., 600.)));
     assert!(mac.out.is_empty(), "an earlier W0 point is not the current pointer");
+}
+
+fn docked_terminal() -> Router {
+    let mut mac = seat(MAC);
+    let mut screens = desktops();
+    let bounds = Rect::new(-1440., 0., 1440., 900.);
+    *screens.last_mut().unwrap() = display(EXT, bounds);
+    mac.set_local_displays(screens);
+    mac.set_cursor(Point::new(14., 65.));
+    mac.set_window_share_dock(dock(true));
+    mac.set_window_share_source(
+        SESSION.into(),
+        WIN,
+        WindowGeometry {
+            rect: WindowRect {
+                x: bounds.x,
+                y: bounds.y,
+                width: bounds.w,
+                height: bounds.h,
+            },
+            ..geometry()
+        },
+    );
+    mac.out.clear();
+    mac
+}
+
+fn terminal_input(sequence: u64, event: WindowInputEvent) -> WindowInput {
+    WindowInput {
+        session_id: SESSION.into(),
+        sequence,
+        origin: boot(WIN),
+        geometry_revision: 1,
+        event,
+    }
+}
+
+fn place_and_press(mac: &mut Router) {
+    mac.window_share_input(terminal_input(
+        1,
+        WindowInputEvent::Pointer {
+            u: 39. / 1440.,
+            v: 677. / 900.,
+        },
+    ));
+    mac.window_share_input(terminal_input(
+        2,
+        WindowInputEvent::Button {
+            button: MouseButton::Left,
+            pressed: true,
+        },
+    ));
+    assert!(mac.pointer_buttons_held());
+    assert!(mac.out.contains(&Output::Inject(InjectEvent::MoveTo {
+        pos: Point::new(-1401., 677.)
+    })));
+    mac.out.clear();
+}
+
+#[test]
+fn dock_terminal_placement_never_replaces_remote_exit_and_is_released_before_return() {
+    for disconnect in [false, true] {
+        let mut mac = docked_terminal();
+        mac.become_source(2, WIN);
+        place_and_press(&mut mac);
+        assert_eq!(mac.holder, WIN);
+        assert_eq!(mac.exit_point.as_ref().unwrap().local, Point::new(14., 65.));
+        let entry = if disconnect {
+            mac.retire_boot(boot(WIN));
+            Point::new(14., 65.)
+        } else {
+            let pos = Point::new(1., 677.);
+            mac.input_message(
+                WIN,
+                Message::Control(ControlMsg::FocusEnter {
+                    epoch: 3,
+                    display: "screen".into(),
+                    pos,
+                    scope: Some(mac.new_focus_scope()),
+                    pointer_source: Some(WIN),
+                }),
+                50,
+            );
+            pos
+        };
+        assert_eq!(mac.holder, MAC);
+        assert!(!mac.pointer_buttons_held());
+        let placements: Vec<_> = mac
+            .out
+            .iter()
+            .filter(|o| matches!(o, Output::Inject(_) | Output::RestoreLocal { .. }))
+            .collect();
+        assert!(matches!(&placements[..], [
+            Output::Inject(InjectEvent::Button { button: MouseButton::Left, pressed: false }),
+            Output::RestoreLocal { at },
+        ] if *at == entry));
+        mac.out.clear();
+        mac.window_share_input(terminal_input(3, WindowInputEvent::Pointer { u: 0., v: 0. }));
+        mac.window_share_input(terminal_input(
+            4,
+            WindowInputEvent::Button {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+        ));
+        mac.release_window_share(SESSION);
+        assert_eq!(mac.local_pointer(), Some(entry));
+        assert!(mac.out.is_empty(), "late W0 cannot yank the cursor or double-release");
+    }
+}
+
+#[test]
+fn dock_hide_and_resurface_dont_replay_a_displaced_viewer_position() {
+    let mut mac = docked_terminal();
+    place_and_press(&mut mac);
+    mac.release_window_share(SESSION);
+    mac.set_window_share_dock(dock(false));
+    assert_eq!(mac.local_pointer(), Some(Point::new(14., 65.)));
+    assert!(!mac.reconcile_target_cursor(Point::new(-1401., 677.)));
+    mac.set_window_share_dock(dock(true));
+    assert!(matches!(&mac.out[..], [
+        Output::Inject(InjectEvent::Button { pressed: false, .. }),
+        Output::Inject(InjectEvent::MoveTo { pos }),
+    ] if *pos == Point::new(14., 65.)));
+}
+
+#[test]
+fn dock_native_hold_delays_only_the_withdrawn_pointer_and_cancels_on_reshow() {
+    for restored in [false, true] {
+        let mut mac = docked_terminal();
+        let button = MouseButton::Right;
+        mac.set_cursor(Point::new(-55., 677.));
+        mac.local_button(button, true);
+        mac.set_window_share_dock(dock(false));
+        assert!(
+            !mac.drain_outputs()
+                .iter()
+                .any(|o| matches!(o, Output::Inject(_) | Output::RestoreLocal { .. }))
+        );
+        if restored {
+            mac.set_window_share_dock(dock(true));
+        }
+        mac.local_button(button, false);
+        let output = mac.drain_outputs();
+        let moves: Vec<_> = output
+            .iter()
+            .filter_map(|o| match o {
+                Output::Inject(InjectEvent::MoveTo { pos }) => Some(*pos),
+                _ => None,
+            })
+            .collect();
+        if restored {
+            assert!(moves.is_empty());
+            assert_eq!(mac.local_pointer(), Some(Point::new(-55., 677.)));
+        } else {
+            assert_eq!(moves, [Point::new(0., 677.)]);
+        }
+    }
+}
+
+#[test]
+fn dock_viewer_cannot_drag_an_existing_native_press() {
+    let mut mac = docked_terminal();
+    let button = MouseButton::Right;
+    mac.local_button(button, true);
+    mac.window_share_input(terminal_input(1, WindowInputEvent::Pointer { u: 0.5, v: 0.5 }));
+    assert!(mac.out.is_empty());
+    mac.local_button(button, false);
+    mac.window_share_input(terminal_input(2, WindowInputEvent::Button { button, pressed: true }));
+    assert!(!mac.pointer_buttons_held(), "a refused point cannot seed a later click");
+    mac.window_share_input(terminal_input(3, WindowInputEvent::Pointer { u: 0.5, v: 0.5 }));
+    assert_eq!(mac.local_pointer(), Some(Point::new(-720., 450.)));
+}
+
+#[test]
+fn dock_relocated_native_bounds_reject_stale_press_without_an_orphan_up() {
+    let mut mac = docked_terminal();
+    mac.window_share_input(terminal_input(1, WindowInputEvent::Pointer { u: 0.5, v: 0.5 }));
+    let mut screens = desktops();
+    screens.last_mut().unwrap().bounds = Rect::new(2808., 0., 1440., 900.);
+    mac.set_local_displays(screens);
+    mac.out.clear();
+    mac.window_share_input(terminal_input(
+        2,
+        WindowInputEvent::Button {
+            button: MouseButton::Left,
+            pressed: true,
+        },
+    ));
+    mac.window_share_input(terminal_input(3, WindowInputEvent::Pointer { u: 0.5, v: 0.5 }));
+    mac.release_window_share(SESSION);
+    assert!(!mac.pointer_buttons_held());
+    assert!(mac.out.is_empty());
 }
 
 #[test]
