@@ -16,7 +16,7 @@ Click the Mac menu bar icon to see the connection path and current round-trip ti
 
 Closing the last window releases the UI process after three seconds. The menu bar, device connections and sharing stay active. Use **Quit Oink-H** to stop the host.
 
-### Use a Windows PC as a Mac display (0.9)
+### Use a Windows PC as a Mac display (0.9.1)
 
 Upgrade both devices in place and connect directly on the same LAN. Keep the existing pairing. On the Mac, open the Windows device menu in Oink-H and select **Open extended display**. Allow Oink-H in System Settings → Privacy & Security → Screen & System Audio Recording. Reopen Oink-H if macOS requires it, then start again. Keyboard, mouse and clipboard sharing alone do not require this permission.
 
@@ -27,8 +27,9 @@ Upgrade both devices in place and connect directly on the same LAN. Keep the exi
 - **Move an app window.** With the extension visible, use **Move front window** on the Mac or assign a key chord or mouse side button in Settings → Shortcuts. Press again with that window active to bring it back. No global shortcut is assigned by default. Allow Accessibility on the Mac. Full-screen, minimized and non-movable windows are not eligible.
 - **Resume your workspace.** When you start from this Mac, up to 16 ordinary windows left on the extension can return next time you start from the same Mac to the same paired PC. Only still-open windows that have not moved or resized since their return are eligible. No apps are launched. Move a window back before stopping to leave it on the Mac. A session requested by Windows never automatically sends Mac windows.
 - **Check performance.** Open **Display performance** on either device card or the Windows toolbar. Compare actual viewer FPS to the sending rate and cap. The first-packet-to-present measurement starts at the Windows receiver, not at the Mac keyboard. A dash indicates no current sample, including unavailable decoder timings. Both devices need 0.9 for these readings.
+- **Input to next frame** (both devices on 0.9.1) measures the time from a sampled input to Windows presenting the next fresh picture after delivery on the Mac. It is not a measurement of an app's reaction or physical panel response. Windows input uses one clock. Mac input shows the estimated clock uncertainty. The native viewer needs matching visible frames; idle, missing or old samples show a dash.
 - **Move it separately.** Stop the session and choose **Open as a separate display** in the Mac device menu. Drag the extended display tile or use the arrow keys and Shift for fine adjustments. A 0.7 peer, multiple monitors on the PC or an ambiguous edge use separate placement automatically. New remote controls require 0.8 on both ends.
-- Disconnecting, pausing sharing or quitting removes the virtual display. Oink-H moves ordinary movable windows back to a physical display where possible; macOS handles the rest. Reconnecting does not reopen the display.
+- **Brief outages.** With 0.9.1 on both devices, a network interruption can hold the same desktop and windows for up to eight seconds. Video and remote input stop. Both running apps must reconnect directly and confirm the original pairing, display and permissions. Stop remains available while offline. A stop, pause, revoked grant, changed device or timeout ends the session. Oink-H brings movable windows back where possible. Reconnecting never reopens an ended session. Older peers end the session on disconnect.
 - To let Windows start a session, separately allow that device to request an extended display and send input from its device menu on the Mac. This allows future requests without per-session approval. Leave it off to start only from the Mac.
 
 Adapted from [Meldow v0.4.9](https://github.com/musterkill007/meldow/tree/v0.4.9). The virtual display uses private macOS interfaces that may change with an OS update. Windows needs H.264 decoding and compatible graphics drivers.

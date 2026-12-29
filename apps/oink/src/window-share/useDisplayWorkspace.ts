@@ -3,6 +3,7 @@ import { toast } from 'oink-ui';
 import { ApiFailure, api, shell } from '../api/client';
 import { agent } from '../api/store';
 import type { PermissionItem } from '../api/types';
+import { isLiveDisplay, isReconnecting, type DisplaySession } from '../arrange/extensions';
 import type { Device } from '../devices/types';
 import { problemText, tr } from '../i18n';
 import { viewer, windowShare, type DisplayAccess } from './api';
@@ -68,13 +69,16 @@ function explainNotifications() {
   });
 }
 
-function isLive(session: WindowSession) {
-  return session.display && (session.state === 'connecting' || session.state === 'ready');
+function forProjection(session: WindowSession, prior?: DisplaySession): DisplaySession {
+  if (!prior || !isReconnecting(session) || session.source_display_key
+      || prior.peer !== session.peer || prior.direction !== session.direction) return session;
+  const retainedDisplayKey = prior.source_display_key ?? prior.retainedDisplayKey;
+  return retainedDisplayKey ? { ...session, retainedDisplayKey } : session;
 }
 
 export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', devices: readonly Device[],
   permissions: readonly PermissionItem[] = []) {
-  const [live, setLive] = useState<ReadonlyMap<string, WindowSession>>(new Map());
+  const [live, setLive] = useState<ReadonlyMap<string, DisplaySession>>(new Map());
   const [status, setStatus] = useState<ReadonlyMap<string, ExtendScreenStatus>>(new Map());
   const [grants, setGrants] = useState<DisplayAccess[]>([]);
   const [pending, setPending] = useState<string | null>(null);
@@ -109,8 +113,11 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
       if (!session.display) return;
       if (loading) changed.add(session.id);
       setLive(previous => {
+        const prior = previous.get(session.id);
+        const live = isLiveDisplay(session);
+        if (live && (prior?.workspace?.transport_epoch ?? 0) > (session.workspace?.transport_epoch ?? 0)) return previous;
         const next = new Map(previous);
-        if (isLive(session)) next.set(session.id, session);
+        if (live) next.set(session.id, forProjection(session, prior));
         else next.delete(session.id);
         return next;
       });
@@ -123,10 +130,19 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     });
     void windowShare.sessions().then(sessions => {
       if (!active) return;
-      const initial = (sessions ?? []).filter(s => isLive(s) && !changed.has(s.id));
+      const initial = (sessions ?? []).filter(isLiveDisplay);
       setLive(previous => {
         const next = new Map([...previous].filter(([id]) => changed.has(id)));
-        for (const session of initial) next.set(session.id, session);
+        for (const session of initial) {
+          const current = previous.get(session.id);
+          if (!changed.has(session.id)) next.set(session.id, forProjection(session, current));
+          // A loss event can beat the initial ready snapshot. Borrow only its
+          // verified key, never the older state, SDP or visibility.
+          else if (current && isReconnecting(current) && !current.retainedDisplayKey
+              && (session.workspace?.transport_epoch ?? 0) <= (current.workspace?.transport_epoch ?? 0)) {
+            next.set(session.id, forProjection(current, session));
+          }
+        }
         return next;
       });
     }).catch(() => {}).finally(() => { loading = false; });
@@ -134,7 +150,8 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   }, [enabled, localDeviceId]);
 
   const sessions = useMemo(() => [...live.values()], [live]);
-  const sharing = sessions.some(s => s.direction === 'source' && s.state === 'ready');
+  const reconnecting = sessions.find(s => isReconnecting(s, devices.find(d => d.id === s.peer)));
+  const sharing = sessions.some(s => s.direction === 'source' && (s.state === 'ready' || isReconnecting(s)));
   useEffect(() => { if (sharing) explainNotifications(); }, [sharing]);
   // Updating a video frame must not cause a new profile query. Binding, closing
   // or replacing a display, on the other hand, can change native editability.
@@ -185,7 +202,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   }, [enabled, role, memberIds, peers, localDeviceId]);
 
   const setAccess = (row: DisplayAccess) => {
-    if (saveInFlight.current) return;
+    if (saveInFlight.current || (!row.allowed && reconnecting?.peer === row.peer)) return;
     const current = ++revision.current;
     saveInFlight.current = true;
     setSaving(row.peer);
@@ -215,13 +232,13 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   // workspace reports can change the selected option or switch direction.
   const control = (sessionId: string, command: DisplayCommand) => {
     const session = live.get(sessionId);
-    if (!enabled || !session?.workspace || session.direction !== role || session.state !== 'ready') return;
+    if (!enabled || !session?.workspace || session.direction !== role || session.state !== 'ready' || session === reconnecting) return;
     void windowShare.control(sessionId, command).catch(error =>
       toast.danger({ title: tr('操作失败'), description: describe(error) }));
   };
   const moveActive = (sessionId: string) => {
     const session = live.get(sessionId);
-    if (!enabled || moving || role !== 'source' || session?.direction !== 'source'
+    if (!enabled || moving || role !== 'source' || session?.direction !== 'source' || session === reconnecting
         || !session.display || !session.source_display_key?.trim() || session.state !== 'ready' || !session.workspace?.visible) return;
     setMoving(true);
     void windowShare.moveActive(sessionId).then(result => {
@@ -240,12 +257,11 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
       .catch(error => toast.danger({ title: tr('无法停止扩展屏'), description: describe(error) }));
   };
   const restore = (id: string) => {
-    const session = sessions.find(s => s.direction === 'viewer' && s.peer === id);
-    if (session) void viewer.restore(session.id).catch(error =>
+    const session = sessions.find(s => s.direction === 'viewer' && s.peer === id && s.state === 'ready');
+    if (session && session !== reconnecting) void viewer.restore(session.id).catch(error =>
       toast.danger({ title: tr('无法打开共享窗口'), description: describe(error) }));
   };
   const active = useMemo(() => new Set(sessions.map(s => s.peer)), [sessions]);
-  const connecting = sessions.find(s => s.state === 'connecting')?.peer;
-  return { role, status, active, start, stop, restore, control, grants, saving, setAccess, pending, needsRecording, paused, connecting,
+  return { role, status, active, start, stop, restore, control, grants, saving, setAccess, pending, needsRecording, paused, reconnecting,
     moveActive, moving, live: { localDeviceId, sessions } } as const;
 }

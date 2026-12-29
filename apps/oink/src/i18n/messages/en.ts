@@ -7,6 +7,16 @@ import type { Message } from '../catalog';
  */
 export const en = {
   // window-share/
+  '输入到下一帧呈现': "Input to next frame",
+  '样本数': "Samples",
+  '时钟误差上限': "Clock uncertainty",
+  '同一时钟': "Same clock",
+  '暂无样本': "No recent samples",
+  '从输入到下一帧新画面由 Windows 呈现，不含屏幕发光时间。只统计时间，不记录输入内容。': "From input to the next new frame presented by Windows, excluding panel response. Only timing is measured, not what you type.",
+  '最近没有可用样本。请在扩展屏上滚动页面，让画面发生变化。': "No recent samples. Scroll a page on the extended display to produce new frames.",
+  '正在重连，桌面最多保留 8 秒。': "Reconnecting. Keeping the desktop for up to 8 seconds.",
+  '未能恢复连接，扩展屏已关闭。请检查网络后重新开启。': "The connection could not be restored. Check your network and open the extended display again.",
+  '正在重新连接扩展屏…': "Reconnecting extended display…",
   '在扩展屏和 Mac 之间移动当前窗口': "Move the active window between displays",
   '扩展屏显示时，按快捷键或鼠标侧键移入当前窗口，再按一次移回 Mac': "While the extended display is visible, press a shortcut or mouse side button to send the active window there. Press again to bring it back to your Mac.",
   '扩展屏性能': "Display performance",

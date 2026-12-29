@@ -134,7 +134,7 @@ impl ExtendedScreen {
         Ok((screen, bounds, actual_hz))
     }
 
-    fn bounds(&self) -> Result<WindowRect, String> {
+    pub(super) fn bounds(&self) -> Result<WindowRect, String> {
         self.display
             .bounds()
             .ok_or_else(|| "The extended display has no position".to_string())
@@ -204,12 +204,14 @@ impl ExtendedScreen {
     ) -> Result<(WindowRect, u32), String> {
         self.verify_binding()?;
         let before = self.bounds()?;
-        if let Some(dock) = &self.dock
-            && !node.link_config().is_ok_and(|config| {
-                config.display_dock_current(dock.receipt.target.device, &self.key, &dock.receipt.target.display)
-            })
-        {
-            return Err(NOT_DEDICATED.into());
+        if let Some(dock) = &self.dock {
+            use crate::config_module::DockStatus;
+            let config = node.link_config().map_err(|_| NOT_DEDICATED)?;
+            match config.display_dock_status(dock.receipt.target.device, &self.key, &dock.receipt.target.display) {
+                DockStatus::Current => {}
+                DockStatus::Waiting => return Err(super::request::INTERRUPTED.into()),
+                DockStatus::Revoked => return Err(NOT_DEDICATED.into()),
+            }
         }
         let desktop = node
             .inner

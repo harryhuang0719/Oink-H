@@ -12,6 +12,16 @@ import type { Catalog } from '../catalog';
  */
 export const ptBR: Catalog = {
   // window-share/
+  '输入到下一帧呈现': "Entrada até o próximo quadro",
+  '样本数': "Amostras",
+  '时钟误差上限': "Margem de erro do relógio",
+  '同一时钟': "Mesmo relógio",
+  '暂无样本': "Sem amostras recentes",
+  '从输入到下一帧新画面由 Windows 呈现，不含屏幕发光时间。只统计时间，不记录输入内容。': "Da entrada até a exibição do próximo quadro novo no Windows, sem o tempo de resposta da tela. Só o tempo é medido, não o conteúdo digitado.",
+  '最近没有可用样本。请在扩展屏上滚动页面，让画面发生变化。': "Sem amostras recentes. Role uma página na tela estendida para gerar novos quadros.",
+  '正在重连，桌面最多保留 8 秒。': "Reconectando. A área de trabalho será mantida por até 8 segundos.",
+  '未能恢复连接，扩展屏已关闭。请检查网络后重新开启。': "Não foi possível restabelecer a conexão. Verifique a rede e abra a tela estendida novamente.",
+  '正在重新连接扩展屏…': "Reconectando a tela estendida…",
   '在扩展屏和 Mac 之间移动当前窗口': "Mover a janela ativa entre as telas",
   '扩展屏显示时，按快捷键或鼠标侧键移入当前窗口，再按一次移回 Mac': "Com a tela estendida visível, use um atalho ou botão lateral do mouse para mover a janela ativa para lá. Pressione de novo para voltar ao Mac.",
   '扩展屏性能': "Desempenho da tela",

@@ -25,6 +25,8 @@ pub const DISPLAY_REQUEST_CAPABILITY: &str = "meldow.display-request/1";
 pub const WORKSPACE_CAPABILITY: &str = "oink.display-workspace/1";
 /// Optional bidirectional measurements and adaptive native-density transport.
 pub const ADAPTIVE_DISPLAY_CAPABILITY: &str = "oink.display-adaptive/1";
+/// Exact-session recovery and optional input→presentation correlation.
+pub const CONTINUITY_CAPABILITY: &str = "oink.display-continuity/1";
 pub const DEFAULT_VIDEO_FPS: u32 = 30;
 pub const MAX_VIDEO_FPS: u32 = 240;
 pub const MAX_VIDEO_EDGE: u32 = 4096;
@@ -248,6 +250,8 @@ pub enum WindowDirection {
 pub enum WindowState {
     Connecting,
     Ready,
+    /// Only the original virtual screen is held. No media or input is authorized.
+    Reconnecting,
     Closed,
     Failed,
 }
@@ -302,6 +306,9 @@ pub struct DisplayWorkspace {
     /// Set locally only after negotiating both ends of the live direct link.
     #[serde(default)]
     pub enhanced: bool,
+    /// Zero for legacy sessions, otherwise incremented before replacing transport.
+    #[serde(default)]
+    pub transport_epoch: u32,
     pub visible: bool,
     pub resolution: DisplayResolution,
     pub docked_to: Option<String>,
@@ -311,6 +318,7 @@ impl Default for DisplayWorkspace {
     fn default() -> Self {
         Self {
             enhanced: false,
+            transport_epoch: 0,
             visible: true,
             resolution: DisplayResolution::default(),
             docked_to: None,
@@ -385,9 +393,40 @@ impl ViewerSample {
     }
 }
 
+/// Fresh, successfully packetized pictures only. Time is in the source's
+/// native monotonic capture domain (microseconds modulo 2^32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapturedPoint {
+    pub revision: u64,
+    pub rtp_timestamp: u32,
+    pub captured_us: u32,
+}
+
+/// Local process boundary only. A received or decoded frame is not a presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresentedPoint {
+    pub rtp_timestamp: u32,
+    pub at_us: u32,
+}
+
+/// Input to next freshly captured picture that reached the Windows swap chain.
+/// Remote-clock readings carry their synchronization uncertainty separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputLatency {
+    pub revision: u64,
+    pub input_to_present_us: u32,
+    pub uncertainty_us: u32,
+    pub samples: u32,
+    pub source: WindowDirection,
+}
+
 /// Read-only local IPC view. Each endpoint supplies its own heartbeat RTT.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayPerformance {
+    #[serde(default)]
+    pub latency: Option<InputLatency>,
     pub encoder: Option<EncoderSample>,
     pub viewer: Option<ViewerSample>,
     pub rtt_ms: Option<u32>,

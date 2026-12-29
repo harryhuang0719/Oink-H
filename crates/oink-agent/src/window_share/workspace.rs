@@ -74,6 +74,7 @@ impl Session {
         }
         if workspace.visible != visible {
             self.metrics = Default::default();
+            self.timing = Default::default();
         }
         if workspace.visible && !visible {
             self.drag.finish(Instant::now());
@@ -229,7 +230,7 @@ impl Owner {
                 .is_ok()
     }
 
-    fn local_viewer_display(&self, target: &str) -> bool {
+    pub(super) fn local_viewer_display(&self, target: &str) -> bool {
         self.node
             .link_config()
             .ok()

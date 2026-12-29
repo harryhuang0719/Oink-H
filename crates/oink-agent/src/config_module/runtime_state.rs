@@ -1154,6 +1154,119 @@ mod display_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_dock_reserves_the_exact_slot_but_requires_current_link_facts() {
+        use crate::config_module::runtime::tests::until;
+        use oink_foundation::Point;
+        let nodes = start(same_group(2)).await;
+        let mac = nodes[0].links.id();
+        let boot = nodes[1].links.boot();
+        let peer = boot.device_id;
+        let group = &nodes[0].group;
+        group.initialize_displays(vec![display("main")]).unwrap();
+        nodes[1]
+            .group
+            .call(|owner| {
+                owner
+                    .local
+                    .edit(|raw| {
+                        raw.insert(7, RawValue::from("windows"));
+                        Ok(())
+                    })
+                    .map_err(internal)?;
+                let panel = display("panel");
+                owner.displays_changed(vec![panel.clone()])?;
+                owner.publish_native_arrangement("physical-panel".into(), Some((panel.key, panel.bounds)))?;
+                Ok(())
+            })
+            .unwrap();
+        let target = ScreenId::new(peer, "panel");
+        assert!(
+            until(|| {
+                group.display_workspace_status(boot) == DockStatus::Current
+                    && group.applied().layout.screen(&target).is_some()
+                    && group.members().members.iter().any(|m| {
+                        m.device == peer
+                            && m.facts
+                                .as_ref()
+                                .is_some_and(|f| f.single_native_display().ok().flatten().is_some())
+                    })
+            })
+            .await
+        );
+        group
+            .edit_layout(
+                Box::new(move |layout| {
+                    layout.place_device(mac, Point::default(), 0.001, true);
+                    layout.place_device(peer, Point::new(-0.8, 0.), 0.001, true);
+                }),
+                dto::LayoutSource::Manual,
+            )
+            .unwrap();
+
+        // One actor turn: no network timer can republish the missing facts
+        // or repair an accidental translation between the assertions.
+        let check = group.clone();
+        group
+            .call(move |owner| {
+                let before = check.applied();
+                let receipt = Arc::new(DisplayDock {
+                    source: ScreenId::new(mac, "virtual"),
+                    target,
+                    boot,
+                    viewer: Rect::new(-800., 0., 800., 600.),
+                    roster_digest: before.roster_digest,
+                    viewer_token: "physical-panel".into(),
+                    desktop: before.layout.clone(),
+                });
+                let mut extra = display("virtual");
+                extra.bounds.x = -800.;
+                extra.is_virtual = true;
+                extra.is_primary = false;
+                let actual = vec![display("main"), extra];
+                assert!(check.bind_display_dock(&receipt));
+                owner.displays_after_arrangement(actual.clone(), &[], Some(receipt.clone()))?;
+                let status = || check.display_dock_status(peer, "virtual", "panel");
+                assert_eq!(status(), DockStatus::Current);
+                let link = owner.peer_link(boot).unwrap();
+                let fresh = owner.facts[&peer].clone();
+                let packet = |facts| v1::frame::encode(&Message::ConfigFacts(facts), v1::limits::CONFIG_FRAME).unwrap();
+                // Simulate the predecessor's cached facts surviving a seamless
+                // same-Boot C0 replacement. The new C0 must supply its own proof.
+                crate::node::lock(&owner.shared.display_fact_links).remove(&peer);
+                assert_eq!(status(), DockStatus::Waiting);
+                assert!(!check.display_dock_current(peer, "virtual", "panel"));
+                owner.displays_after_arrangement(actual, &[], Some(receipt.clone()))?;
+                assert!(Arc::ptr_eq(&receipt, &check.display_dock().unwrap()));
+                for device in [mac, peer] {
+                    assert_eq!(
+                        before.layout.device_transform(device),
+                        check.applied().layout.device_transform(device)
+                    );
+                }
+                owner.control(link, &packet((*fresh).clone())).map_err(internal)?;
+                assert_eq!(status(), DockStatus::Current);
+                let mut other_boot = boot;
+                other_boot.nonce[0] ^= 1;
+                assert_eq!(check.display_workspace_status(other_boot), DockStatus::Revoked);
+                assert_eq!(check.display_dock_status(peer, "virtual", "other"), DockStatus::Revoked);
+                // A single unchanged GDI rectangle is not proof of a single
+                // physical panel once the CCD owner withdraws that attestation.
+                let mut clone = fresh.raw().clone();
+                clone.insert(2, (fresh.fact_sequence().unwrap() + 1).write());
+                clone.remove(&25);
+                owner
+                    .control(link, &packet(dto::DeviceFacts::from_raw(clone).unwrap()))
+                    .map_err(internal)?;
+                assert_eq!(status(), DockStatus::Revoked);
+                check.release_display_dock(&receipt);
+                assert!(check.display_dock().is_none());
+                Ok(())
+            })
+            .unwrap();
+        stop(&nodes).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queued_observation_survives_cancellation_without_lending_the_binding_to_a_reopen() {
         use oink_foundation::Point;
         let mut states = same_group(2);
@@ -1181,6 +1294,9 @@ mod display_tests {
                 nonce: [1; 16],
             },
             viewer: Rect::new(-800., 0., 800., 600.),
+            roster_digest: before.roster_digest,
+            viewer_token: "viewer-native".into(),
+            desktop: before.layout.clone(),
         });
         let mut extension = display("virtual");
         extension.is_primary = false;

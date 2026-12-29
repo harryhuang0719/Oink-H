@@ -54,6 +54,28 @@ pub(crate) enum Action {
         id: String,
         sample: ViewerSample,
     },
+    /// These never create a session. Both existing owners must acknowledge
+    /// the replacement generation on the authenticated direct link.
+    Rejoin {
+        id: String,
+        epoch: u32,
+    },
+    Reoffer {
+        id: String,
+        epoch: u32,
+        geometry: WindowGeometry,
+        sdp: String,
+    },
+    Reanswer {
+        id: String,
+        epoch: u32,
+        sdp: String,
+    },
+    Trace {
+        id: String,
+        revision: u64,
+        trace: super::timing::Trace,
+    },
     /// Viewer → source: the picture area the extended display should match.
     ViewerSize {
         id: String,
@@ -78,6 +100,10 @@ impl Action {
             | Self::ViewerState { id, .. }
             | Self::Encoder { id, .. }
             | Self::Playback { id, .. }
+            | Self::Rejoin { id, .. }
+            | Self::Reoffer { id, .. }
+            | Self::Reanswer { id, .. }
+            | Self::Trace { id, .. }
             | Self::Dock { id, .. }
             | Self::ViewerSize { id, .. }
             | Self::Close { id, .. } => id,
@@ -85,7 +111,7 @@ impl Action {
         }
     }
     pub(crate) fn measurement(&self) -> bool {
-        matches!(self, Self::Encoder { .. } | Self::Playback { .. })
+        matches!(self, Self::Encoder { .. } | Self::Playback { .. } | Self::Trace { .. })
     }
     pub(crate) fn valid(&self) -> bool {
         valid_session_id(self.id())
@@ -98,6 +124,12 @@ impl Action {
                     window, geometry, sdp, ..
                 } => window.valid() && geometry.valid() && valid_sdp(sdp),
                 Self::Answer { sdp, .. } => valid_sdp(sdp),
+                Self::Rejoin { epoch, .. } => *epoch > 1,
+                Self::Reoffer {
+                    epoch, geometry, sdp, ..
+                } => *epoch > 1 && geometry.valid() && geometry.rtp_timestamp.is_none() && valid_sdp(sdp),
+                Self::Reanswer { epoch, sdp, .. } => *epoch > 1 && valid_sdp(sdp),
+                Self::Trace { revision, trace, .. } => *revision > 0 && trace.valid(),
                 Self::Geometry {
                     geometry,
                     source_display_key,
@@ -138,6 +170,66 @@ pub(crate) fn decode(message: Message) -> v1::Result<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_cannot_alias_an_initial_offer_or_reuse_an_old_picture_anchor() {
+        let id = "c".repeat(32);
+        let geometry = WindowGeometry {
+            revision: 3,
+            rtp_timestamp: None,
+            rect: WindowRect {
+                x: -1440.,
+                y: 0.,
+                width: 1440.,
+                height: 900.,
+            },
+            width: 2880,
+            height: 1800,
+        };
+        for action in [
+            Action::Rejoin {
+                id: id.clone(),
+                epoch: 2,
+            },
+            Action::Reoffer {
+                id: id.clone(),
+                epoch: 2,
+                geometry,
+                sdp: "v=0".into(),
+            },
+            Action::Reanswer {
+                id: id.clone(),
+                epoch: 2,
+                sdp: "v=0".into(),
+            },
+        ] {
+            assert_eq!(decode(encode(&action).unwrap()).unwrap(), action);
+        }
+        for epoch in [0, 1] {
+            assert!(encode(&Action::Rejoin { id: id.clone(), epoch }).is_err());
+        }
+        assert!(
+            encode(&Action::Reoffer {
+                id: id.clone(),
+                epoch: 2,
+                geometry: WindowGeometry {
+                    rtp_timestamp: Some(100),
+                    ..geometry
+                },
+                sdp: "v=0".into()
+            })
+            .is_err()
+        );
+        assert!(
+            encode(&Action::Reanswer {
+                id,
+                epoch: 2,
+                sdp: "arbitrary".into()
+            })
+            .is_err()
+        );
+        assert!(!v1::registry::BASELINE.contains(&CONTINUITY_CAPABILITY));
+    }
+
     #[test]
     fn display_measurements_are_bounded_and_never_grant_window_control() {
         let id = "8".repeat(32);

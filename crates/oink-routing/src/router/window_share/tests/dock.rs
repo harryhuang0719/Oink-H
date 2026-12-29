@@ -515,6 +515,224 @@ fn dock_remote_mouse_traverses_the_visible_mac_seam_without_a_return_packet() {
     }
 }
 
+fn hold(r: &mut Router) {
+    let peer = if r.me() == MAC { WIN } else { MAC };
+    r.release_window_share(SESSION);
+    assert!(r.hold_window_share(SESSION.into(), MAC, EXT.into(), WIN, 1, boot(peer)));
+}
+
+fn reattach(r: &mut Router, peer: DeviceId, after_us: u64) {
+    assert!(r.attach_input(boot(peer), [8; 16], true, false, FeelProfile::default(), after_us));
+    r.set_peer_os(peer, if peer == MAC { Os::MacOS } else { Os::Windows }, after_us);
+    r.set_peer_displays(
+        peer,
+        if peer == MAC {
+            desktops()
+        } else {
+            vec![display("panel", PANEL)]
+        },
+    );
+    r.peers.get_mut(&peer).unwrap().focus_ready = true;
+    install(r, &layout());
+}
+
+#[test]
+fn dock_1280ms_outage_with_held_input_masks_both_routes_until_same_boot_rebind() {
+    let mut mac = seat(MAC);
+    let mut win = seat(WIN);
+    let mut g = WindowGeometry {
+        rect: WindowRect {
+            x: EXTRA.x,
+            y: EXTRA.y,
+            width: EXTRA.w,
+            height: EXTRA.h,
+        },
+        ..geometry()
+    };
+    mac.set_window_share_dock(dock(true));
+    win.set_window_share_dock(dock(true));
+    mac.set_window_share_source(SESSION.into(), WIN, g);
+    win.set_window_share_surface(MAC, surface());
+    let code = KeyCode::keyboard(4);
+    let key = |pressed| local(InputEvent::Key { code, pressed });
+    let button = |pressed| {
+        local(InputEvent::Button {
+            button: MouseButton::Left,
+            pressed,
+        })
+    };
+    for ev in [key(true), button(true)] {
+        assert_eq!(win.on_local_event(&ev, 20), Disposition::Swallow);
+    }
+    for event in take_window(&mut win) {
+        mac.window_share_input(event);
+    }
+    assert!(mac.pointer_buttons_held());
+    assert!(mac.key_refs.contains_key(&code));
+    mac.out.clear();
+    // The two lanes can retire in either order, even on the same outage.
+    mac.retire_boot(boot(WIN));
+    assert_eq!(left(&mac, 500.), None);
+    hold(&mut mac);
+    hold(&mut win);
+    win.retire_boot(boot(MAC));
+    assert!(!mac.pointer_buttons_held() && mac.key_refs.is_empty());
+    assert_eq!(mac.local_pointer(), Some(Point::new(200., 200.)));
+    assert_eq!(
+        mac.out
+            .iter()
+            .filter(|e| matches!(e, Output::Inject(InjectEvent::Button { pressed: false, .. })))
+            .count(),
+        1
+    );
+    assert_eq!(
+        mac.out
+            .iter()
+            .filter(|e| matches!(e, Output::Inject(InjectEvent::Key { pressed: false, .. })))
+            .count(),
+        1
+    );
+    assert!(
+        !win.layout
+            .gap_topology()
+            .unwrap()
+            .screens()
+            .iter()
+            .any(|s| s.id.display == EXT)
+    );
+    assert!(!mac.reconcile_target_cursor(EXTRA.center()));
+    for (owner, peer) in [(&mut mac, WIN), (&mut win, MAC)] {
+        owner.tick(1_280_000);
+        reattach(owner, peer, 1_280_000);
+        assert!(!owner.set_window_share_dock(dock(true)), "attach is not resume");
+        owner.window_share_opening();
+    }
+    assert_eq!(left(&mac, 500.), None, "no window between Opening and Dock");
+    let mut fresh = surface();
+    fresh.geometry_revision = 2;
+    win.set_window_share_surface(MAC, fresh.clone());
+    assert!(win.window_share.viewer.is_none());
+    assert!(mac.set_window_share_dock(dock(true)));
+    assert!(win.set_window_share_dock(dock(true)));
+    assert_eq!(left(&mac, 500.), Some(ScreenId::new(MAC, EXT)));
+    assert!(!mac.layout.contains_device(WIN));
+    assert_eq!(win.on_local_event(&key(false), 1_280_001), Disposition::Swallow);
+    assert_eq!(win.on_local_event(&button(false), 1_280_002), Disposition::Swallow);
+    win.set_window_share_surface(MAC, surface());
+    mac.set_window_share_source(SESSION.into(), WIN, g);
+    assert!(win.window_share.viewer.is_none() && mac.window_share.terminal.is_none());
+    g.revision = 2;
+    mac.set_window_share_source(SESSION.into(), WIN, g);
+    win.set_window_share_surface(MAC, fresh);
+    win.set_window_share_surface(MAC, surface());
+    assert_eq!(win.on_local_event(&key(true), 1_280_003), Disposition::Swallow);
+    mac.out.clear();
+    // A stale Release cannot erase a new press or poison its sequence.
+    mac.window_share_input(terminal_input(900, WindowInputEvent::Release));
+    for event in take_window(&mut win) {
+        mac.window_share_input(event);
+    }
+    mac.window_share_input(terminal_input(901, WindowInputEvent::Release));
+    assert!(mac.key_refs.contains_key(&code));
+    assert_eq!(win.on_local_event(&key(false), 1_280_004), Disposition::Swallow);
+    for event in take_window(&mut win) {
+        mac.window_share_input(event);
+    }
+    assert!(mac.key_refs.is_empty());
+}
+
+#[test]
+fn undocked_hold_is_local_only_and_does_not_create_a_dock_or_revive_a_closed_session() {
+    let mut mac = seat(MAC);
+    let base = mac.layout.clone();
+    assert!(!mac.set_window_share_dock(None));
+    hold(&mut mac);
+    assert_eq!(left(&mac, 500.), None);
+    assert!(base.contains_device(WIN));
+    assert!(
+        base.gap_topology()
+            .unwrap()
+            .screens()
+            .iter()
+            .any(|s| s.id.display == EXT)
+    );
+    mac.window_share_opening();
+    assert!(Arc::ptr_eq(&mac.layout, &base));
+    assert!(!mac.hold_window_share(SESSION.into(), MAC, EXT.into(), WIN, 1, boot(WIN)));
+    assert!(mac.hold_window_share(SESSION.into(), MAC, EXT.into(), WIN, 2, boot(WIN)));
+    assert!(mac.set_window_share_dock(None));
+    assert_eq!(left(&mac, 500.), Some(ScreenId::new(WIN, "panel")));
+    mac.set_window_share_source(
+        SESSION.into(),
+        WIN,
+        WindowGeometry {
+            revision: 3,
+            ..geometry()
+        },
+    );
+    assert!(mac.window_share.terminal.is_none());
+    assert!(!mac.set_window_share_dock(None));
+    mac.window_share_opening();
+    assert!(Arc::ptr_eq(&mac.layout, &base));
+}
+
+#[test]
+fn dock_recovery_keeps_minimized_viewer_hidden_and_rejects_a_replacement_boot() {
+    let mut mac = seat(MAC);
+    mac.set_window_share_dock(dock(false));
+    hold(&mut mac);
+    assert_eq!(left(&mac, 500.), None);
+    mac.window_share_opening();
+    assert!(mac.set_window_share_dock(dock(false)));
+    assert_eq!(left(&mac, 500.), Some(ScreenId::new(WIN, "panel")));
+    assert!(!mac.reconcile_target_cursor(EXTRA.center()));
+    assert!(mac.hold_window_share(SESSION.into(), MAC, EXT.into(), WIN, 2, boot(WIN)));
+    mac.admit_boot(Boot {
+        nonce: [19; 16],
+        ..boot(WIN)
+    });
+    mac.window_share_opening();
+    assert!(!mac.set_window_share_dock(dock(true)));
+    assert_eq!(left(&mac, 500.), None);
+    mac.set_window_share_source(
+        SESSION.into(),
+        WIN,
+        WindowGeometry {
+            revision: 3,
+            ..geometry()
+        },
+    );
+    assert!(mac.window_share.terminal.is_none());
+}
+
+#[test]
+fn dock_missing_facts_balance_terminal_drag_before_the_hold_is_delivered() {
+    let mut mac = docked_terminal();
+    place_and_press(&mut mac);
+    mac.set_peer_displays(WIN, Vec::new());
+    assert!(!mac.pointer_buttons_held());
+    assert_eq!(mac.local_pointer(), Some(Point::new(14., 65.)));
+    assert!(matches!(
+        &mac.out[..2],
+        [
+            Output::Inject(InjectEvent::Button { pressed: false, .. }),
+            Output::Inject(InjectEvent::MoveTo { .. }),
+        ]
+    ));
+    mac.out.clear();
+    mac.window_share_input(terminal_input(
+        3,
+        WindowInputEvent::Key {
+            code: KeyCode::keyboard(4),
+            pressed: true,
+        },
+    ));
+    assert!(mac.out.is_empty());
+    hold(&mut mac);
+    mac.set_peer_displays(WIN, vec![display("panel", PANEL)]);
+    assert_eq!(left(&mac, 500.), None);
+}
+
 #[test]
 fn dock_close_before_enumeration_does_not_resurrect_a_ghost_portal() {
     let mut mac = seat(MAC);

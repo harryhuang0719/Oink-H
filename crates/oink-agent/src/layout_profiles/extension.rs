@@ -72,7 +72,10 @@ impl Node {
     pub(super) fn display_position_locked(&self) -> bool {
         #[cfg(test)]
         if let Some(view) = crate::node::lock(&self.inner.profiles.extension_fixture).as_ref() {
-            return view.state == WindowState::Ready && view.workspace.as_ref().is_some_and(|w| w.docked_to.is_some());
+            return view.state == WindowState::Reconnecting
+                || view.workspace.as_ref().is_some_and(|w| {
+                    w.docked_to.is_some() || view.state == WindowState::Connecting && w.transport_epoch > 1
+                });
         }
         self.inner.window_share.get().is_some_and(|h| h.docked())
             || self.link_config().is_ok_and(|config| config.display_dock().is_some())

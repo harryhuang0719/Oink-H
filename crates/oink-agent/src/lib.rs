@@ -41,6 +41,12 @@ pub mod telemetry;
 mod usage_days;
 mod wallpaper;
 mod window_share;
+
+/// Shared with the local native presentation process. This is the platform
+/// capture clock, not wall time or a per-process Instant epoch.
+pub fn display_clock_us() -> u32 {
+    oink_input::source_time::capture_time().0
+}
 #[cfg(any(windows, test))]
 mod windows_permissions;
 #[cfg(windows)]

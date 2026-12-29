@@ -146,7 +146,7 @@ mod probe {
         // starts on another one while this thread keeps answering messages.
         let window = Window::create(parent.0 as isize)?;
         let starting = std::thread::spawn(move || {
-            Presenter::start(window, Arc::new(move |event| sink.lock().unwrap().push(event)))
+            Presenter::start(window, Arc::new(move |event| sink.lock().unwrap().push(event)), None)
         });
         while !starting.is_finished() {
             pump();
@@ -207,6 +207,7 @@ mod probe {
                     width,
                     height,
                     rtp_timestamp,
+                    ..
                 } => Some((*width, *height, *rtp_timestamp)),
                 _ => None,
             })

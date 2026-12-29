@@ -2,7 +2,7 @@
 //! space. Resolve that collision on the dedicated display before the layout
 //! observer gets a chance to translate a whole computer.
 use crate::{
-    config_module::{AppliedState, ConfigModule, DisplayDock},
+    config_module::{AppliedState, ConfigModule, DisplayDock, DockStatus},
     node::{Inner, Node, lock},
 };
 use oink_display::{
@@ -308,6 +308,9 @@ impl ConfigModule {
             target,
             boot,
             viewer,
+            roster_digest: state.roster_digest,
+            viewer_token: facts.native_arrangement_token().ok()??.0,
+            desktop: state.layout.clone(),
         })
     }
 
@@ -315,27 +318,80 @@ impl ConfigModule {
     /// published extent for one observer turn. Either extent is valid as long
     /// as it still occupies the original seam on the same two live devices.
     pub(crate) fn display_dock_current(&self, peer: DeviceId, key: &str, target: &str) -> bool {
-        let Some(dock) = self.display_dock() else { return false };
+        self.display_dock_status(peer, key, target) == DockStatus::Current
+    }
+
+    pub(crate) fn display_dock_status(&self, peer: DeviceId, key: &str, target: &str) -> DockStatus {
+        let Some(dock) = self.display_dock() else {
+            return DockStatus::Revoked;
+        };
         let state = self.applied();
         if dock.source.display != key
+            || dock.target.device != peer
             || dock.target.display != target
-            || self.dock_candidate(&state, dock.source.device, peer, key).as_ref() != Some(&*dock)
+            || state.paused
+            || state.emergency
+            || state.roster_digest != dock.roster_digest
+            || !self.display_members_current()
+            || !dock.same_desktop(&state.layout, &self.local_displays().displays)
+            || !state.live_owners.get(&dock.source.device).is_some_and(|owner| {
+                owner.screen_shared
+                    && state.layout.screen(&dock.source).is_some_and(|source| {
+                        owner.screen(source).enabled && dock.seam(&state).is_some_and(|seam| seam.touches(source.local))
+                    })
+            })
         {
-            return false;
+            return DockStatus::Revoked;
         }
-        let Some(source) = state.layout.screen(&dock.source) else {
-            return false;
-        };
-        let local = self.local_displays();
-        local
-            .displays
-            .iter()
-            .any(|d| d.key == key && d.is_virtual && !d.is_primary)
-            && dock.seam(&state).is_some_and(|seam| seam.touches(source.local))
+        // Retain the receipt while C0 catches up. Only a new authenticated
+        // single-panel observation can change Waiting to Current.
+        let status = self.display_workspace_status(dock.boot);
+        if status != DockStatus::Current {
+            return status;
+        }
+        let current = self.dock_candidate(&state, dock.source.device, peer, key);
+        if !current.is_some_and(|candidate| {
+            candidate.boot == dock.boot
+                && candidate.target == dock.target
+                && candidate.viewer == dock.viewer
+                && candidate.viewer_token == dock.viewer_token
+        }) {
+            // A loss can race the snapshot reads. A positive disagreement on
+            // a still-live link (including withdrawn CCD proof) is terminal.
+            return match self.display_workspace_status(dock.boot) {
+                DockStatus::Waiting => DockStatus::Waiting,
+                _ => DockStatus::Revoked,
+            };
+        }
+        DockStatus::Current
     }
 }
 
 impl DisplayDock {
+    fn same_desktop(&self, layout: &Layout, local: &[oink_display::DisplayInfo]) -> bool {
+        let anchors = self.desktop.screens.iter().filter(|s| s.id != self.source);
+        let physical = anchors.clone().filter(|s| s.id.device == self.source.device);
+        layout.screens.len() == anchors.clone().count() + 1
+            && local.len() == physical.clone().count() + 1
+            && local
+                .iter()
+                .any(|d| d.key == self.source.display && d.is_virtual && !d.is_primary)
+            && anchors.clone().all(|s| {
+                layout.screen(&s.id).is_some_and(|now| {
+                    now.local == s.local
+                        && now.rect == s.rect
+                        && now.primary == s.primary
+                        && now.device_hidden == s.device_hidden
+                        && now.screen_hidden == s.screen_hidden
+                })
+            })
+            && physical.clone().all(|s| {
+                local
+                    .iter()
+                    .any(|d| d.key == s.id.display && !d.is_virtual && d.is_primary == s.primary && d.bounds == s.local)
+            })
+    }
+
     pub(super) fn candidate(node: &Node, peer: DeviceId, key: &str) -> Option<Self> {
         let group = node.link_config().ok()?;
         if group.display_dock().is_some()

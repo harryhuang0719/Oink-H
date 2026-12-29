@@ -9,6 +9,7 @@ import type { ResolutionRequest } from './api';
 const native = vi.hoisted(() => ({
   attach: vi.fn(), answer: vi.fn(), bounds: vi.fn(), stop: vi.fn(), fullscreen: vi.fn(), stats: vi.fn(),
   ready: vi.fn(), close: vi.fn(), unlisten: vi.fn(), minimize: vi.fn(), performance: vi.fn(),
+  interrupted: vi.fn(),
   session: null as null | ((event: { payload: WindowSession }) => void),
   picture: null as null | ((event: { payload: NativeStatus }) => void),
   toolbar: null as null | ((event: { payload: boolean }) => void),
@@ -39,7 +40,7 @@ class Peer extends EventTarget {
   iceGatheringState = 'complete';
   connectionState = 'new';
   localDescription: RTCSessionDescriptionInit | null = null;
-  ontrack: ((event: { track: Pick<MediaStreamTrack, 'kind'>; streams: MediaStream[] }) => void) | null = null;
+  ontrack: ((event: { track: Pick<MediaStreamTrack, 'kind' | 'stop'>; streams: MediaStream[] }) => void) | null = null;
   onconnectionstatechange: (() => void) | null = null;
   close = vi.fn(() => { this.connectionState = 'closed'; });
   setRemoteDescription = vi.fn(async (_description: RTCSessionDescriptionInit) => {});
@@ -68,12 +69,13 @@ beforeEach(() => {
   localStorage.clear();
   vi.stubGlobal('__OINK_WINDOW_GENERATION__', 7);
   sequence = 0;
-  native.attach.mockResolvedValue({ session: session(), language: 'en' });
+  native.attach.mockReset().mockResolvedValue({ session: session(), language: 'en' });
   native.answer.mockImplementation(async () => {
     native.session?.({ payload: { ...session(), state: 'ready', offer_sdp: null } });
   });
   native.bounds.mockResolvedValue(undefined);
   native.stop.mockResolvedValue(undefined);
+  native.interrupted.mockResolvedValue(undefined);
   native.fullscreen.mockResolvedValue(undefined);
   native.minimize.mockResolvedValue(undefined);
   native.stats.mockResolvedValue(undefined);
@@ -124,7 +126,7 @@ it('can receive and play video after the answer acknowledgement removes the offe
   const stream = { id: 'window-video' } as MediaStream;
   const element = view.container.querySelector('video')!;
   await act(async () => {
-    peer.ontrack?.({ track: { kind: 'video' }, streams: [stream] });
+    peer.ontrack?.({ track: { kind: 'video', stop: vi.fn() }, streams: [stream] });
   });
   expect(element.srcObject).toBe(stream);
   fireEvent.playing(element);
@@ -339,6 +341,195 @@ const waiting: NativeStatus = { sequence: 0, playing: false, presented_revision:
 
 const workspace = { visible: true, resolution: 'fixed_1200p' as const, docked_to: null };
 const request: ResolutionRequest = { session_id: session().id, generation: 7, epoch: 3, resolution: 'fixed_1800p' };
+
+function capable(epoch: number, state: WindowSession['state'], visible = true): WindowSession {
+  const base = session();
+  return { ...base, state, offer_sdp: state === 'connecting' ? `offer-${epoch}` : null,
+    geometry: { ...base.geometry, revision: epoch },
+    workspace: { ...workspace, enhanced: true, transport_epoch: epoch, visible } };
+}
+
+it('retires the native picture and ignores stale status, deadlines and offers through a fast restore', async () => {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 800, height: 600 } as DOMRect);
+  native.attach.mockResolvedValueOnce({ session: capable(1, 'ready'), language: 'en', control_epoch: 1,
+    native: { ...waiting, transport_epoch: 1, playing: true, presented_revision: 1 } });
+  native.attach.mockResolvedValueOnce({ session: capable(2, 'connecting'), language: 'en', control_epoch: 3,
+    native: { ...waiting, transport_epoch: 2 } });
+  const view = await openViewer();
+  const latest = () => native.bounds.mock.calls.at(-1)?.[0];
+  expect(latest().media_ready).toBe(true);
+  const select = view.getByRole('combobox') as HTMLSelectElement;
+  fireEvent.change(select, { target: { value: 'follow' } });
+  await act(async () => fireEvent.click(view.getByText('Full screen')));
+  await publishSession(capable(2, 'reconnecting'));
+  expect(latest().media_ready).toBe(false);
+  expect(view.getByRole('status')).toBeTruthy();
+  expect(select.disabled).toBe(true);
+  expect(view.getByRole('button', { name: 'Exit full screen' })).toBeTruthy();
+  fireEvent.keyDown(window, { key: 'F8' });
+  expect(native.minimize).toHaveBeenCalledOnce();
+  await publishSession(capable(1, 'ready'));
+  await publishSession(capable(2, 'connecting'));
+  await publishSession(capable(2, 'connecting'));
+  await publishSession(capable(2, 'ready', false));
+  await publishSession(capable(2, 'reconnecting'));
+  await publishPicture({ transport_epoch: 1, sequence: 99, playing: true, presented_revision: 2, error: 'retired decoder' });
+  await act(async () => { await vi.advanceTimersByTimeAsync(40_000); });
+  expect(native.attach).toHaveBeenCalledTimes(2);
+  expect(native.attach).toHaveBeenLastCalledWith('follow', 2);
+  expect(native.stop).not.toHaveBeenCalled();
+  expect(native.fullscreen).toHaveBeenCalledOnce();
+  expect(latest().media_ready).toBe(false);
+  await publishSession(capable(2, 'ready'));
+  await publishPicture({ transport_epoch: 2, sequence: 1, playing: true, presented_revision: 2, error: null });
+  expect(latest()).toMatchObject({ media_ready: true, geometry_revision: 2, control_epoch: 3, transport: 'follow' });
+  expect(select.disabled).toBe(false);
+  expect(Peer.instances).toHaveLength(0);
+});
+
+it('never lets a late attach or an old frame claim a newer page receiver', async () => {
+  native.attach.mockResolvedValueOnce({ session: capable(1, 'connecting'), language: 'en', control_epoch: 1 });
+  native.answer.mockResolvedValue(undefined);
+  native.attach.mockImplementationOnce(async () => {
+    native.session?.({ payload: capable(3, 'reconnecting') });
+    native.session?.({ payload: capable(3, 'connecting') });
+    return { session: capable(2, 'connecting'), language: 'en',
+      native: { ...waiting, transport_epoch: 2, error: 'old decoder' } };
+  });
+  native.attach.mockResolvedValueOnce({ session: capable(3, 'connecting'), language: 'en', control_epoch: 5 });
+  const view = await openViewer();
+  expect(native.answer).toHaveBeenCalledExactlyOnceWith('receiver-answer', 1);
+  const old = view.container.querySelector('video')!;
+  const first = Peer.instances[0];
+  const stop = vi.fn();
+  act(() => first.ontrack?.({ track: { kind: 'video', stop }, streams: [{} as MediaStream] }));
+  await publishSession(capable(1, 'ready'));
+  await publishSession(capable(2, 'reconnecting'));
+  expect(first.close).toHaveBeenCalledOnce();
+  expect(stop).toHaveBeenCalledOnce();
+  expect(old.srcObject).toBeNull();
+  await publishSession(capable(2, 'connecting'));
+  await publishSession(capable(3, 'ready'));
+  fireEvent.playing(old);
+  expect(view.getByRole('status')).toBeTruthy();
+  expect(native.answer).toHaveBeenCalledTimes(2);
+  expect(native.answer).toHaveBeenLastCalledWith('receiver-answer', 3);
+  expect(Peer.instances[1].setRemoteDescription).toHaveBeenCalledExactlyOnceWith({ type: 'offer', sdp: 'offer-3' });
+  expect(Peer.instances[1].close).not.toHaveBeenCalled();
+  expect(native.stop).not.toHaveBeenCalled();
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+  expect(native.stop).toHaveBeenCalledExactlyOnceWith(false, 3);
+});
+
+it('withdraws page input until the replacement actually presents its own first matching frame', async () => {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 800, height: 600 } as DOMRect);
+  native.attach.mockResolvedValueOnce({ session: capable(1, 'connecting'), language: 'en', control_epoch: 1 });
+  native.attach.mockResolvedValueOnce({ session: capable(2, 'connecting'), language: 'en', control_epoch: 3 });
+  native.answer.mockResolvedValue(undefined);
+  let frame!: VideoFrameRequestCallback;
+  Object.defineProperty(HTMLVideoElement.prototype, 'requestVideoFrameCallback', {
+    configurable: true, value: (callback: VideoFrameRequestCallback) => { frame = callback; return 1; },
+  });
+  Object.defineProperty(HTMLVideoElement.prototype, 'cancelVideoFrameCallback', { configurable: true, value: () => {} });
+  try {
+    const view = await openViewer();
+    const play = () => {
+      const video = view.container.querySelector('video')!;
+      Object.defineProperties(video, { videoWidth: { value: 800 }, videoHeight: { value: 600 } });
+      fireEvent.playing(video);
+    };
+    const latest = () => native.bounds.mock.calls.at(-1)?.[0];
+    const picture = { presentedFrames: 1, width: 800, height: 600, rtpTimestamp: 1 } as VideoFrameCallbackMetadata;
+    await publishSession(capable(1, 'ready'));
+    play();
+    act(() => frame(0, picture));
+    expect(latest().media_ready).toBe(true);
+    const retired = frame;
+    await publishSession(capable(2, 'reconnecting'));
+    expect(latest().media_ready).toBe(false);
+    await publishSession(capable(2, 'connecting'));
+    await publishSession(capable(2, 'ready'));
+    play();
+    act(() => retired(1, picture));
+    expect(latest().media_ready).toBe(false);
+    act(() => frame(2, picture));
+    expect(latest()).toMatchObject({ geometry_revision: 2, control_epoch: 3, media_ready: true });
+  } finally {
+    cleanup();
+    delete (HTMLVideoElement.prototype as Partial<HTMLVideoElement>).requestVideoFrameCallback;
+    delete (HTMLVideoElement.prototype as Partial<HTMLVideoElement>).cancelVideoFrameCallback;
+  }
+});
+
+it('handles a fast replacement that overtakes the very first attachment', async () => {
+  native.attach.mockImplementationOnce(async () => {
+    native.session?.({ payload: capable(2, 'reconnecting') });
+    native.session?.({ payload: capable(2, 'connecting') });
+    return { session: capable(1, 'connecting'), language: 'en', control_epoch: 1 };
+  });
+  native.attach.mockResolvedValueOnce({ session: capable(2, 'connecting'), language: 'en', control_epoch: 3 });
+  native.answer.mockResolvedValue(undefined);
+  await openViewer();
+  expect(native.answer).toHaveBeenCalledExactlyOnceWith('receiver-answer', 2);
+  expect(native.attach).toHaveBeenCalledTimes(2);
+  expect(Peer.instances).toHaveLength(1);
+  expect(Peer.instances[0].setRemoteDescription).toHaveBeenCalledExactlyOnceWith({ type: 'offer', sdp: 'offer-2' });
+});
+
+it('lets the agent arbitrate a page transport loss and respects an explicit close during retention', async () => {
+  native.attach.mockResolvedValueOnce({ session: capable(1, 'connecting'), language: 'en', control_epoch: 1 });
+  native.answer.mockResolvedValue(undefined);
+  const view = await openViewer();
+  await publishSession(capable(1, 'ready'));
+  const peer = Peer.instances[0];
+  peer.connectionState = 'failed';
+  act(() => peer.onconnectionstatechange?.());
+  expect(native.interrupted).toHaveBeenCalledExactlyOnceWith(1);
+  expect(native.stop).not.toHaveBeenCalled();
+  await publishSession(capable(2, 'reconnecting'));
+  fireEvent.click(view.getByText('Stop extended display'));
+  await publishSession(capable(2, 'connecting'));
+  expect(native.stop).toHaveBeenCalledExactlyOnceWith();
+  expect(native.attach).toHaveBeenCalledOnce();
+  expect(Peer.instances).toHaveLength(1);
+});
+
+it('does not turn a native transport loss into a terminal stop, but stops for a decoder failure', async () => {
+  native.attach.mockResolvedValueOnce({ session: capable(1, 'ready'), language: 'en', native: { ...waiting, transport_epoch: 1 } });
+  const view = await openViewer();
+  await publishPicture({ ...waiting, sequence: 1, transport_epoch: 1, transport_error: true, error: 'ice' });
+  expect(view.queryByRole('alert')).toBeNull();
+  expect(native.stop).not.toHaveBeenCalled();
+  expect(native.interrupted).not.toHaveBeenCalled();
+  await publishPicture({ ...waiting, sequence: 2, transport_epoch: 1, transport_error: false, error: 'decoder' });
+  expect(native.stop).toHaveBeenCalledExactlyOnceWith(false, 1);
+  expect(view.getByRole('alert')).toBeTruthy();
+});
+
+it('retires an old deadline while the agent owns the grace period and never reopens after expiry', async () => {
+  native.attach.mockResolvedValueOnce({ session: capable(1, 'ready'), language: 'en',
+    native: { ...waiting, transport_epoch: 1 } });
+  const view = await openViewer();
+  await act(async () => { await vi.advanceTimersByTimeAsync(29_999); });
+  await publishSession(capable(2, 'reconnecting'));
+  await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+  expect(view.getByRole('status').textContent).toBe('Reconnecting extended display…');
+  expect(native.stop).not.toHaveBeenCalled();
+  await publishSession({ ...capable(2, 'failed'), workspace: null });
+  await publishSession(capable(2, 'connecting'));
+  expect(view.getByRole('alert')).toBeTruthy();
+  expect(native.attach).toHaveBeenCalledOnce();
+  expect(native.stop).not.toHaveBeenCalled();
+});
+
+it('keeps a legacy page transport failure terminal', async () => {
+  await openViewer();
+  const peer = Peer.instances[0];
+  peer.connectionState = 'failed';
+  act(() => peer.onconnectionstatechange?.());
+  expect(native.stop).toHaveBeenCalledExactlyOnceWith(false);
+  expect(native.interrupted).not.toHaveBeenCalled();
+});
 
 it.each(['fixed_1800p', 'follow'] as const)('primes %s before the native answer without a transient default', async mode => {
   const current = { ...session(), workspace: { ...workspace, enhanced: true }, state: 'ready' as const };

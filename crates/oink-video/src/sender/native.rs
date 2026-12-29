@@ -2,7 +2,9 @@ use crate::capture::{self, CaptureSession, EncodedFrame};
 use crate::cursor::{CHANNEL_LABEL, CursorBitmap, CursorMessage, CursorSample};
 use crate::receiver::CURSOR_SDP_HINT;
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use oink_foundation::window_share::{DisplayPace, EncoderSample, MAX_SDP_BYTES, WindowGeometry};
+use oink_foundation::window_share::{
+    CapturedPoint, DisplayPace, EncoderSample, MAX_SDP_BYTES, MAX_VIDEO_FPS, WindowGeometry,
+};
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::interceptor::{Attribute, Interceptor, PacerBuilder, Packet, Registry, Slot, StreamInfo, TaggedPacket};
 use rtc::media::Sample;
@@ -198,10 +200,15 @@ struct Signaling {
 }
 
 impl Sender {
-    /// Captures display `display` at `geometry` (its global rectangle and encoded size).
+    /// The initial rate is the lesser of the fitted request and the verified display clock.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Capture mode, route, cursor ownership and callbacks are supplied together before streaming starts"
+    )]
     pub async fn start(
         display: u32,
         geometry: WindowGeometry,
+        initial_fps: u32,
         peer_address: SocketAddr,
         owns_cursor_hide: fn() -> bool,
         viewer_pointer: Arc<AtomicBool>,
@@ -220,7 +227,7 @@ impl Sender {
             #[cfg(feature = "test-support")]
             fixture: false,
         };
-        let mut sender = Self::new(bind, on_geometry, on_error, Some(cursor)).await?;
+        let mut sender = Self::new(bind, initial_fps, on_geometry, on_error, Some(cursor)).await?;
         sender.cursor_geometry = Some(cursor_geometry);
         lock(&sender.frames.state).rates.revision = geometry.revision;
         *lock(&sender.state.size) = (geometry.width, geometry.height);
@@ -231,6 +238,7 @@ impl Sender {
             capture::start_display(
                 display,
                 geometry,
+                initial_fps,
                 Arc::new(move |frame| {
                     if !state.closed.load(Ordering::Acquire)
                         && let Err(error) = frames.push(frame)
@@ -272,10 +280,12 @@ impl Sender {
 
     async fn new(
         bind: SocketAddr,
+        initial_fps: u32,
         on_geometry: GeometryCallback,
         on_error: ErrorCallback,
         cursor: Option<CursorSource>,
     ) -> Result<Self> {
+        let frames = Arc::new(FrameQueue::new(initial_fps)?);
         let runtime = tokio::runtime::Handle::try_current().context("window video needs the agent runtime")?;
         let (connection_state, _) = watch::channel(ConnectionState::Pending);
         let (gathering, _) = watch::channel(false);
@@ -291,7 +301,6 @@ impl Sender {
         let mut random = [0_u8; 4];
         getrandom::fill(&mut random).map_err(|error| anyhow!("cannot generate video stream identity: {error}"))?;
         let ssrc = u32::from_ne_bytes(random).max(1);
-        let markers = Arc::new(FrameMarkers::default());
         let codec = RTCRtpCodecParameters {
             rtp_codec: RTCRtpCodec {
                 mime_type: MIME_TYPE_H264.to_owned(),
@@ -318,13 +327,12 @@ impl Sender {
         let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
         #[cfg(feature = "test-support")]
         let wire_loss = Arc::new(AtomicU64::new(0));
-        let frames = Arc::new(FrameQueue::default());
         // Pace originals before the NACK cache. Repairs bypass the pacing
         // backlog so they can still meet the receiver's 40 ms deadline.
         let registry = registry.with(
             Slot::from(4500),
             PacerBuilder::new()
-                .with_target_bitrate(pacing_bps(DEFAULT_FRAME_RATE) as f64)
+                .with_target_bitrate(pacing_bps(initial_fps) as f64)
                 .with_burst_bits((BURST_BYTES * 8) as f64)
                 .with_queue_limit(4096)
                 .build(),
@@ -346,8 +354,9 @@ impl Sender {
                 write: VecDeque::new(),
                 ssrc,
                 last_timestamp: None,
+                discard_picture: false,
                 last_geometry: None,
-                markers: Arc::clone(&markers),
+                frames: Arc::clone(&frames),
                 on_geometry,
                 state: Arc::clone(&state),
                 playout_delay_id: Arc::clone(&playout_delay_id),
@@ -426,7 +435,6 @@ impl Sender {
             track,
             rtp_sender,
             ssrc,
-            markers,
             playout_delay_id,
             cursor,
         }));
@@ -516,7 +524,9 @@ impl Sender {
     /// Keep the peer connection, geometry and screen alive when the window
     /// is minimized. Do not send an old prediction chain on restoration.
     pub fn set_viewer_visible(&self, visible: bool) -> Result<()> {
-        self.state.check_open()?;
+        if visible {
+            self.state.check_open()?;
+        }
         self.frames.set_viewer_visible(visible, &self.capture);
         Ok(())
     }
@@ -524,17 +534,14 @@ impl Sender {
     /// The viewer's rate ceiling, already fitted to the video dimensions.
     /// Repeated viewport reports must not undo a pressure-induced reduction.
     pub fn set_frame_rate(&self, fps: u32) -> Result<()> {
-        ensure!((30..=240).contains(&fps), "display rate must be between 30 and 240 fps");
+        validate_frame_rate(fps)?;
         self.state.check_open()?;
         let mut frames = lock(&self.frames.state);
         if frames.rates.cadence.requested != fps {
             let session = lock(&self.capture).clone().context("display capture is not running")?;
-            session.set_frame_rate(fps)?;
-            frames.rates.cadence.reset(fps);
-            frames.rates.idle = false;
-            frames.rates.limit = DisplayPace::Steady;
-            frames.rates.clear_measurements();
-            self.frames.pacing_update.store(pacing_bps(fps), Ordering::Release);
+            frames
+                .rates
+                .set_ceiling(fps, &self.frames.pacing_update, |fps| session.set_frame_rate(fps))?;
         }
         Ok(())
     }
@@ -551,7 +558,12 @@ impl Sender {
             );
             let capture = lock(&self.capture);
             let session = capture.as_ref().context("display capture is not running")?;
-            frames.rates.set_idle(false, |fps| session.set_frame_rate(fps))?;
+            if *lock(&self.state.size) != (geometry.width, geometry.height) {
+                let requested = frames.rates.cadence.requested;
+                frames
+                    .rates
+                    .set_ceiling(requested, &self.frames.pacing_update, |fps| session.set_frame_rate(fps))?;
+            }
             session.resize(geometry)?;
             self.frames.change_revision(&mut frames, geometry.revision);
         }
@@ -568,6 +580,15 @@ impl Sender {
         let mut frames = lock(&self.frames.state);
         if frames.rates.recent.is_some() && !frames.rates.idle {
             frames.rates.budget.input.update(Instant::now(), rtt_ms, loss_pct);
+        }
+    }
+
+    /// Append the fresh pictures accepted by the transport since the last poll.
+    /// A matching viewer presentation is still required before measuring latency.
+    pub fn drain_presentations(&self, out: &mut Vec<CapturedPoint>) {
+        let mut frames = lock(&self.frames.state);
+        if !self.state.closed.load(Ordering::Acquire) {
+            frames.markers.drain(Instant::now(), out);
         }
     }
 
@@ -600,20 +621,26 @@ impl Sender {
     /// Supplies real encoded fixtures to the same WebRTC sender, without opening
     /// screen capture. Available only to explicitly enabled verification tools.
     #[cfg(feature = "test-support")]
-    pub async fn from_encoded(on_geometry: GeometryCallback, on_error: ErrorCallback) -> Result<(Self, EncodedInput)> {
-        Self::from_encoded_source(on_geometry, on_error, None).await
+    pub async fn from_encoded(
+        initial_fps: u32,
+        on_geometry: GeometryCallback,
+        on_error: ErrorCallback,
+    ) -> Result<(Self, EncodedInput)> {
+        Self::from_encoded_source(initial_fps, on_geometry, on_error, None).await
     }
 
     /// Supplies fixture video and a sampled cursor without opening screen capture.
     #[cfg(feature = "test-support")]
     pub async fn from_encoded_with_cursor(
         geometry: WindowGeometry,
+        initial_fps: u32,
         sample: impl FnMut(WindowGeometry) -> Option<CursorSample> + Send + 'static,
         on_geometry: GeometryCallback,
         on_error: ErrorCallback,
     ) -> Result<(Self, EncodedInput)> {
         let (_, rect) = watch::channel(geometry);
         Self::from_encoded_source(
+            initial_fps,
             on_geometry,
             on_error,
             Some(CursorSource {
@@ -629,11 +656,19 @@ impl Sender {
 
     #[cfg(feature = "test-support")]
     async fn from_encoded_source(
+        initial_fps: u32,
         on_geometry: GeometryCallback,
         on_error: ErrorCallback,
         cursor: Option<CursorSource>,
     ) -> Result<(Self, EncodedInput)> {
-        let sender = Self::new(SocketAddr::from(([127, 0, 0, 1], 0)), on_geometry, on_error, cursor).await?;
+        let sender = Self::new(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            initial_fps,
+            on_geometry,
+            on_error,
+            cursor,
+        )
+        .await?;
         let input = EncodedInput {
             frames: Arc::clone(&sender.frames),
             state: Arc::clone(&sender.state),
@@ -801,6 +836,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WireObserver {
 
     fn handle_write(&mut self, packet: TaggedPacket) -> std::result::Result<(), Self::Error> {
         if matches!(packet.message.packet, Packet::Rtp(_)) {
+            // Includes repairs and originals that had already entered the pacer.
+            if self.frames.hidden.load(Ordering::Acquire) {
+                return Ok(());
+            }
             self.frames.packets.fetch_add(1, Ordering::Relaxed);
             if packet.message.has(&Attribute::Retransmission) {
                 self.frames.repairs.fetch_add(1, Ordering::Relaxed);
@@ -891,7 +930,7 @@ struct CursorLink {
 }
 
 impl CursorLink {
-    async fn prepare(mut self, state: &State, capture: &CaptureOwner) -> Option<Self> {
+    async fn prepare(mut self, state: &State, capture: &CaptureOwner, frames: &FrameQueue) -> Option<Self> {
         if !state.cursor_advertised.load(Ordering::Acquire) {
             let _ = self.channel.close().await;
             return None;
@@ -904,7 +943,7 @@ impl CursorLink {
         };
         if ready {
             let geometry = *self.source.rect.borrow();
-            if self.source.sample(geometry).await.is_some() {
+            if frames.hidden.load(Ordering::Acquire) || self.source.sample(geometry).await.is_some() {
                 match self.source.set_embedded(capture, false).await {
                     Ok(()) => {
                         tracing::info!("window cursor is sent independently of video");
@@ -948,8 +987,13 @@ impl CursorLink {
                         continue;
                     }
                     let geometry = *self.source.rect.borrow_and_update();
-                    let Some(sample) = self.source.sample(geometry).await else { break };
-                    match latest.send(self.channel.as_ref(), geometry.revision, sample).await {
+                    let sample = self.source.sample(geometry).await;
+                    // AppKit may have blocked while the viewer was minimized.
+                    if frames.hidden.load(Ordering::Acquire) || state.closed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let Some(sample) = sample else { break };
+                    match latest.send(self.channel.as_ref(), geometry.revision, sample, &frames.hidden).await {
                         Ok(true) => last_progress = Instant::now(),
                         Ok(false) if last_progress.elapsed() < CURSOR_BACKLOG_TIMEOUT => {},
                         _ => break,
@@ -957,7 +1001,9 @@ impl CursorLink {
                 }
             }
         }
-        let _ = send_cursor(self.channel.as_ref(), &CursorMessage::Disabled).await;
+        if !frames.hidden.load(Ordering::Acquire) && !state.closed.load(Ordering::Acquire) {
+            let _ = send_cursor(self.channel.as_ref(), &CursorMessage::Disabled).await;
+        }
         let _ = self.channel.close().await;
         if !state.closed.load(Ordering::Acquire) {
             match self.source.set_embedded(capture, true).await {
@@ -1007,8 +1053,14 @@ impl CursorPublisher {
     }
 
     /// False means the last unsent update can be replaced by the next sample.
-    async fn send(&mut self, channel: &dyn DataChannel, revision: u64, sample: CursorSample) -> Result<bool> {
-        if channel.outstanding_bytes().await? >= CURSOR_MOTION_BUFFER_LIMIT {
+    async fn send(
+        &mut self,
+        channel: &dyn DataChannel,
+        revision: u64,
+        sample: CursorSample,
+        hidden: &AtomicBool,
+    ) -> Result<bool> {
+        if channel.outstanding_bytes().await? >= CURSOR_MOTION_BUFFER_LIMIT || hidden.load(Ordering::Acquire) {
             return Ok(false);
         }
         let now = Instant::now();
@@ -1042,6 +1094,9 @@ impl CursorPublisher {
             last_revision == revision && last_point == point && now.duration_since(sent) < CURSOR_POSITION_REFRESH
         }) {
             return Ok(true);
+        }
+        if hidden.load(Ordering::Acquire) {
+            return Ok(false);
         }
         let sequence = self.sequence.wrapping_add(1);
         if !send_cursor(
@@ -1079,7 +1134,6 @@ struct MediaTask {
     track: Arc<TrackLocalStaticSample>,
     rtp_sender: Arc<dyn RtpSender>,
     ssrc: u32,
-    markers: Arc<FrameMarkers>,
     playout_delay_id: Arc<AtomicU8>,
     cursor: Option<CursorLink>,
 }
@@ -1093,7 +1147,6 @@ async fn run_media(task: MediaTask) {
         track,
         rtp_sender,
         ssrc,
-        markers,
         playout_delay_id,
         cursor,
     } = task;
@@ -1104,13 +1157,12 @@ async fn run_media(task: MediaTask) {
         track: &track,
         rtp_sender: &rtp_sender,
         ssrc,
-        markers: &markers,
         playout_delay_id: &playout_delay_id,
     };
     match wait_connected(&state).await {
         Ok(true) => {
             let cursor = match cursor {
-                Some(cursor) => cursor.prepare(&state, &capture).await,
+                Some(cursor) => cursor.prepare(&state, &capture, &frames).await,
                 None => None,
             };
             let video = async {
@@ -1159,7 +1211,6 @@ struct Media<'a> {
     track: &'a TrackLocalStaticSample,
     rtp_sender: &'a Arc<dyn RtpSender>,
     ssrc: u32,
-    markers: &'a FrameMarkers,
     playout_delay_id: &'a AtomicU8,
 }
 
@@ -1171,10 +1222,9 @@ async fn send_frames(media: Media<'_>) -> Result<()> {
         track,
         rtp_sender,
         ssrc,
-        markers,
         playout_delay_id,
     } = media;
-    let parameters = rtp_sender.get_parameters().await?.rtp_parameters;
+    let parameters = rtp_sender.get_parameters().await.map_err(track_error)?.rtp_parameters;
     // Zero while the receiver did not accept the extension; it then buffers as it sees fit.
     let playout_delay = parameters
         .header_extensions
@@ -1219,26 +1269,25 @@ async fn send_frames(media: Media<'_>) -> Result<()> {
             capture.request_keyframe();
         }
         if let Some(queued) = frames.pop() {
-            if queued.motion_after_idle {
-                let mut state = lock(&frames.state);
-                if let Some(session) = lock(capture).as_ref()
-                    && let Err(error) = state.rates.set_idle(false, |fps| session.set_frame_rate(fps))
-                {
-                    tracing::warn!(%error, "could not resume display cadence");
-                }
-            }
-            let frame = queued.frame;
             if !queued.skipped_duration.is_zero() {
                 // The pinned H.264 packetizer advances its clock for an empty
                 // sample without generating packets or sequence-number holes.
                 // Advance before the recovery IDR, not on the following frame.
                 let skipped = Sample {
                     duration: queued.skipped_duration,
-                    ..Sample::new(frame.timestamp)
+                    ..Sample::new(queued.frame.timestamp)
                 };
-                track.sample_writer(ssrc, payload_type).write_sample(&skipped).await?;
+                track
+                    .sample_writer(ssrc, payload_type)
+                    .write_sample(&skipped)
+                    .await
+                    .map_err(track_error)?;
             }
-            markers.push(frame.geometry)?;
+            if !lock(&frames.state).markers.push(&queued)? {
+                frames.skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let frame = queued.frame;
             let sample = Sample {
                 data: frame.data.into(),
                 duration: frame.duration,
@@ -1247,12 +1296,16 @@ async fn send_frames(media: Media<'_>) -> Result<()> {
             tokio::select! {
                 _ = state.closed() => return Ok(()),
                 result = tokio::time::timeout(WRITE_TIMEOUT, track.sample_writer(ssrc, payload_type).write_sample(&sample)) => {
-                    result.context("window video send timed out")??;
+                    result.context("window video send timed out")?.map_err(track_error)?;
+                    let mut queue = lock(&frames.state);
+                    queue.markers.submitted();
                     frames.sent.fetch_add(1, Ordering::Relaxed);
                     frames.sent_bytes.fetch_add(sample.data.len() as u64, Ordering::Relaxed);
                     if queued.idr {
                         frames.sent_keyframes.fetch_add(1, Ordering::Relaxed);
-                        frames.sent_revision.store(frame.geometry.revision, Ordering::Release);
+                        if queued.generation == queue.markers.generation {
+                            frames.sent_revision.store(frame.geometry.revision, Ordering::Release);
+                        }
                     }
                 }
             }
@@ -1263,6 +1316,23 @@ async fn send_frames(media: Media<'_>) -> Result<()> {
             _ = frames.changed.notified() => {}
             event = track.poll() => handle_feedback(event, frames)?,
         }
+    }
+}
+
+fn track_error(error: webrtc::error::Error) -> anyhow::Error {
+    use webrtc::error::Error;
+    match error {
+        Error::ErrConnectionClosed => anyhow!("window video connection closed"),
+        // The pinned static track flattens the packet errors for an entire
+        // sample. A closed driver channel can win the race with track.poll().
+        Error::Other(detail)
+            if detail.starts_with("SendError(")
+                || detail.lines().next() == Some("bind failed")
+                || detail.lines().next() == Some("track is not binding yet") =>
+        {
+            anyhow!("window video track ended")
+        }
+        error => error.into(),
     }
 }
 
@@ -1400,6 +1470,7 @@ struct FrameQueue {
 #[derive(Default)]
 struct Frames {
     frames: VecDeque<QueuedFrame>,
+    markers: FrameMarkers,
     connected: bool,
     rates: RateMonitor,
     chain: Chain,
@@ -1409,7 +1480,7 @@ struct Frames {
 
 struct QueuedFrame {
     frame: EncodedFrame,
-    motion_after_idle: bool,
+    generation: u64,
     skipped_duration: Duration,
     idr: bool,
 }
@@ -1439,6 +1510,17 @@ impl Frames {
 }
 
 impl FrameQueue {
+    fn new(initial_fps: u32) -> Result<Self> {
+        validate_frame_rate(initial_fps)?;
+        let queue = Self::default();
+        {
+            let mut state = lock(&queue.state);
+            state.frames.reserve_exact(FRAME_QUEUE_LIMIT);
+            state.rates.cadence.reset(initial_fps);
+        }
+        Ok(queue)
+    }
+
     fn start_stream(&self, capture: &CaptureOwner) {
         let mut state = lock(&self.state);
         if state.closed {
@@ -1460,11 +1542,21 @@ impl FrameQueue {
             return false;
         }
         self.invalidate(&mut state);
+        state.markers.invalidate();
         state.rates.clear_measurements();
         self.sent_revision.store(0, Ordering::Release);
         if state.connected
             && let Some(session) = lock(capture).as_ref()
         {
+            if visible {
+                let requested = state.rates.cadence.requested;
+                if let Err(error) = state
+                    .rates
+                    .set_ceiling(requested, &self.pacing_update, |fps| session.set_frame_rate(fps))
+                {
+                    tracing::warn!(%error, "could not restore display cadence");
+                }
+            }
             session.set_viewer_visible(visible);
             if visible {
                 state.chain = Chain::Requested(Instant::now());
@@ -1481,10 +1573,13 @@ impl FrameQueue {
         if frame.data.is_empty() || frame.data.len() > MAX_ACCESS_UNIT_BYTES || !frame.geometry.valid() {
             return Err("invalid window video frame".into());
         }
-        if frame.duration.is_zero() || frame.duration > Duration::from_secs(10) {
+        // A duration shorter than one 90 kHz tick aliases the next picture's RTP timestamp.
+        if frame.duration < Duration::from_nanos(1_000_000_000_u64.div_ceil(90_000))
+            || frame.duration > Duration::from_secs(10)
+        {
             return Err("invalid window video frame duration".into());
         }
-        let idr = contains_idr(&frame.data);
+        let idr = picture_is_idr(&frame.data).ok_or_else(|| "window video frame has no picture".to_owned())?;
         let mut state = lock(&self.state);
         if !state.connected || state.closed || self.hidden.load(Ordering::Acquire) {
             return Ok(());
@@ -1526,10 +1621,14 @@ impl FrameQueue {
             state.chain = Chain::Ready;
             let skipped_duration = state.skipped_duration;
             state.skipped_duration = Duration::ZERO;
-            let motion_after_idle = state.rates.idle && motion_interval(frame.duration);
+            if frame.captured_us.is_some() {
+                state.rates.idle = false;
+                state.rates.quiet = 0;
+            }
+            let generation = state.markers.generation;
             state.frames.push_back(QueuedFrame {
                 frame,
-                motion_after_idle,
+                generation,
                 skipped_duration,
                 idr,
             });
@@ -1586,6 +1685,7 @@ impl FrameQueue {
 
     fn change_revision(&self, state: &mut Frames, revision: u64) {
         self.invalidate(state);
+        state.markers.invalidate();
         state.rates.revision = revision;
         state.rates.clear_measurements();
     }
@@ -1593,6 +1693,8 @@ impl FrameQueue {
     fn close(&self) {
         let mut state = lock(&self.state);
         state.closed = true;
+        self.hidden.store(true, Ordering::Release);
+        state.markers.invalidate();
         state.rates.clear_measurements();
         state.frames.clear();
         drop(state);
@@ -1650,6 +1752,14 @@ fn rate(previous: u64, current: u64, elapsed: Duration) -> f64 {
         return 0.0;
     }
     current.saturating_sub(previous) as f64 / seconds
+}
+
+fn validate_frame_rate(fps: u32) -> Result<()> {
+    ensure!(
+        (DEFAULT_FRAME_RATE..=MAX_VIDEO_FPS).contains(&fps),
+        "display rate must be between 30 and 240 fps"
+    );
+    Ok(())
 }
 
 /// Allow a shorter delivery budget at high refresh without enlarging the
@@ -1890,12 +2000,6 @@ impl VideoBudget {
     }
 }
 
-/// Native idle repeats are at least 250 ms apart. After a long pause the
-/// first new picture is sent immediately, the second wakes full cadence.
-fn motion_interval(duration: Duration) -> bool {
-    duration < Duration::from_millis(200)
-}
-
 #[derive(Default)]
 struct RateMonitor {
     revision: u64,
@@ -1912,6 +2016,7 @@ impl RateMonitor {
     fn clear_measurements(&mut self) {
         self.recent = None;
         self.sample = None;
+        self.idle = false;
         self.quiet = 0;
         self.cadence.stressed = 0;
         self.cadence.stable = 0;
@@ -1940,21 +2045,21 @@ impl RateMonitor {
         }
     }
 
-    // The hardware guard already limits static pictures to ~4 fps. Reduce
-    // timer wakeups too, but keep the encoder ceiling and RTP pacer ready.
-    fn set_idle(&mut self, idle: bool, schedule: impl FnOnce(u32) -> Result<()>) -> Result<()> {
-        if idle == self.idle {
-            return Ok(());
+    fn set_ceiling(&mut self, fps: u32, pacer: &AtomicU64, schedule: impl FnOnce(u32) -> Result<()>) -> Result<()> {
+        if self.cadence.target != fps {
+            schedule(fps)?;
+            pacer.store(pacing_bps(fps), Ordering::Release);
         }
-        if self.cadence.target > DEFAULT_FRAME_RATE {
-            schedule(if idle { DEFAULT_FRAME_RATE } else { self.cadence.target })?;
-        }
-        self.idle = idle;
-        self.quiet = 0;
+        self.cadence.reset(fps);
+        self.limit = DisplayPace::Steady;
+        self.clear_measurements();
         Ok(())
     }
 
-    fn quiet_desktop(&mut self, a: VideoCounters, b: VideoCounters) -> bool {
+    // Idle is a measurement, not a mode change. Native capture already
+    // throttles static repeats. Keep the negotiated clock for the very first
+    // motion after a pause, without reconfiguring ScreenCaptureKit or VT.
+    fn observe_idle(&mut self, a: VideoCounters, b: VideoCounters) {
         if b.capture.screen_frames.saturating_sub(a.capture.screen_frames) <= 1
             && b.capture.repeated > a.capture.repeated
         {
@@ -1962,7 +2067,11 @@ impl RateMonitor {
         } else {
             self.quiet = 0;
         }
-        self.quiet >= 2
+        if self.quiet >= 2 {
+            self.idle = true;
+        } else if b.capture.screen_frames > a.capture.screen_frames {
+            self.idle = false;
+        }
     }
 
     fn measure(&mut self, now: Instant, b: VideoCounters) -> Option<(VideoCounters, Duration)> {
@@ -1998,11 +2107,7 @@ impl RateMonitor {
         session: &CaptureSession,
         pacer: &AtomicU64,
     ) {
-        let expected = if self.idle {
-            DEFAULT_FRAME_RATE
-        } else {
-            self.cadence.target
-        };
+        let expected = self.cadence.target;
         if b.capture.target_fps != a.capture.target_fps || b.capture.target_fps != u64::from(expected) {
             // Switching modes can mix two cadences and a new IDR in one tick.
             self.cadence.stressed = 0;
@@ -2011,12 +2116,7 @@ impl RateMonitor {
             self.budget.input = InputPressure::default();
             return;
         }
-        let quiet = self.quiet_desktop(a, b);
-        if (quiet || (self.idle && b.capture.screen_frames > a.capture.screen_frames))
-            && let Err(error) = self.set_idle(quiet, |fps| session.set_frame_rate(fps))
-        {
-            tracing::warn!(%error, "could not schedule idle cadence change");
-        }
+        self.observe_idle(a, b);
         let old = self.budget.percent;
         if let Some(percent) = self.budget.observe(a, b, now) {
             if let Err(error) = session.set_bitrate_percent(percent) {
@@ -2032,9 +2132,7 @@ impl RateMonitor {
             self.cadence.stable = 0;
         }
         if let Some((next, why)) = self.cadence.observe(a, b, now, elapsed, self.budget.congested) {
-            if !self.idle
-                && let Err(error) = session.set_frame_rate(next)
-            {
+            if let Err(error) = session.set_frame_rate(next) {
                 tracing::warn!(%error, next, "could not schedule display rate change");
                 return;
             }
@@ -2159,9 +2257,19 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
     }
 }
 
-fn contains_idr(data: &[u8]) -> bool {
-    data.windows(4)
-        .any(|window| window[..3] == [0, 0, 1] && window[3] & 0x1f == 5)
+/// A parameter-set-only access unit can produce no RTP and would steal
+/// the next picture's marker. Stop at the first constrained-baseline slice.
+fn picture_is_idr(data: &[u8]) -> Option<bool> {
+    data.windows(4).find_map(|window| {
+        if window[..3] != [0, 0, 1] {
+            return None;
+        }
+        match window[3] & 0x1f {
+            1 => Some(false),
+            5 => Some(true),
+            _ => None,
+        }
+    })
 }
 
 fn is_keyframe_request(packet: &dyn rtc::rtcp::Packet) -> bool {
@@ -2175,8 +2283,9 @@ struct MediaObserver {
     write: VecDeque<TaggedPacket>,
     ssrc: u32,
     last_timestamp: Option<u32>,
+    discard_picture: bool,
     last_geometry: Option<WindowGeometry>,
-    markers: Arc<FrameMarkers>,
+    frames: Arc<FrameQueue>,
     on_geometry: GeometryCallback,
     state: Arc<State>,
     /// The negotiated playout-delay extension ID, 0 while there is none.
@@ -2215,23 +2324,33 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for MediaObserver {
             && rtp.header.ssrc == self.ssrc
         {
             rtp.header
-                .set_extension(playout_delay_id, PLAYOUT_DELAY_NONE.to_vec().into())?;
+                .set_extension(playout_delay_id, PLAYOUT_DELAY_NONE.as_slice().into())?;
         }
         if let Packet::Rtp(rtp) = &packet.message.packet
             && rtp.header.ssrc == self.ssrc
             && !retransmission
-            && self.last_timestamp != Some(rtp.header.timestamp)
         {
-            let Some(geometry) = lock(&self.markers.0).pop_front() else {
-                self.state.fail("window video frame lost its presentation metadata");
+            let timestamp = rtp.header.timestamp;
+            if self.last_timestamp != Some(timestamp) {
+                self.last_timestamp = Some(timestamp);
+                let observed = lock(&self.frames.state).markers.observe(timestamp);
+                let Ok(geometry) = observed else {
+                    self.discard_picture = true;
+                    self.state.fail("window video frame lost its presentation metadata");
+                    return Ok(());
+                };
+                self.discard_picture = geometry.is_none();
+                if let Some(geometry) = geometry
+                    && self.last_geometry != Some(geometry)
+                {
+                    self.last_geometry = Some(geometry);
+                    let mut anchored = geometry;
+                    anchored.rtp_timestamp = Some(timestamp);
+                    (self.on_geometry)(anchored);
+                }
+            }
+            if self.discard_picture {
                 return Ok(());
-            };
-            self.last_timestamp = Some(rtp.header.timestamp);
-            if self.last_geometry != Some(geometry) {
-                self.last_geometry = Some(geometry);
-                let mut anchored = geometry;
-                anchored.rtp_timestamp = Some(rtp.header.timestamp);
-                (self.on_geometry)(anchored);
             }
         }
         self.write.push_back(packet);
@@ -2253,15 +2372,112 @@ impl Interceptor for MediaObserver {
 /// One marker is enqueued before each complete access unit. The last outbound
 /// application-side interceptor observes its actual timestamp after packetizing;
 /// retransmissions originate farther toward the wire and cannot consume markers.
-#[derive(Default)]
-struct FrameMarkers(Mutex<VecDeque<WindowGeometry>>);
+struct FrameMarker {
+    geometry: WindowGeometry,
+    generation: u64,
+    encoded_at: Instant,
+    captured_us: Option<u32>,
+    rtp_timestamp: Option<u32>,
+    submitted: bool,
+}
+
+const MARKER_LIMIT: usize = 16;
+// The owner normally polls once per second. Allow one missed tick at peak rate.
+const CAPTURE_HISTORY: usize = MAX_VIDEO_FPS as usize * 2;
+
+struct FrameMarkers {
+    generation: u64,
+    pending: VecDeque<FrameMarker>,
+    ready: VecDeque<(Instant, CapturedPoint)>,
+}
+
+impl Default for FrameMarkers {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            pending: VecDeque::with_capacity(MARKER_LIMIT),
+            ready: VecDeque::with_capacity(CAPTURE_HISTORY),
+        }
+    }
+}
 
 impl FrameMarkers {
-    fn push(&self, geometry: WindowGeometry) -> Result<()> {
-        let mut markers = lock(&self.0);
-        ensure!(markers.len() < 16, "window video presentation metadata fell behind");
-        markers.push_back(geometry);
-        Ok(())
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.ready.clear();
+        // Old writes may still reach the interceptor. Consume those markers
+        // in place rather than attributing their packets to a new picture.
+    }
+
+    fn push(&mut self, queued: &QueuedFrame) -> Result<bool> {
+        if queued.generation != self.generation {
+            return Ok(false);
+        }
+        ensure!(
+            self.pending.len() < MARKER_LIMIT,
+            "window video presentation metadata fell behind"
+        );
+        self.pending.push_back(FrameMarker {
+            geometry: queued.frame.geometry,
+            generation: queued.generation,
+            encoded_at: queued.frame.timestamp,
+            captured_us: queued.frame.captured_us,
+            rtp_timestamp: None,
+            submitted: false,
+        });
+        Ok(true)
+    }
+
+    // The writer submits one whole sample at a time. Its last packet can
+    // enter the driver before or after the driver observes the first one.
+    fn submitted(&mut self) {
+        self.pending
+            .back_mut()
+            .expect("a sample has a pending marker until submitted")
+            .submitted = true;
+        self.complete();
+    }
+
+    fn observe(&mut self, timestamp: u32) -> Result<Option<WindowGeometry>> {
+        let marker = self.pending.front_mut().context("missing RTP marker")?;
+        marker.rtp_timestamp = Some(timestamp);
+        let geometry = (marker.generation == self.generation).then_some(marker.geometry);
+        self.complete();
+        Ok(geometry)
+    }
+
+    fn complete(&mut self) {
+        let Some(marker) = self.pending.front() else { return };
+        let Some(rtp_timestamp) = marker.rtp_timestamp else {
+            return;
+        };
+        if !marker.submitted {
+            return;
+        }
+        if marker.generation == self.generation
+            && let Some(captured_us) = marker.captured_us
+        {
+            if self.ready.len() == CAPTURE_HISTORY {
+                self.ready.pop_front();
+            }
+            self.ready.push_back((
+                marker.encoded_at,
+                CapturedPoint {
+                    revision: marker.geometry.revision,
+                    rtp_timestamp,
+                    captured_us,
+                },
+            ));
+        }
+        self.pending.pop_front();
+    }
+
+    fn drain(&mut self, now: Instant, out: &mut Vec<CapturedPoint>) {
+        out.extend(
+            self.ready
+                .drain(..)
+                .filter_map(|(at, point)| (now.saturating_duration_since(at) <= MEASUREMENT_EXPIRY).then_some(point)),
+        );
     }
 }
 
@@ -2459,8 +2675,11 @@ mod tests {
     }
 
     #[test]
-    fn a_static_screen_saves_timer_wakes_and_motion_restores_the_limited_ceiling() {
-        let queue = connected_queue();
+    fn first_motion_after_idle_uses_the_negotiated_clock_without_waiting_for_a_second_picture() {
+        assert!(FrameQueue::new(29).is_err());
+        assert!(FrameQueue::new(241).is_err());
+        let queue = FrameQueue::new(60).unwrap();
+        queue.start_stream(&CaptureOwner::default());
         queue.push(frame(true)).unwrap();
         queue.pop().unwrap();
         let mut idle = motion(0, 4, 0);
@@ -2468,50 +2687,46 @@ mod tests {
         {
             let mut state = lock(&queue.state);
             let rates = &mut state.rates;
-            rates.cadence.reset(60);
-            assert!(!rates.quiet_desktop(VideoCounters::default(), idle));
-            assert!(rates.quiet_desktop(VideoCounters::default(), idle));
-            let mut next = 0;
+            assert_eq!((rates.cadence.requested, rates.cadence.target), (60, 60));
+            for _ in 0..8 {
+                rates.observe_idle(VideoCounters::default(), idle);
+            }
+            assert_eq!((rates.cadence.target, rates.reason()), (60, DisplayPace::Idle));
+        }
+        let mut repeat = frame(false);
+        repeat.captured_us = None;
+        queue.push(repeat).unwrap();
+        assert_eq!(lock(&queue.state).rates.reason(), DisplayPace::Idle);
+        let mut fresh = frame(false);
+        fresh.duration = Duration::from_millis(500);
+        fresh.captured_us = Some(0);
+        queue.push(fresh).unwrap();
+        let state = lock(&queue.state);
+        assert_eq!(
+            (state.rates.cadence.target, state.rates.reason()),
+            (60, DisplayPace::Steady)
+        );
+    }
+
+    #[test]
+    fn live_ceiling_and_restore_rearm_the_pacer_even_after_pressure() {
+        let queue = FrameQueue::new(30).unwrap();
+        let mut state = lock(&queue.state);
+        let rates = &mut state.rates;
+        let mut applied = Vec::new();
+        for _ in 0..2 {
             rates
-                .set_idle(true, |fps| {
-                    next = fps;
+                .set_ceiling(60, &queue.pacing_update, |fps| {
+                    applied.push(fps);
                     Ok(())
                 })
                 .unwrap();
-            assert_eq!((next, rates.reason()), (30, DisplayPace::Idle));
+            assert_eq!(queue.pacing_update.swap(0, Ordering::Relaxed), BASE_PACING_BPS);
+            assert_eq!((rates.cadence.target, rates.reason()), (60, DisplayPace::Steady));
+            rates.cadence.target = 30;
+            rates.limit = DisplayPace::Viewer;
         }
-        let mut repeat = frame(false);
-        repeat.duration = Duration::from_millis(250);
-        queue.push(repeat).unwrap();
-        assert!(!queue.pop().unwrap().motion_after_idle);
-        queue.push(frame(false)).unwrap();
-        assert!(queue.pop().unwrap().motion_after_idle);
-        let mut state = lock(&queue.state);
-        let rates = &mut state.rates;
-        let mut next = 0;
-        rates
-            .set_idle(false, |fps| {
-                next = fps;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!((next, rates.reason()), (60, DisplayPace::Steady));
-        rates.cadence.target = 45;
-        rates.limit = DisplayPace::Viewer;
-        rates
-            .set_idle(true, |fps| {
-                next = fps;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(next, 30);
-        rates
-            .set_idle(false, |fps| {
-                next = fps;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!((next, rates.reason()), (45, DisplayPace::Viewer));
+        assert_eq!(applied, [60, 60]);
     }
 
     #[test]
@@ -2742,6 +2957,7 @@ mod tests {
             },
             duration: Duration::from_micros(16_666),
             timestamp: Instant::now(),
+            captured_us: Some(1),
             geometry: WindowGeometry {
                 revision: 1,
                 rtp_timestamp: None,
@@ -2946,6 +3162,7 @@ mod tests {
             data: vec![0, 0, 0, 1, if idr { 0x65 } else { 0x41 }, 0x80],
             duration: Duration::from_nanos(33_333_333),
             timestamp: Instant::now(),
+            captured_us: Some(1),
             geometry: WindowGeometry {
                 revision: 1,
                 rect: WindowRect {
@@ -2965,6 +3182,124 @@ mod tests {
         let queue = FrameQueue::default();
         queue.start_stream(&CaptureOwner::default());
         queue
+    }
+
+    #[test]
+    fn only_successful_fresh_pictures_join_their_first_rtp_in_either_completion_order() {
+        let queue = connected_queue();
+        queue.push(frame(true)).unwrap();
+        let mut queued = queue.pop().unwrap();
+        let mut state = lock(&queue.state);
+        let markers = &mut state.markers;
+        let mut out = Vec::new();
+        queued.frame.captured_us = Some(u32::MAX);
+        assert!(markers.push(&queued).unwrap());
+        assert_eq!(markers.observe(u32::MAX).unwrap(), Some(queued.frame.geometry));
+        markers.drain(Instant::now(), &mut out);
+        assert!(out.is_empty(), "the write may still fail after its first RTP packet");
+        markers.submitted();
+        queued.frame.captured_us = None;
+        assert!(markers.push(&queued).unwrap());
+        markers.submitted();
+        queued.frame.captured_us = Some(0);
+        assert!(markers.push(&queued).unwrap());
+        markers.submitted();
+        markers.observe(0).unwrap();
+        markers.observe(1500).unwrap();
+        markers.drain(Instant::now(), &mut out);
+        markers.drain(Instant::now(), &mut out);
+        assert_eq!(
+            out,
+            [
+                CapturedPoint {
+                    revision: 1,
+                    captured_us: u32::MAX,
+                    rtp_timestamp: u32::MAX
+                },
+                CapturedPoint {
+                    revision: 1,
+                    captured_us: 0,
+                    rtp_timestamp: 1500
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn hidden_or_resized_writes_cannot_relabel_the_restored_picture() {
+        let queue = connected_queue();
+        let capture = CaptureOwner::default();
+        queue.push(frame(true)).unwrap();
+        let old = queue.pop().unwrap();
+        {
+            let mut state = lock(&queue.state);
+            let markers = &mut state.markers;
+            markers.push(&old).unwrap();
+            markers.submitted();
+            markers.observe(1).unwrap();
+            markers.push(&old).unwrap();
+            markers.submitted();
+        }
+        queue.set_viewer_visible(false, &capture);
+        queue.set_viewer_visible(true, &capture);
+        queue.push(frame(true)).unwrap();
+        let restored = queue.pop().unwrap();
+        {
+            let mut state = lock(&queue.state);
+            let markers = &mut state.markers;
+            assert!(!markers.push(&old).unwrap());
+            assert!(markers.push(&restored).unwrap());
+            assert_eq!(markers.observe(2).unwrap(), None);
+            assert_eq!(markers.observe(3).unwrap(), Some(restored.frame.geometry));
+        }
+        let mut moved = frame(true);
+        moved.geometry.revision = 2;
+        moved.captured_us = Some(42);
+        queue.push(moved).unwrap();
+        let current = queue.pop().unwrap();
+        let mut state = lock(&queue.state);
+        let markers = &mut state.markers;
+        markers.submitted();
+        assert!(markers.push(&current).unwrap());
+        markers.submitted();
+        markers.observe(4).unwrap();
+        let mut out = Vec::new();
+        markers.drain(Instant::now(), &mut out);
+        assert_eq!(
+            out,
+            [CapturedPoint {
+                revision: 2,
+                rtp_timestamp: 4,
+                captured_us: 42
+            }]
+        );
+    }
+
+    #[test]
+    fn capture_history_discards_oldest_on_overflow_and_expires_when_not_polled() {
+        let queue = connected_queue();
+        queue.push(frame(true)).unwrap();
+        let mut queued = queue.pop().unwrap();
+        let mut state = lock(&queue.state);
+        let markers = &mut state.markers;
+        for n in 0..=CAPTURE_HISTORY as u32 {
+            queued.frame.captured_us = Some(n);
+            markers.push(&queued).unwrap();
+            markers.submitted();
+            markers.observe(n * 1500).unwrap();
+        }
+        let mut out = Vec::new();
+        let now = queued.frame.timestamp;
+        markers.drain(now + FEEDBACK_WINDOW, &mut out);
+        assert_eq!(out.len(), CAPTURE_HISTORY);
+        assert_eq!(out[0].captured_us, 1);
+        assert_eq!(out.last().unwrap().captured_us, CAPTURE_HISTORY as u32);
+        out.clear();
+        markers.push(&queued).unwrap();
+        markers.submitted();
+        markers.observe(u32::MAX).unwrap();
+        markers.drain(now + MEASUREMENT_EXPIRY + FEEDBACK_WINDOW, &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -3004,9 +3339,11 @@ mod tests {
         );
         queue.push(frame(false)).unwrap();
         assert!(queue.pop().is_none());
-        queue.push(frame(true)).unwrap();
+        let mut idr = frame(true);
+        idr.captured_us = Some(73);
+        queue.push(idr).unwrap();
         let recovered = queue.pop().unwrap();
-        assert!(contains_idr(&recovered.frame.data));
+        assert_eq!(picture_is_idr(&recovered.frame.data), Some(true));
         assert_eq!(recovered.frame.duration, Duration::from_nanos(33_333_333));
         assert_eq!(
             recovered.skipped_duration,
@@ -3015,6 +3352,21 @@ mod tests {
         assert_eq!(queue.overflows.load(Ordering::Relaxed), 1);
         assert_eq!(queue.skipped_waiting.load(Ordering::Relaxed), 3);
         assert!(!queue.take_keyframe_request());
+        let mut state = lock(&queue.state);
+        let markers = &mut state.markers;
+        assert!(markers.push(&recovered).unwrap());
+        markers.submitted();
+        markers.observe(15_000).unwrap();
+        let mut out = Vec::new();
+        markers.drain(Instant::now(), &mut out);
+        assert_eq!(
+            out,
+            [CapturedPoint {
+                revision: 1,
+                captured_us: 73,
+                rtp_timestamp: 15_000
+            }]
+        );
     }
 
     #[test]
@@ -3072,10 +3424,24 @@ mod tests {
 
     #[test]
     fn accepts_three_and_four_byte_annex_b_prefixes() {
-        assert!(contains_idr(&[0, 0, 1, 0x65]));
-        assert!(contains_idr(&[0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65]));
-        assert!(!contains_idr(&[0, 0, 1, 0x41, 0x65]));
-        assert!(!contains_idr(&[0, 0, 1]));
+        assert_eq!(picture_is_idr(&[0, 0, 1, 0x65]), Some(true));
+        assert_eq!(picture_is_idr(&[0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65]), Some(true));
+        assert_eq!(picture_is_idr(&[0, 0, 1, 0x41, 0x65]), Some(false));
+        assert_eq!(picture_is_idr(&[0, 0, 1]), None);
+    }
+
+    #[test]
+    fn samples_that_cannot_advance_the_picture_timeline_are_rejected() {
+        let queue = connected_queue();
+        queue.push(frame(true)).unwrap();
+        let mut invalid = frame(false);
+        invalid.duration = Duration::from_micros(11);
+        assert!(queue.push(invalid).is_err());
+        let mut headers = frame(false);
+        headers.data = vec![0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1];
+        assert!(queue.push(headers).is_err());
+        assert!(queue.pop().unwrap().idr);
+        assert!(queue.pop().is_none());
     }
 
     #[test]

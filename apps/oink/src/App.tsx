@@ -191,8 +191,9 @@ export function App() {
     const geometry = state.layout ? nativeLayout(state.layout, history.value?.native, history.value) : null;
     const screens = presentScreens(geometry ? renderLayout(geometry,state.wallpapers,history.value?.placements) : [], devices, display.live);
     const dock = displayDock(screens, devices, display.live);
-    const docked = !!dock;
-    const savingLayout = layoutBusy || docked;
+    const { reconnecting } = display;
+    const layoutReadOnly = !!dock || !!reconnecting;
+    const savingLayout = layoutBusy || layoutReadOnly;
     // A close/disconnect may precede the native display removal snapshot.
     // Hide only that departing UUID; never suppress a new, separate session.
     const lastDock = useRef<string | undefined>(undefined);
@@ -212,7 +213,7 @@ export function App() {
         if (navOpen && selectedDevice === id) { setSelectedDevice(null); setSelected(null); setSelection([]); return; }
         if (devices.find(d => d.id === id)?.group === 'offline') return;
         setSelectedDevice(id); setSelectionIntent('device');
-        const members = (docked || retiring ? visible : screens).filter(s => s.device === id);
+        const members = (dock || retiring ? visible : screens).filter(s => s.device === id);
         setSelected(members[0]?.id ?? null);
         setSelection(members.map(s => s.id));
     };
@@ -373,7 +374,7 @@ export function App() {
     /** An edit is recorded at once and settled to the owners' observed result. */
     const commitEdit = async (after: ArrangementSnapshot, label: string, merge: string | undefined, request: Omit<CommitRequest, 'request_id' | 'expected_token'>, nativeDevices: DeviceKey[]) => {
         const checkpoint = history.checkpoint(), before = checkpoint.present;
-        if (!before || docked || isBusy()) return;
+        if (!before || layoutReadOnly || isBusy()) return;
         history.commit(after, label, merge, { before, after, native_restore_devices: nativeDevices, original_kind: 'edit' });
         try {
             const op = await operate(request_id => api.commitArrangement({ request_id, expected_token: token(), ...request }));
@@ -399,7 +400,7 @@ export function App() {
     const [projection] = useState(() => new LayoutProjectionPreview(api.previewLayoutProjection));
     useEffect(() => () => projection.close(), [projection]);
     const previewScreens = (next: Screen[] | null, held = false) => {
-        if (docked || previewer.active || (projection.lingering && !held)) return;
+        if (layoutReadOnly || previewer.active || (projection.lingering && !held)) return;
         if (!state.layout || !next) {
             projection.end();
             return;
@@ -412,7 +413,7 @@ export function App() {
             && d.editable_extension?.device === screen.device && !!screen.displayKey
             && d.editable_extension?.display === screen.displayKey);
     };
-    const independent = (s: Screen) => !docked && (s.extension ? extensionOnly(s) : !!profiles?.devices.some(d => d.device === s.device
+    const independent = (s: Screen) => !layoutReadOnly && (s.extension ? extensionOnly(s) : !!profiles?.devices.some(d => d.device === s.device
         && d.can_edit_screens && effectiveSystemSync(d.sync_system_arrangement, d.availability === 'ready' && !s.offline)));
     /** Compaction changes only placements. A native drag reuses its final normal
      * preview token, so the drag and whole-computer translation commit together. */
@@ -481,7 +482,8 @@ export function App() {
     /** Create snapshots the live layout into a new current profile; not a canvas history
      * step. A refusal (including stale_state) keeps the dialog and its name for resubmission. */
     const createProfile = async (name: string) => {
-        if (docked) return dockHint();
+        if (reconnecting) return tr('正在重连，桌面最多保留 8 秒。');
+        if (dock) return dockHint();
         const current = agent.get().layoutProfiles;
         if (!current) return problemText('unavailable');
         try {
@@ -544,11 +546,11 @@ export function App() {
             native: current.native.map(n => n.device === reply.native.device ? reply.native : n) });
     }));
     useLayoutEffect(() => {
-        if (!docked) return;
+        if (!layoutReadOnly) return;
         previewer.cancel();
         projection.close();
         setScreenPreview(null);
-    }, [docked, previewer, projection]);
+    }, [layoutReadOnly, previewer, projection]);
     const moveScreen = async (move: ScreenMove) => {
         // A layout change can cancel a drag after its screen has already disappeared.
         if (move.type === 'end' && (move.cancelled || !previewer.active)) {
@@ -779,7 +781,7 @@ export function App() {
           </div>
         </>}>
         {remotePaused ? <div className="disp"><div className="disp__canvas"><StartupPanel raw="rdp"/></div></div> : <div className="disp" data-hidden={navMode === 'settings' ? '' : undefined} aria-hidden={navMode === 'settings' || undefined} inert={navMode === 'settings'}>
-          {!docked && <VisuallyHidden id={hint}>{!selectedGroup && visible.some(s => s.id === selected && s.extension)
+          {!layoutReadOnly && <VisuallyHidden id={hint}>{!selectedGroup && visible.some(s => s.id === selected && s.extension)
             ? tr('单独拖动扩展屏，松开时贴到空闲边缘。方向键移动，按住 Shift 微调。')
             : tr('方向键移动位置；Command 或 Ctrl 加方向键缩放；Shift 微调按键、拖动或缩放时按住可关闭吸附；Esc 取消选中')}</VisuallyHidden>}
           <div className="disp__canvas" ref={canvas} aria-busy={layoutBusy}>
@@ -793,9 +795,13 @@ export function App() {
               {/* Two screens with arrows closing their gap: compaction after a manual edit. */}
               <Tooltip interactive={false} placement="bottom" content={tr('自动靠拢')}><Button variant="ghost" size="sm" iconOnly aria-label={tr('自动靠拢')} aria-pressed={compactLayout} disabled={savingLayout} onClick={toggleCompact}><CompactIcon/></Button></Tooltip>
             </div>
-            <Arrangement platform={platform} screens={visible} geometryScreens={screens} readOnly={docked} onProjection={previewScreens} onScreensChange={(next, change) => { void saveScreens(next, change.label, change.merge); }} selectedId={selected} onSelect={selectScreen} settings={{ showHotZones: false, snapping: true, compact: compactLayout, padding: navOpen ? 24 : 48, step: 10 }} keyScope={canvas} hintId={hint} selectedGroup={selectedGroup} contextFor={s => dock?.target.id === s.id ? `device:${dock.peer}` : `screen:${s.id}`} screenEditable={independent} screenPreview={docked ? null : screenPreview} onScreenMove={move => { void moveScreen(move); }}/>
+            <Arrangement platform={platform} screens={visible} geometryScreens={screens} readOnly={layoutReadOnly} onProjection={previewScreens} onScreensChange={(next, change) => { void saveScreens(next, change.label, change.merge); }} selectedId={selected} onSelect={selectScreen} settings={{ showHotZones: false, snapping: true, compact: compactLayout, padding: navOpen ? 24 : 48, step: 10 }} keyScope={canvas} hintId={hint} selectedGroup={selectedGroup} contextFor={s => dock?.target.id === s.id ? `device:${dock.peer}` : `screen:${s.id}`} screenEditable={independent} screenPreview={layoutReadOnly ? null : screenPreview} onScreenMove={move => { void moveScreen(move); }}/>
           </div>
-          {docked && <p id={hint} className="disp__dock-hint" role="status">{dockHint()}</p>}
+          {reconnecting ? <p id={hint} className="disp__dock-hint">
+            {tr('正在重连，桌面最多保留 8 秒。')}
+            {(!navOpen || navMode !== 'devices' || !devices.some(d => d.id === reconnecting.peer)) &&
+              <Button size="sm" variant="ghost" onClick={() => display.stop(reconnecting.peer)}>{tr('停止扩展屏')}</Button>}
+          </p> : dock && <p id={hint} className="disp__dock-hint" role="status">{dockHint()}</p>}
         </div>
         }
         {!remotePaused && settingsMounted && <SettingsPage open={navMode === 'settings'} platform={platform} api={prefs} capsIme={state.input?.mac_caps_switches_input_source ?? null} query={query} jump={jump} onActive={setSection} version={state.boot?.version ?? version} upgrade={{ available: false, next: '' }} perms={permissions} onGrant={grant} onOpenPermissionSettings={openPermissionSettings} onLog={() => { }} onAbout={() => { void shell.open('about').catch(fail); }} onBlocklist={() => setBlockedOpen(true)} layoutProfiles={<ProfileList state={profiles} platform={platform} hotkeys={profileHotkeys} onHotkey={setProfileHotkey} onRename={renameProfile} onDelete={deleteProfile}/>} onOnboarding={replayOnboarding}/>}

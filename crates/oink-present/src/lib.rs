@@ -84,14 +84,23 @@ pub struct CursorOverlay {
     pub bitmap: Arc<CursorBitmap>,
 }
 
+/// A fresh, visible swap. `instant` fences visibility changes on this process;
+/// `at_us` uses the caller's input clock, shared with its local agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Presentation {
+    pub instant: Instant,
+    pub at_us: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// A decoded picture became the window's current one. It was handed to the
-    /// swap chain unless the window has no area to draw into just now.
+    /// A decoded picture became the window's current one, even while hidden
+    /// or collapsed. Only a successful, visible Present can carry a stamp.
     Presented {
         width: u32,
         height: u32,
         rtp_timestamp: u32,
+        stamp: Option<Presentation>,
     },
     /// The decoder lost its place: frames are dropped until a keyframe arrives.
     KeyframeNeeded,
@@ -225,15 +234,17 @@ impl Presenter {
     /// Must not run on the thread that owns the window: the graphics system
     /// may message the window while the pipeline starts, and that thread has
     /// to keep answering. Such a call is refused.
+    ///
+    /// Supply `clock` to timestamp visible swaps on the presentation thread.
     #[cfg(windows)]
-    pub fn start(window: Window, on_event: EventCallback) -> anyhow::Result<Self> {
+    pub fn start(window: Window, on_event: EventCallback, clock: Option<fn() -> u32>) -> anyhow::Result<Self> {
         Ok(Self {
-            inner: windows::Presenter::start(window.inner, on_event)?,
+            inner: windows::Presenter::start(window.inner, on_event, clock)?,
         })
     }
 
     #[cfg(not(windows))]
-    pub fn start(_window: Window, _on_event: EventCallback) -> anyhow::Result<Self> {
+    pub fn start(_window: Window, _on_event: EventCallback, _clock: Option<fn() -> u32>) -> anyhow::Result<Self> {
         anyhow::bail!("native presentation is available on Windows only")
     }
 

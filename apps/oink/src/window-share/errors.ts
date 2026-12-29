@@ -17,6 +17,7 @@ const KNOWN: ReadonlyArray<readonly [string, MessageKey]> = [
   ['display_request_denied', '请在 Mac 的设备菜单中允许本机发起扩展屏，或从 Mac 直接开启。'],
   ['display_request_interrupted', '扩展请求已中断，请检查设备连接。'],
   ['display_request_timeout', '桌面来源未及时响应，请重试。'],
+  ['display_reconnect_timeout', '未能恢复连接，扩展屏已关闭。请检查网络后重新开启。'],
   ['display_request_revoked', '桌面来源已收回本机的扩展屏请求权限。'],
   ['stale_extended_display', '上一次的扩展屏没有正常关闭，请重启 Mac 后再共享'],
   ['extended_display_busy', 'Mac 暂时没有响应，请稍后再共享'],

@@ -152,7 +152,9 @@ impl ScrollActivity {
 }
 impl Router {
     pub fn set_window_share_surface(&mut self, peer: DeviceId, surface: WindowSurface) {
-        if !self.dock_accepts_surface(peer, &surface.session_id) {
+        if !self.current_window_epoch(&surface.session_id, surface.geometry_revision)
+            || !self.dock_accepts_surface(peer, &surface.session_id)
+        {
             return;
         }
         if !surface.valid()
@@ -189,6 +191,9 @@ impl Router {
             });
         } else {
             let previous = &self.window_share.viewer.as_ref().unwrap().surface;
+            if surface.geometry_revision < previous.geometry_revision {
+                return;
+            }
             if previous.geometry_revision != surface.geometry_revision
                 || !surface.focused
                 || !surface.visible
@@ -205,6 +210,7 @@ impl Router {
     /// activating the exact source window. Repeated geometry updates retain seq.
     pub fn set_window_share_source(&mut self, session_id: String, peer: DeviceId, geometry: WindowGeometry) {
         if !oink_foundation::window_share::valid_session_id(&session_id)
+            || !self.current_window_epoch(&session_id, geometry.revision)
             || !self.dock_accepts_source(peer, &session_id)
             || !geometry.valid()
             || self.paused
@@ -281,7 +287,7 @@ impl Router {
         self.clear_window_input();
         self.set_window_share_dock(None);
     }
-    fn clear_window_input(&mut self) {
+    pub(super) fn clear_window_input(&mut self) {
         self.retire_window_viewer();
         self.release_window_terminal_input();
         self.window_share.terminal = None;
@@ -397,6 +403,7 @@ impl Router {
     fn window_viewer_ready(&self) -> bool {
         self.holder == self.me()
             && self.dock_viewer_visible()
+            && self.dock_input_available()
             && !self.paused
             && !self.fully_paused
             && !self.keyboard.session_locked
@@ -949,6 +956,8 @@ impl Router {
     /// Authenticated, source-window-approved input. No focus negotiation or forwarding.
     pub fn window_share_input(&mut self, input: WindowInput) {
         if !input.valid()
+            || !self.current_window_epoch(&input.session_id, input.geometry_revision)
+            || !self.dock_input_available()
             || self.paused
             || self.fully_paused
             || self.admitted_boots.get(&input.origin.device_id) != Some(&input.origin)

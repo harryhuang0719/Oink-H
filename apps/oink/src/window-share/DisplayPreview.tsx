@@ -12,16 +12,17 @@ import { DEFAULT_ACCENT } from '../settings/appearance';
 import { dockHint, fixedResolutions, type DisplayControls } from './extendScreen';
 import type { DisplayWorkspace } from './types';
 
-// Dev-only, isolated from IPC: ?fixture=display&lang=zh-Hans&theme=dark
-const query = new URLSearchParams(location.search);
-setLanguage(query.get('lang') ?? 'zh-Hans');
+// Dev-only, isolated from IPC: ?fixture=display&active&dock[&reconnect]
+const params = new URLSearchParams(location.search);
+setLanguage(params.get('lang') ?? 'zh-Hans');
 const mac: Device = {
   id: 'mac', name: 'MacBook Pro', os: 'mac', group: 'self', ip: '', port: 0, latency: null, lastSeen: null,
   cursor: 'local', screen: 'shared', mouse: 'shared', keyboard: 'shared', clipboard: 'shared',
   speaker: { mode: 'unused', muted: false, volume: 70 }, gameMode: 'auto',
 };
 const win: Device = { ...mac, id: 'win', name: 'Windows PC', group: 'online', os: 'win', latency: 2, cursor: 'remote' };
-const devices = [mac, win];
+const online = [mac, win];
+const offline: Device[] = [mac, { ...win, group: 'offline', latency: null, offlineReason: 'disconnected' }];
 const base: Screen[] = [
   { id: 'mac:main', device: mac.id, name: mac.name, x: 0, y: 0, w: 1728, h: 1117, labelWidth: 3456, labelHeight: 2234, wallpaper: 0 },
   { id: 'mac:top', device: mac.id, name: mac.name, x: -192, y: -1080, w: 1920, h: 1080, labelWidth: 3840, labelHeight: 2160, wallpaper: 1 },
@@ -30,17 +31,21 @@ const base: Screen[] = [
 ];
 const extension: Screen = { id: 'mac:extra', device: mac.id, name: mac.name, virtual: true, displayKey: 'extra', x: 0, y: 1117, w: 1920, h: 1200, wallpaper: 4 };
 
-const controls = !query.has('old') && (query.has('dock') || query.has('separate'));
-const initialWorkspace: DisplayWorkspace = {
-  visible: true, resolution: 'fixed_1200p', enhanced: controls && !query.has('legacy'),
-  docked_to: controls && !query.has('separate') ? 'main' : null,
-};
 const followSize = { width: 2880, height: 1800, scale: 2 };
 
-export function DisplayPreview() {
+export function DisplayPreview({ query = params }: { query?: URLSearchParams }) {
+  const controls = !query.has('old') && (query.has('dock') || query.has('separate'));
+  const enhanced = controls && !query.has('legacy');
+  const initialWorkspace: DisplayWorkspace = {
+    visible: true, resolution: 'fixed_1200p', enhanced,
+    transport_epoch: enhanced && !query.has('v09') ? 1 : 0,
+    docked_to: controls && !query.has('separate') ? 'main' : null,
+  };
+  const [reconnecting, setReconnecting] = useState(!!initialWorkspace.transport_epoch && query.has('active') && query.has('reconnect'));
+  const devices = reconnecting ? offline : online;
   const [selected, select] = useState<string | null>(null);
   const [allowed, allow] = useState(false);
-  const [workspace, setWorkspace] = useState(initialWorkspace);
+  const [workspace, setWorkspace] = useState(reconnecting ? { ...initialWorkspace, transport_epoch: 2 } : initialWorkspace);
   const [screens, setScreens] = useState(query.has('active') ? [...base, extension] : base);
   const active = screens.some(s => s.virtual);
   const destination = useRef<Rect | null>(null);
@@ -54,7 +59,9 @@ export function DisplayPreview() {
     active: new Set(active ? [win.id] : []),
     grants: [{ peer: win.id, scope: 'preview', allowed }], setAccess: row => allow(!row.allowed),
     live: { localDeviceId: mac.id, sessions: active ? [{
-      id: 'preview', peer: win.id, direction: 'source', display: true, state: 'ready', source_display_key: extension.displayKey,
+      id: 'preview', peer: win.id, direction: 'source', display: true, state: reconnecting ? 'reconnecting' : 'ready',
+      source_display_key: reconnecting ? null : extension.displayKey,
+      retainedDisplayKey: reconnecting ? extension.displayKey : undefined,
       source_window: { id: 1, pid: 0, app_name: mac.name, title: '', rect }, error: null, offer_sdp: null,
       workspace: controls ? workspace : null, geometry: { revision: 1, width, height, rect },
     }] : [] },
@@ -62,7 +69,7 @@ export function DisplayPreview() {
       setWorkspace(separate ? { ...initialWorkspace, docked_to: null } : initialWorkspace);
       setScreens([...base, extension]);
     },
-    stop: () => { sent.current = false; setScreens(base); select(null); },
+    stop: () => { sent.current = false; setReconnecting(false); setScreens(base); select(null); },
     moveActive: () => {
       sent.current = !sent.current;
       toast.success({ title: sent.current ? tr('窗口已移到扩展屏') : tr('窗口已移回 Mac') });
@@ -93,8 +100,8 @@ export function DisplayPreview() {
             onSelect={id => select(selected === `${id}:main` ? null : `${id}:main`)}/>
         </div></aside>
         <div className="win__content"><div className="disp"><div className="disp__canvas">
-          <Arrangement screens={tiles} readOnly={!!dock} selectedId={selected} onSelect={select} onScreensChange={setScreens}
-            screenEditable={s => !!s.extension} screenPreview={preview} onScreenMove={move => {
+          <Arrangement screens={tiles} readOnly={!!dock || reconnecting} selectedId={selected} onSelect={select} onScreensChange={setScreens}
+            screenEditable={s => s.extension?.state === 'ready'} screenPreview={preview} onScreenMove={move => {
               if (move.type === 'drag') {
                 const key = { device: mac.id, display: move.id };
                 const result = snap({
@@ -115,7 +122,8 @@ export function DisplayPreview() {
             }}
             settings={{ showHotZones: false, snapping: true, compact: false, padding: 24, step: 10 }}/>
         </div>
-          {dock && <p className="disp__dock-hint" role="status">{dockHint()}</p>}
+          {reconnecting ? <p className="disp__dock-hint">{tr('正在重连，桌面最多保留 8 秒。')}</p>
+            : dock && <p className="disp__dock-hint" role="status">{dockHint()}</p>}
         </div></div>
       </div>
     </div>

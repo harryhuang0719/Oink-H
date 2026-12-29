@@ -457,7 +457,8 @@ export function DeviceItem({ d, display, now, selected, collapsed, exitName = nu
       </span>
       <Connection d={d}/>
       {action && <div className="dev__display" data-workspace={action.resolution ? '' : undefined}>
-        {action.connecting && <span role="status">{tr('正在连接扩展屏…')}</span>}
+        {action.reconnecting ? <span role="status">{tr('正在重连，桌面最多保留 8 秒。')}</span>
+          : action.connecting && <span role="status">{tr('正在连接扩展屏…')}</span>}
         {action.switchDesktop ? <>
           <button type="button" className="dev__desktop ok-focusable" onClick={action.switchDesktop.run}>
             <Glyph name="screen"/>{action.switchDesktop.label}
@@ -485,7 +486,7 @@ export function DeviceItem({ d, display, now, selected, collapsed, exitName = nu
           </button>
         </Tooltip>}
         {action.session && <DisplayMonitor session={action.session} preview={display?.preview}/>}
-        {grant && display && <span className="dev__grant-display">
+        {grant && display && (!action.reconnecting || grant.allowed) && <span className="dev__grant-display">
           <Switch aria-label={tr('允许这台设备发起扩展屏并回传键鼠')} checked={grant.allowed}
             disabled={!!display.saving} onChange={() => display.setAccess(grant)}/>
           {tr('允许这台设备发起扩展屏并回传键鼠')}

@@ -21,6 +21,7 @@ fn state_key(command: &InputCommand) -> Option<StateKey> {
         // Never coalesce blur, reactivation and stop around queued DOWN/UP edges.
         WindowShareInput(_)
         | WindowShareOpening
+        | WindowShareHold { .. }
         | WindowShareDock(_)
         | WindowShareSource { .. }
         | WindowShareSurface { .. }
@@ -216,6 +217,7 @@ impl Commands {
                 command,
                 InputCommand::WindowShareInput(_)
                     | InputCommand::WindowShareOpening
+                    | InputCommand::WindowShareHold { .. }
                     | InputCommand::WindowShareDock(_)
                     | InputCommand::WindowShareSurface { .. }
                     | InputCommand::WindowShareRelease { .. }

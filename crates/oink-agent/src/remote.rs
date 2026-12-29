@@ -491,6 +491,27 @@ impl AgentApi for RemoteApi {
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         self.call(Request::WindowShareSessions)
     }
+    fn window_share_resume_answer(&self, session_id: String, epoch: u32, sdp: String) -> ApiResult<()> {
+        self.call(Request::WindowShareResumeAnswer { session_id, epoch, sdp })
+    }
+    fn window_share_interrupted(&self, session_id: String, epoch: u32) -> ApiResult<()> {
+        self.call(Request::WindowShareInterrupted { session_id, epoch })
+    }
+    fn window_share_stop_epoch(&self, session_id: String, epoch: u32) -> ApiResult<()> {
+        self.call(Request::WindowShareStopEpoch { session_id, epoch })
+    }
+    fn window_display_presented(
+        &self,
+        session_id: String,
+        revision: u64,
+        points: Vec<oink_foundation::window_share::PresentedPoint>,
+    ) -> ApiResult<()> {
+        self.call(Request::WindowDisplayPresented {
+            session_id,
+            revision,
+            points,
+        })
+    }
     fn window_share_answer(&self, session_id: String, sdp: String) -> ApiResult<()> {
         self.call(Request::WindowShareAnswer { session_id, sdp })
     }

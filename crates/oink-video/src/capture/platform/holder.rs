@@ -76,8 +76,8 @@ impl Mode {
         [
             (clock != self.hz).then_some(Self { hz: clock, ..self }),
             Some(self),
-            (self.hz != 60).then_some(Self { hz: 60, ..self }),
-            (self.density == 2 && self.hz == 60).then_some(Self {
+            (self.hz > 60).then_some(Self { hz: 60, ..self }),
+            (self.hz == 60).then_some(Self {
                 hz: DEFAULT_VIDEO_FPS,
                 ..self
             }),
@@ -338,6 +338,34 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.to_string(), "stale_extended_display");
         assert_eq!(attempts, [RETINA]);
+    }
+
+    #[test]
+    fn cold_video_starts_on_a_full_speed_panel_and_reports_a_rejected_clock_honestly() {
+        let cold = Mode {
+            points: (960, 600),
+            hz: 30,
+            ..RETINA
+        };
+        let panel = Mode { hz: 60, ..cold };
+        let actual = cold.configure(|_| Ok(true)).unwrap();
+        assert_eq!(actual, panel);
+        assert_eq!(actual.hz.min(cold.hz), 30);
+        let mut attempted = Vec::new();
+        let fallback = cold
+            .configure(|mode| {
+                attempted.push(mode);
+                Ok(mode.hz == 30)
+            })
+            .unwrap();
+        assert_eq!(attempted, [panel, cold]);
+        assert_eq!(cold.verify_reply(fallback).unwrap(), cold);
+        assert_eq!(panel.verify_reply(fallback).unwrap().hz, 30);
+        assert!(cold.verify_reply(Mode { hz: 120, ..cold }).is_err());
+
+        let single = Mode { density: 1, ..panel };
+        let slow = single.configure(|mode| Ok(mode.hz == 30)).unwrap();
+        assert_eq!(single.verify_reply(slow).unwrap(), Mode { hz: 30, ..single });
     }
 
     #[test]

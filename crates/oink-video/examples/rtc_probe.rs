@@ -11,8 +11,10 @@
 //! Append `--warm` to require 2880×1800 HiDPI at 60 Hz both at creation
 //! and on the live transition back to the largest preset.
 //! Or create an extended display (optionally moving one window onto it) and stream it:
-//! rtc_probe --display [--window-id 123] [--size 1600x900]
-//! `POST resize?w=W&h=H&scale=S&hz=120` then behaves like a viewer reporting its size.
+//! rtc_probe --display [--window-id 123] [--size 1600x900] [--fps 60]
+//! For a cold transition, connect with `--display` alone, then issue
+//! `POST resize?w=2880&h=1800&scale=2&hz=60` from the probe page. This
+//! starts at 1920×1200/30 and does not move any user window.
 //! Fixtures default to the product's initial display size and frame rate;
 //! override both with `--size 640x360 --fps 60`. `GET status` reports cumulative
 //! pipeline counts; the page reports frames it actually presented per window.
@@ -63,8 +65,8 @@ use oink_video::appkit_host;
 mod probe {
     use anyhow::{Context, Result, bail, ensure};
     use oink_foundation::window_share::{
-        DEFAULT_SCREEN_POINTS, DEFAULT_VIDEO_FPS, DisplayResolution, MAX_SDP_BYTES, ViewerSize, WindowGeometry,
-        WindowInfo, WindowRect, encode_size,
+        DEFAULT_SCREEN_POINTS, DEFAULT_VIDEO_FPS, DisplayMode, DisplayResolution, MAX_SDP_BYTES, MAX_VIDEO_FPS,
+        ViewerSize, WindowGeometry, WindowInfo, WindowRect, encode_size,
     };
     use oink_video::{
         Sender,
@@ -411,17 +413,30 @@ mod probe {
             Arc::new(move |value| *updates.lock().unwrap() = Some(value));
         let on_error: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |error| *errors.lock().unwrap() = error);
         let (sender, fixture, extended) = if source == "--display" {
-            let (mut window_id, mut points) = (None, DEFAULT_SCREEN_POINTS);
+            let (mut window_id, mut points, mut fps) = (None, DEFAULT_SCREEN_POINTS, DEFAULT_VIDEO_FPS);
             while let Some(flag) = args.next() {
                 let value = args.next().with_context(|| format!("{flag} requires a value"))?;
                 match flag.as_str() {
                     "--window-id" => window_id = Some(value.parse::<u32>()?),
                     "--size" => points = parse_size(&value)?,
+                    "--fps" => fps = value.parse()?,
                     _ => bail!("unknown option {flag}"),
                 }
             }
-            let (extended, geometry) = tokio::task::spawn_blocking(move || -> Result<_> {
-                let display = capture::VirtualDisplay::create(0x0b0e, points)?;
+            ensure!(
+                (DEFAULT_VIDEO_FPS..=MAX_VIDEO_FPS).contains(&fps),
+                "display --fps must be between 30 and 240"
+            );
+            let (extended, geometry, initial_fps) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let mode = DisplayMode {
+                    points,
+                    density: 1,
+                    pixels: encode_size(points, None),
+                };
+                let requested = mode.video_fps(fps);
+                let (display, actual) =
+                    capture::VirtualDisplay::create_with_refresh(0x0b0e, points, mode.density, requested)?;
+                let initial_fps = requested.min(actual);
                 let rect = display.bounds().context("extended display has no bounds")?;
                 let moved = match window_id {
                     Some(id) => {
@@ -434,7 +449,7 @@ mod probe {
                     }
                     None => None,
                 };
-                let (width, height) = encode_size(points, None);
+                let (width, height) = mode.pixels;
                 let geometry = WindowGeometry {
                     revision: 1,
                     rtp_timestamp: None,
@@ -443,7 +458,7 @@ mod probe {
                     height,
                 };
                 eprintln!(
-                    "extended display {} at {rect:?}, encoding {width}x{height}",
+                    "extended display {} at {rect:?}, {actual} Hz, encoding {width}x{height} at {initial_fps} fps",
                     display.id()
                 );
                 Ok((
@@ -453,12 +468,14 @@ mod probe {
                         moved,
                     }),
                     geometry,
+                    initial_fps,
                 ))
             })
             .await??;
             let sender = Sender::start(
                 extended.display.id(),
                 geometry,
+                initial_fps,
                 std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
                 || false,
                 Arc::default(),
@@ -497,7 +514,7 @@ mod probe {
                 rtp_timestamp: None,
             };
             ensure!(geometry.valid(), "fixture size is outside the video limits");
-            let (sender, input) = Sender::from_encoded(on_geometry, on_error).await?;
+            let (sender, input) = Sender::from_encoded(fps.max(DEFAULT_VIDEO_FPS), on_geometry, on_error).await?;
             (
                 sender,
                 Some((input, units, Duration::from_secs(1) / fps, geometry)),
@@ -536,7 +553,7 @@ mod probe {
                     _ = ticker.tick() => {
                         let frame = EncodedFrame {
                             data: units[index].clone(), duration: period, timestamp: Instant::now(),
-                            geometry,
+                            captured_us: None, geometry,
                         };
                         if input.push(frame).is_err() { break; }
                         index = (index + 1) % units.len();
@@ -626,6 +643,7 @@ mod probe {
                     "counters": {
                         "target_fps":c.capture.target_fps,"screen_frames": c.capture.screen_frames, "submitted": c.capture.submitted,
                         "repeated": c.capture.repeated, "encoded": c.capture.encoded,
+                        "encode_time_us": c.capture.encode_time_us, "target_bps": c.capture.target_bps,
                         "encoder_dropped": c.capture.encoder_dropped, "encoder_busy": c.capture.encoder_busy,
                         "sps_level": c.capture.sps_level, "queued": c.queued, "skipped": c.skipped, "sent": c.sent,
                             "negotiated_level": c.negotiated_level,
@@ -680,6 +698,7 @@ mod probe {
             *revision += 1;
             *revision
         };
+        app.sender.set_frame_rate(requested.min(actual))?;
         app.sender.resize(WindowGeometry {
             revision,
             rtp_timestamp: None,
@@ -687,7 +706,6 @@ mod probe {
             width,
             height,
         })?;
-        app.sender.set_frame_rate(requested.min(actual))?;
         Ok((
             200,
             "application/json",

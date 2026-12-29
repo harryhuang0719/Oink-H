@@ -84,6 +84,8 @@ pub(super) struct Shared {
     // contain a removed member. W0 must not rely on that stale authority.
     pub retired_display_members: Snapshot<Vec<DeviceId>>,
     pub display_dock: Mutex<Option<Arc<DisplayDock>>>,
+    // Only a ConfigFacts received on this exact C0 attests a live display.
+    pub display_fact_links: Mutex<BTreeMap<DeviceId, LinkId>>,
     pub members: Snapshot<MemberTable>,
     pub applied: Snapshot<AppliedState>,
     pub displays: Snapshot<LocalDisplays>,
@@ -543,6 +545,7 @@ impl Owner {
             source_grants,
             retired_display_members: Snapshot::default(),
             display_dock: Mutex::default(),
+            display_fact_links: Mutex::default(),
             members: Snapshot::default(),
             applied: Snapshot::new(applied),
             displays: Snapshot::new(LocalDisplays {
@@ -1141,6 +1144,7 @@ impl Owner {
     fn drop_link(&mut self, id: LinkId) {
         if let Some(link) = self.sessions.remove(&id) {
             link.reader.abort();
+            crate::node::lock(&self.shared.display_fact_links).retain(|_, current| *current != id);
             self.repair_link_lost(id);
             self.transactions.drop_link(id.0);
             self.proof_objects.drop_link(id.0);
@@ -1477,6 +1481,11 @@ impl Owner {
                 let old = self.facts.get(&peer.device_id);
                 if old.is_some_and(|old| old.fact_sequence().unwrap_or(u64::MAX) >= facts.fact_sequence().unwrap_or(0))
                 {
+                    // ready() sends the current facts even when their sequence
+                    // did not change during a same-Boot transport replacement.
+                    if !self.needs_apply && old.is_some_and(|old| **old == facts) {
+                        self.observe_display_link(peer, id);
+                    }
                     return Ok(());
                 }
                 let telemetry_only = old.is_some_and(|old| super::facts::same_configuration(old, &facts));
@@ -1498,6 +1507,7 @@ impl Owner {
                     } else {
                         self.publish().map_err(|_| v1::ErrorCode::StateConflict)?;
                     }
+                    self.observe_display_link(peer, id);
                 }
                 self.shared.emit(ConfigChange::Facts {
                     device: peer.device_id,
@@ -1876,6 +1886,12 @@ impl Owner {
             }
         }
     }
+    fn observe_display_link(&self, peer: Boot, id: LinkId) {
+        if self.peer_link(peer) == Some(id) {
+            crate::node::lock(&self.shared.display_fact_links).insert(peer.device_id, id);
+        }
+    }
+
     fn ready(&mut self, id: LinkId) -> v1::Result<()> {
         self.require_known_member(id)?;
         let session = self.sessions.get_mut(&id).ok_or(v1::ErrorCode::NotReady)?;

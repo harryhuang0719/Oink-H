@@ -1975,6 +1975,33 @@ pub trait AgentApi: Send + Sync {
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         Ok(Vec::new())
     }
+    /// A media callback is scoped to its original attachment. The user's
+    /// explicit Stop uses window_share_stop and wins across all epochs.
+    fn window_share_resume_answer(&self, _session_id: String, _epoch: u32, _sdp: String) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "Display recovery unavailable".into(),
+        })
+    }
+    fn window_share_interrupted(&self, _session_id: String, _epoch: u32) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "Display recovery unavailable".into(),
+        })
+    }
+    fn window_share_stop_epoch(&self, _session_id: String, _epoch: u32) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "Display recovery unavailable".into(),
+        })
+    }
+    fn window_display_presented(
+        &self,
+        _session_id: String,
+        _revision: u64,
+        _points: Vec<oink_foundation::window_share::PresentedPoint>,
+    ) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "Display timing unavailable".into(),
+        })
+    }
     fn window_share_answer(&self, _session_id: String, _sdp: String) -> ApiResult<()> {
         Err(ApiError::Unsupported {
             message: "Window sharing unavailable".into(),
@@ -2378,6 +2405,24 @@ pub enum Request {
         session_id: String,
     },
     WindowShareSessions,
+    WindowShareResumeAnswer {
+        session_id: String,
+        epoch: u32,
+        sdp: String,
+    },
+    WindowShareInterrupted {
+        session_id: String,
+        epoch: u32,
+    },
+    WindowShareStopEpoch {
+        session_id: String,
+        epoch: u32,
+    },
+    WindowDisplayPresented {
+        session_id: String,
+        revision: u64,
+        points: Vec<oink_foundation::window_share::PresentedPoint>,
+    },
     WindowShareAnswer {
         session_id: String,
         sdp: String,
@@ -2816,6 +2861,16 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
         R::WindowMoveActive { session_id } => api.window_move_active(session_id).map(Reply::WindowTransfer),
         R::WindowShareSessions => api.window_share_sessions().map(Reply::WindowShareSessions),
         R::WindowShareAnswer { session_id, sdp } => unit(api.window_share_answer(session_id, sdp)),
+        R::WindowShareResumeAnswer { session_id, epoch, sdp } => {
+            unit(api.window_share_resume_answer(session_id, epoch, sdp))
+        }
+        R::WindowShareInterrupted { session_id, epoch } => unit(api.window_share_interrupted(session_id, epoch)),
+        R::WindowShareStopEpoch { session_id, epoch } => unit(api.window_share_stop_epoch(session_id, epoch)),
+        R::WindowDisplayPresented {
+            session_id,
+            revision,
+            points,
+        } => unit(api.window_display_presented(session_id, revision, points)),
         R::WindowShareSurface { surface } => unit(api.window_share_surface(surface)),
         R::WindowShareViewerSize { session_id, size } => unit(api.window_share_viewer_size(session_id, size)),
         R::WindowShareStop { session_id } => unit(api.window_share_stop(session_id)),

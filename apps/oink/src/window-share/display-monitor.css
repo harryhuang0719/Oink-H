@@ -18,6 +18,9 @@
 }
 .display-metrics dl { margin: 0; display: grid; gap: 4px 24px; }
 .display-metrics dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.display-metrics dl > div[title] { cursor: help; }
+.display-metrics dl > div[title]:first-child dt { text-decoration: underline dotted; text-underline-offset: 3px; }
+.display-metrics dl > div[title] dd { flex-shrink: 0; max-width: 55%; }
 .display-metrics dd {
   margin: 0; text-align: end; font-weight: 550; color: var(--ok-text);
   font-variant-numeric: tabular-nums; text-wrap: balance;
@@ -33,10 +36,11 @@
 .window-viewer__toolbar > .display-monitor:active { background: #41618b; }
 .window-viewer__toolbar > .display-monitor:focus-visible { outline: 2px solid #9fcaff; outline-offset: 2px; }
 .window-viewer__toolbar:has(> .display-metrics) {
-  flex-wrap: wrap; padding-top: 6px; row-gap: 6px; max-height: 100%; overflow-y: auto;
+  flex-wrap: wrap; padding-top: 6px; row-gap: 6px; max-height: 50vh; overflow-y: auto;
 }
 .window-viewer__toolbar > .display-metrics {
   order: 1; color: #bdc1c9; border-color: #ffffff1c;
+  max-height: calc(50vh - 50px); overflow-y: auto; scrollbar-gutter: stable;
 }
 .window-viewer__toolbar .display-metrics dd { color: #f2f2f1; }
 @media (min-width: 500px) {

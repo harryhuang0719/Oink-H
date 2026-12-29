@@ -19,7 +19,7 @@ export interface WindowSession {
   source_window: SharedWindow;
   geometry: WindowGeometry;
   direction: 'source' | 'viewer';
-  state: 'connecting' | 'ready' | 'closed' | 'failed';
+  state: 'connecting' | 'ready' | 'reconnecting' | 'closed' | 'failed';
   offer_sdp: string | null;
   error: string | null;
   /** The source Mac's whole extended display; false for one window from an older Mac. */
@@ -48,6 +48,8 @@ export interface ViewerBounds {
  * itself, in place of this page's receiver and video element.
  */
 export interface NativeStatus {
+  transport_epoch?: number;
+  transport_error?: boolean;
   /** Counts the changes; statuses can arrive out of order, and the highest one is current. */
   sequence: number;
   /** A picture has been presented. */
@@ -62,6 +64,7 @@ export type ViewerTransport = 'fixed_800p' | 'fixed_1000p' | 'fixed_1200p' | 'fi
 export type DisplayCommand = { kind: 'show'; visible: boolean } | { kind: 'resolution'; resolution: ViewerTransport };
 export interface DisplayWorkspace {
   enhanced?: boolean;
+  transport_epoch?: number;
   visible: boolean;
   resolution: ViewerTransport;
   docked_to: string | null;
@@ -85,7 +88,15 @@ export interface ViewerSample {
   dropped: number;
   overloaded: boolean;
 }
+export interface InputLatency {
+  revision: number;
+  input_to_present_us: number;
+  uncertainty_us: number;
+  samples: number;
+  source: WindowSession['direction'];
+}
 export interface DisplayPerformance {
+  latency?: InputLatency | null;
   encoder: EncoderSample | null;
   viewer: ViewerSample | null;
   rtt_ms: number | null;

@@ -5,7 +5,7 @@
 use crate::fit;
 use anyhow::{Context, Result, ensure};
 use std::mem::ManuallyDrop;
-use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{HMODULE, HWND, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
@@ -143,6 +143,7 @@ impl Output {
     }
 
     /// Draws `picture` scaled to fit a window of `window` pixels and presents it at once.
+    /// Only S_OK indicates a swap; statuses such as occlusion are not failures.
     pub fn present(
         &mut self,
         gpu: &Gpu,
@@ -151,7 +152,7 @@ impl Output {
         picture: (u32, u32),
         window: (u32, u32),
         refresh_hz: u32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         ensure!(picture.0 > 0 && picture.1 > 0, "decoded picture has no size");
         let refresh_hz = crate::effective_hz(refresh_hz);
         let window = (window.0.max(1), window.1.max(1));
@@ -204,12 +205,10 @@ impl Output {
             ManuallyDrop::drop(&mut stream.pInputSurface);
             drawn.context("the decoded picture could not be drawn")?;
             // Interval 0: do not wait for vertical sync.
-            self.swap_chain
-                .Present(0, DXGI_PRESENT(0))
-                .ok()
-                .context("the picture could not be presented")?;
+            let result = self.swap_chain.Present(0, DXGI_PRESENT(0));
+            result.ok().context("the picture could not be presented")?;
+            Ok(result == S_OK)
         }
-        Ok(())
     }
 
     /// # Safety

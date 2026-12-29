@@ -106,10 +106,17 @@ impl WindowStreams {
             && self.flexible_video(peer)
             && self.agreed(peer, Some(oink_foundation::window_share::ADAPTIVE_DISPLAY_CAPABILITY))
     }
+    pub fn continuity(&self, peer: DeviceId) -> bool {
+        self.adaptive(peer) && self.agreed(peer, Some(oink_foundation::window_share::CONTINUITY_CAPABILITY))
+    }
+    pub fn active_link(&self, peer: DeviceId) -> Option<LinkId> {
+        self.peers.get(&peer).map(|state| state.link)
+    }
     pub fn workspace_state(&self, peer: DeviceId) -> Option<oink_foundation::window_share::DisplayWorkspace> {
         self.workspace(peer)
             .then(|| oink_foundation::window_share::DisplayWorkspace {
                 enhanced: self.adaptive(peer),
+                transport_epoch: u32::from(self.continuity(peer)),
                 ..Default::default()
             })
     }
@@ -127,6 +134,9 @@ impl WindowStreams {
             Action::RequestDisplay { .. } => self.display_request(peer),
             Action::Control { .. } | Action::ViewerState { .. } | Action::Dock { .. } => self.workspace(peer),
             Action::Encoder { .. } | Action::Playback { .. } => self.adaptive(peer),
+            Action::Rejoin { .. } | Action::Reoffer { .. } | Action::Reanswer { .. } | Action::Trace { .. } => {
+                self.continuity(peer)
+            }
             Action::Geometry {
                 source_display_key: Some(_),
                 ..

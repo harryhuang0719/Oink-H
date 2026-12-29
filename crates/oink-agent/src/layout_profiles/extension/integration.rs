@@ -341,6 +341,8 @@ fn extension_owner_rechecks_peer_scope_and_revocation_before_native_io() {
             ("stopped", false, true, false),
             ("smuggled-visibility", false, false, true),
             ("docked-after-preview", false, false, false),
+            ("reconnecting", false, true, false),
+            ("resuming", false, true, false),
         ] {
             let bits = if patch {
                 vec![Disabled {
@@ -367,8 +369,19 @@ fn extension_owner_rechecks_peer_scope_and_revocation_before_native_io() {
                     ..Default::default()
                 });
             }
+            if matches!(id, "reconnecting" | "resuming") {
+                live.state = if id == "reconnecting" {
+                    WindowState::Reconnecting
+                } else {
+                    WindowState::Connecting
+                };
+                live.workspace = Some(oink_foundation::window_share::DisplayWorkspace {
+                    transport_epoch: if id == "reconnecting" { 1 } else { 2 },
+                    ..Default::default()
+                });
+            }
             install_fixture(&owner, Some(live));
-            if id == "docked-after-preview" {
+            if matches!(id, "docked-after-preview" | "reconnecting" | "resuming") {
                 let locked = query(&owner).await;
                 assert!(locked.devices.iter().all(|d| d.editable_extension.is_none()));
                 let rejected: serde_json::Value = call(&owner, move_request(&locked, screen(&owner))).await;

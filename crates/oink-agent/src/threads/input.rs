@@ -37,6 +37,15 @@ pub enum InputCommand {
     WindowShareOpening,
     /// Session lifetime, independent of the viewer's transient input surface.
     WindowShareDock(Option<oink_foundation::window_share::DisplayDock>),
+    /// Keep the physical desktop in place, but retire both input endpoints.
+    WindowShareHold {
+        session_id: String,
+        source: DeviceId,
+        source_display: String,
+        viewer: DeviceId,
+        revision: u64,
+        peer_boot: oink_foundation::session::Boot,
+    },
     WindowShareSurface {
         peer: DeviceId,
         surface: oink_foundation::window_share::WindowSurface,
@@ -406,6 +415,7 @@ pub type OwnerApplyReply =
     std::sync::mpsc::SyncSender<Result<OwnerInputApplied, oink_protocol::v1::dto::ControlFailure>>;
 pub use faults::ResourceFaults;
 mod commands;
+pub(crate) mod display;
 mod drag;
 mod driver;
 pub(crate) mod faults;
@@ -413,6 +423,7 @@ mod rate_budget;
 mod trail;
 
 struct Shared {
+    display_tap: crossbeam_queue::ArrayQueue<std::sync::Weak<display::Tap>>,
     /// Windows already displays its own pointer for input forwarded by the viewer.
     viewer_pointer: Arc<std::sync::atomic::AtomicBool>,
     commands: commands::Commands,
@@ -471,6 +482,7 @@ impl InputThread {
         let inject_timing = inject.timing();
         let (done, received) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared {
+            display_tap: crossbeam_queue::ArrayQueue::new(1),
             viewer_pointer: Arc::default(),
             commands: commands::Commands::new(),
             status: Snapshot::new(InputStatus {

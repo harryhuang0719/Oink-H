@@ -17,9 +17,10 @@ use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, HBRUSH, SetWind
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowThreadProcessId,
-    HWND_TOP, IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_NCDESTROY,
-    WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOPARENTNOTIFY,
+    HWND_TOP, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNA,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_APP, WM_CLOSE,
+    WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED,
+    WS_EX_NOPARENTNOTIFY,
 };
 use windows::core::{PCWSTR, w};
 
@@ -37,6 +38,7 @@ struct Shared {
 
 pub(crate) struct PictureWindow {
     hwnd: isize,
+    parent: isize,
     shared: Arc<Shared>,
     refresh_hz: AtomicU32,
 }
@@ -105,6 +107,7 @@ impl PictureWindow {
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(Arc::clone(&shared)) as isize) };
         Ok(Self {
             hwnd: hwnd.0 as isize,
+            parent,
             shared,
             refresh_hz: AtomicU32::new(0),
         })
@@ -135,6 +138,16 @@ impl PictureWindow {
             .alive
             .load(Ordering::Acquire)
             .then_some(HWND(self.hwnd as _))
+    }
+
+    /// ShowWindowAsync may not yet have taken effect. A minimized parent
+    /// can still have WS_VISIBLE and a full-sized child.
+    pub fn visible(&self) -> bool {
+        self.hwnd().is_some_and(|hwnd| {
+            self.shared.clip.load(Ordering::Acquire) != 0
+                // SAFETY: read-only queries on the child and its owning viewer.
+                && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(HWND(self.parent as _)).as_bool() }
+        })
     }
 
     pub fn cursor_available(&self) -> bool {
@@ -323,9 +336,8 @@ mod tests {
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, DispatchMessageW, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-        WS_VISIBLE, WindowFromPoint,
+        DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WindowFromPoint,
     };
 
     const TEST_CLASS: PCWSTR = w!("Oink-H-ExtendedDisplayTest");
@@ -422,6 +434,7 @@ mod tests {
         let page = found.unwrap();
 
         let picture = PictureWindow::create(parent).unwrap();
+        assert!(!picture.visible());
         picture.place(AREA, true);
         picture.picture_size((640, 360));
         picture.set_cursor(Some(CursorOverlay {
@@ -443,16 +456,22 @@ mod tests {
             shown(picture.handle()) && cursor.is_none_or(shown)
         });
 
+        assert!(picture.visible());
+        picture.clip_height(Some(0));
+        assert!(!picture.visible(), "fully clipped pictures produce no timing samples");
+        picture.clip_height(None);
         // A minimized viewer hides both layers, but the same child and
         // cursor must resume without rebuilding the decoder or stealing focus.
         picture.hide();
         wait_for("the hidden picture and cursor", &mut || {
             !shown(picture.handle()) && cursor.is_none_or(|hwnd| !shown(hwnd))
         });
+        assert!(!picture.visible());
         picture.place(AREA, true);
         wait_for("the restored picture and cursor", &mut || {
             shown(picture.handle()) && cursor.is_none_or(shown)
         });
+        assert!(picture.visible());
         let here = window_at(centre.0, centre.1);
         ask.send(()).unwrap();
         wait_for("the browser's answer", &mut || browser.is_finished());

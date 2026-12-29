@@ -9,6 +9,7 @@ import type { Device } from '../devices/types';
 import { setLanguage } from '../i18n';
 import { viewer, windowShare } from './api';
 import { DisplayMonitor } from './DisplayMonitor';
+import { DisplayPreview } from './DisplayPreview';
 import type { DisplayPerformance, WindowSession } from './types';
 import { useDisplayWorkspace } from './useDisplayWorkspace';
 
@@ -27,8 +28,9 @@ const session: WindowSession = {
   geometry: { revision: 1, rect, width: 1920, height: 1200 }, offer_sdp: null, error: null,
 };
 const incoming: WindowSession = { ...session, peer: mac.id, direction: 'viewer' };
-function Cards({ windows = false, denied = false }) {
-  const devices: Device[] = windows ? [{ ...mac, group: 'online' }, { ...win, group: 'self' }] : [mac, win, old];
+function Cards({ windows = false, denied = false, offline = false }) {
+  const group = offline ? 'offline' : 'online';
+  const devices: Device[] = windows ? [{ ...mac, group }, { ...win, group: 'self' }] : [mac, { ...win, group }, old];
   const display = useDisplayWorkspace(true, windows ? 'win' : 'mac', devices,
     [{ kind: 'screen_recording', state: denied ? 'NotGranted' : 'Granted', required: false }]);
   return <OinkProvider><DeviceList devices={devices} display={display} selectedId={windows ? mac.id : win.id}
@@ -156,6 +158,138 @@ const sample: DisplayPerformance = {
   rtt_ms: 3,
 };
 
+const capable = { ...workspace, transport_epoch: 1 };
+const measured: DisplayPerformance = {
+  ...sample, latency: { revision: 1, source: 'source', samples: 23, input_to_present_us: 24700, uncertainty_us: 1246 },
+};
+
+it.each([false, true])('shows the measured input origin and clock bound on the device card (Windows=%s)', async windows => {
+  const current = { ...(windows ? incoming : session), workspace: capable };
+  vi.mocked(windowShare.sessions).mockResolvedValue([current]);
+  vi.spyOn(windowShare, 'performance').mockResolvedValue(measured);
+  render(<Cards windows={windows}/>);
+  fireEvent.click(await screen.findByRole('button', { name: '扩展屏性能' }));
+  const latency = await screen.findByText('24.7 ms');
+  expect(latency.previousElementSibling?.textContent).toBe('输入到下一帧呈现');
+  expect(latency.parentElement?.title).toContain('不含屏幕发光时间');
+  expect(latency.parentElement?.title).toContain('不记录输入内容');
+  expect(screen.getByText('Mac · 23')).toBeTruthy();
+  expect(screen.getByText('±1.246 ms')).toBeTruthy();
+});
+
+it('discards late toolbar measurements across reconnect, revision, and idle periods', async () => {
+  vi.useFakeTimers();
+  const current = { ...incoming, workspace: capable };
+  const resumed = { ...current, workspace: { ...capable, transport_epoch: 2 } };
+  const query = vi.spyOn(viewer, 'performance')
+    .mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(measured), 500)))
+    .mockResolvedValueOnce({ ...sample, latency: { revision: 1, source: 'viewer', samples: 7, input_to_present_us: 36400, uncertainty_us: 0 } })
+    .mockResolvedValue({ ...sample, latency: null });
+  const { rerender } = render(<DisplayMonitor session={current} viewer/>);
+  fireEvent.click(screen.getByRole('button', { name: '扩展屏性能' }));
+  await act(async () => { rerender(<DisplayMonitor session={resumed} viewer/>); });
+  await act(() => vi.advanceTimersByTimeAsync(500));
+  expect(screen.getByText('36.4 ms')).toBeTruthy();
+  expect(screen.getByText('Windows · 7')).toBeTruthy();
+  expect(screen.getByText('同一时钟')).toBeTruthy();
+  expect(screen.queryByText('24.7 ms')).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(500));
+  expect(screen.getByText('暂无样本').parentElement?.title).toContain('滚动页面');
+  expect(screen.queryByText('36.4 ms')).toBeNull();
+  expect(screen.queryByText('同一时钟')).toBeNull();
+  query.mockResolvedValueOnce(measured);
+  await act(async () => { rerender(<DisplayMonitor session={{ ...resumed, geometry: { ...resumed.geometry, revision: 2 } }} viewer/>); });
+  expect(screen.getByText('暂无样本')).toBeTruthy();
+  expect(screen.queryByText('24.7 ms')).toBeNull();
+});
+
+it('retires a stale measurement even if a refresh stalls in local IPC', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(viewer, 'performance').mockResolvedValueOnce(measured)
+    .mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(measured), 1500)))
+    .mockResolvedValue({ ...sample, latency: null });
+  render(<DisplayMonitor session={{ ...incoming, workspace: capable }} viewer/>);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '扩展屏性能' })); });
+  expect(screen.getByText('24.7 ms')).toBeTruthy();
+  await act(() => vi.advanceTimersByTimeAsync(2500));
+  expect(screen.queryByText('24.7 ms')).toBeNull();
+  expect(screen.getByRole('status').textContent).toBe('性能数据暂不可用');
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(screen.getByText('暂无样本')).toBeTruthy();
+});
+
+it.each([false, true])('keeps Stop while offline without making a new request (Windows=%s)', async windows => {
+  const current = { ...(windows ? incoming : session), workspace: capable };
+  vi.mocked(windowShare.sessions).mockResolvedValue([current]);
+  vi.spyOn(windowShare, 'performance').mockResolvedValue(measured);
+  const { rerender } = render(<Cards windows={windows}/>);
+  fireEvent.click(await screen.findByRole('button', { name: '扩展屏性能' }));
+  await screen.findByText('24.7 ms');
+  const interrupted = { ...current, state: 'reconnecting', source_display_key: null, workspace: { ...capable, transport_epoch: 2 } } as const;
+  rerender(<Cards windows={windows} offline/>);
+  expect(screen.getByText('正在重连，桌面最多保留 8 秒。')).toBeTruthy();
+  act(() => agent.receive({ type: 'window_share', data: { session: interrupted } }));
+  expect(screen.getByText('正在重连，桌面最多保留 8 秒。')).toBeTruthy();
+  expect(screen.queryByRole('combobox')).toBeNull();
+  expect(screen.queryByText('24.7 ms')).toBeNull();
+  expect(screen.queryByRole('switch')).toBeNull();
+  expect(screen.queryByRole('button', { name: '切回 Windows' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '移动前台窗口' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '停止扩展屏' }));
+  expect(windowShare.stop).toHaveBeenCalledExactlyOnceWith(current.id);
+  expect(windowShare.setAccess).not.toHaveBeenCalled();
+  expect(windowShare.start).not.toHaveBeenCalled();
+  expect(windowShare.request).not.toHaveBeenCalled();
+  expect(viewer.restore).not.toHaveBeenCalled();
+});
+
+it('keeps the existing card locked until the replacement transport is ready', async () => {
+  const current = { ...incoming, workspace: { ...capable, visible: false } };
+  vi.mocked(windowShare.sessions).mockResolvedValue([current]);
+  render(<Cards windows/>);
+  await screen.findByRole('button', { name: '返回扩展屏' });
+  const workspace = { ...current.workspace, transport_epoch: 2 };
+  act(() => agent.receive({ type: 'window_share', data: { session: {
+    ...current, workspace, state: 'connecting', source_display_key: null, offer_sdp: 'new',
+  } } }));
+  act(() => agent.receive({ type: 'window_share', data: { session: current } }));
+  expect(screen.getByText('正在重连，桌面最多保留 8 秒。')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: '返回扩展屏' })).toBeNull();
+  expect(screen.queryByRole('combobox')).toBeNull();
+  act(() => agent.receive({ type: 'window_share', data: { session: { ...current, workspace } } }));
+  expect(screen.getByRole('button', { name: '返回扩展屏' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: '扩展屏性能' })).toBeNull();
+  expect(windowShare.request).not.toHaveBeenCalled();
+  expect(viewer.restore).not.toHaveBeenCalled();
+  expect(windowShare.control).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('keeps a single docked preview slot and never touches IPC (reconnect=%s)', async reconnect => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} });
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 600));
+  const query = new URLSearchParams(`fixture=display&active&dock${reconnect ? '&reconnect' : ''}`);
+  const metrics = vi.spyOn(windowShare, 'performance');
+  const { container } = render(<DisplayPreview query={query}/>);
+  expect(container.querySelectorAll('.scr[role="button"]')).toHaveLength(4);
+  const slot = container.querySelector('[data-screen-kind="extension"]')!;
+  expect(slot.textContent).toContain('MacBook Pro');
+  expect(slot.textContent).toContain('Windows PC');
+  if (reconnect) {
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.queryByRole('button', { name: '扩展屏性能' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '停止扩展屏' }));
+    expect(slot.getAttribute('data-screen-kind')).not.toBe('extension');
+    expect(screen.getByRole('button', { name: '开启扩展屏' })).toBeTruthy();
+  } else {
+    fireEvent.click(screen.getByRole('button', { name: '扩展屏性能' }));
+    expect(screen.getByText('41.3 ms')).toBeTruthy();
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'fixed_1800p' } });
+    expect(screen.getByText('24.8 ms')).toBeTruthy();
+  }
+  expect(metrics).not.toHaveBeenCalled();
+  expect(windowShare.stop).not.toHaveBeenCalled();
+});
+
 it.each([false, true])('samples only an expanded, visible, enhanced device session (Windows=%s)', async windows => {
   const current = { ...(windows ? incoming : session), workspace };
   const query = vi.spyOn(windowShare, 'performance').mockResolvedValue(sample);
@@ -174,6 +308,7 @@ it.each([false, true])('samples only an expanded, visible, enhanced device sessi
     expect(panel.getByText(text)).toBeTruthy();
   }
   expect(panel.getByText('平均解码').nextElementSibling?.textContent).toBe('—');
+  expect(panel.queryByText('输入到下一帧呈现')).toBeNull();
   act(() => agent.receive({ type: 'window_share', data: { session: { ...current, workspace: { ...workspace, visible: false } } } }));
   expect(screen.queryByRole('button', { name: '扩展屏性能' })).toBeNull();
   expect(screen.queryByRole('button', { name: '移动前台窗口' })).toBeNull();

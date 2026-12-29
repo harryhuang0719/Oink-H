@@ -216,7 +216,7 @@ export function SideContextMenu({ devices, screens = [], onHideScreen, onScreens
           </MenuSub>}
           {action && <MenuItem icon={glyph('screen')} disabled={action.disabled} onSelect={action.run}>{action.label}</MenuItem>}
           {action?.separate && <MenuItem icon={glyph('screen')} onSelect={action.separate}>{tr('作为独立屏幕开启')}</MenuItem>}
-          {grant && display && <MenuCheckboxItem closeOnSelect checked={grant.allowed} disabled={!!display.saving}
+          {grant && display && (!action?.reconnecting || grant.allowed) && <MenuCheckboxItem closeOnSelect checked={grant.allowed} disabled={!!display.saving}
             onCheckedChange={() => display.setAccess(grant)}>{tr('允许这台设备发起扩展屏并回传键鼠')}</MenuCheckboxItem>}
         </>;
         body = <Fragment key={`device:${d.id}`}>

@@ -25,12 +25,19 @@ enum ModeDispatch {
     Callback = 1,
     ClipCheck = 2,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OutputOrigin {
+#[derive(Clone, Copy)]
+enum OutputOrigin<'a> {
     Other,
     PointerShortcut,
-    LocalMotion,
-    ViewerPointer,
+    Captured {
+        local_motion: bool,
+        event: &'a CapturedEvent,
+        time: CaptureTime,
+    },
+    Viewer {
+        pointer: bool,
+        admission: Option<(u64, display::Kind)>,
+    },
 }
 #[derive(Default)]
 struct Pair {
@@ -99,6 +106,7 @@ pub(super) struct Driver {
     #[cfg(test)]
     heartbeat_refreshes: usize,
     window_share_output: Option<tokio::sync::mpsc::Sender<(DeviceId, oink_foundation::window_share::WindowInput)>>,
+    display_tap: std::sync::Weak<display::Tap>,
     backlog_sequence: u64,
     backlog_check: Instant,
     resume_hotkey: Option<oink_input::capture_loop::ResumeHotkey>,
@@ -286,6 +294,7 @@ impl Driver {
             #[cfg(test)]
             heartbeat_refreshes: 0,
             window_share_output: None,
+            display_tap: Default::default(),
             backlog_sequence: 0,
             backlog_check: now,
             resume_hotkey: None,
@@ -380,6 +389,9 @@ impl Driver {
         self.adapter.router_mut().begin_group_join();
     }
     fn refresh(&mut self) {
+        if let Some(tap) = self.shared.display_tap.pop() {
+            self.display_tap = tap;
+        }
         self.adapter
             .router_mut()
             .set_touchpad_contacts(self.inject.backend().touchpad_contacts());
@@ -893,14 +905,8 @@ impl Driver {
         self.command(queued.command);
     }
     fn command(&mut self, command: InputCommand) {
-        let origin = match command {
+        let mut origin = match command {
             InputCommand::MovePointerTo(_) => OutputOrigin::PointerShortcut,
-            InputCommand::WindowShareInput(oink_foundation::window_share::WindowInput {
-                event:
-                    oink_foundation::window_share::WindowInputEvent::Pointer { .. }
-                    | oink_foundation::window_share::WindowInputEvent::Button { pressed: true, .. },
-                ..
-            }) => OutputOrigin::ViewerPointer,
             _ => OutputOrigin::Other,
         };
         if self.stopping {
@@ -925,6 +931,7 @@ impl Driver {
             InputCommand::WindowShareSurface { .. }
             | InputCommand::WindowShareOpening
             | InputCommand::WindowShareDock(Some(_))
+            | InputCommand::WindowShareHold { .. }
             | InputCommand::WindowShareSource { .. }
             | InputCommand::WindowShareInput(_)
                 if self.window_share_output.is_none() =>
@@ -943,6 +950,26 @@ impl Driver {
                     if withdrawing {
                         self.shared.viewer_pointer.store(false, Ordering::Release);
                     }
+                }
+            }
+            InputCommand::WindowShareHold {
+                session_id,
+                source,
+                source_display,
+                viewer,
+                revision,
+                peer_boot,
+            } => {
+                if self.adapter.router_mut().hold_window_share(
+                    session_id,
+                    source,
+                    source_display,
+                    viewer,
+                    revision,
+                    peer_boot,
+                ) {
+                    self.cursor_invalidate();
+                    self.shared.viewer_pointer.store(false, Ordering::Release);
                 }
             }
             InputCommand::WindowShareSurface { peer, surface } => {
@@ -964,6 +991,14 @@ impl Driver {
                     // input_active accurate, and the extended display stays open.
                     input.event = oink_foundation::window_share::WindowInputEvent::Release;
                 }
+                use oink_foundation::window_share::WindowInputEvent;
+                origin = OutputOrigin::Viewer {
+                    pointer: matches!(
+                        input.event,
+                        WindowInputEvent::Pointer { .. } | WindowInputEvent::Button { pressed: true, .. }
+                    ),
+                    admission: self.display_tap.upgrade().and_then(|tap| tap.admission(&input)),
+                };
                 self.adapter.router_mut().window_share_input(input);
             }
             InputCommand::WindowShareRelease { session_id } => {
@@ -2142,7 +2177,7 @@ impl Driver {
     fn outputs_at(&mut self, from: Option<DeviceId>, dispatch: ModeDispatch) {
         self.outputs_with_origin(from, dispatch, OutputOrigin::Other);
     }
-    fn outputs_with_origin(&mut self, from: Option<DeviceId>, dispatch: ModeDispatch, origin: OutputOrigin) {
+    fn outputs_with_origin(&mut self, from: Option<DeviceId>, dispatch: ModeDispatch, origin: OutputOrigin<'_>) {
         if (self.paused || self.update_hold.is_some() || self.session_locked != Some(true))
             && let Some((allowed, _)) = &self.local_unlock_admission
         {
@@ -2261,7 +2296,7 @@ impl Driver {
         // A plain local delta changes cursor coordinates, which are not in the
         // heartbeat. Keep all stateful callbacks, polls and reliable posts on
         // the refresh path, including a safety transition or closed writer.
-        if origin == OutputOrigin::LocalMotion
+        if matches!(origin, OutputOrigin::Captured { local_motion: true, .. })
             && outputs.is_empty()
             && self
                 .pairs
@@ -2332,6 +2367,12 @@ impl Driver {
             self.status_dirty |= matches!(output, Output::Status(_));
             match output {
                 Output::WindowInput { peer, input } => {
+                    if input.origin.device_id == self.local
+                        && let OutputOrigin::Captured { event, time, .. } = origin
+                        && let Some(tap) = self.display_tap.upgrade()
+                    {
+                        tap.viewer(peer, &input, event, time.0);
+                    }
                     let delivered = self
                         .window_share_output
                         .as_ref()
@@ -2378,7 +2419,9 @@ impl Driver {
                 Output::Inject(event) => {
                     // Only accepted viewer motion hides the overlay, never a
                     // stale pointer discarded by the terminal or a drag guard.
-                    if origin == OutputOrigin::ViewerPointer && matches!(event, InjectEvent::MoveTo { .. }) {
+                    if matches!(origin, OutputOrigin::Viewer { pointer: true, .. })
+                        && matches!(event, InjectEvent::MoveTo { .. })
+                    {
                         self.shared.viewer_pointer.store(true, Ordering::Release);
                     } else if matches!(
                         event,
@@ -2393,11 +2436,22 @@ impl Driver {
                     if from.is_some() && self.input_time.is_some() {
                         crate::usage_days::mark(crate::usage_days::Feature::KeyboardMouse);
                     }
+                    let delivery = match origin {
+                        OutputOrigin::Viewer {
+                            admission: Some((sequence, kind)),
+                            ..
+                        } if kind.delivered(&event) => Some(display::Delivery {
+                            tap: self.display_tap.clone(),
+                            sequence,
+                        }),
+                        _ => None,
+                    };
                     self.inject.push_reported_in_epoch(
                         self.input_safety,
                         InjectItem::Inject { event, from },
                         self.input_time,
                         self.input_report.take(),
+                        delivery,
                     )
                 }
                 Output::SetMode(_) | Output::RestoreLocal { .. } if immediate_modes => {}
@@ -2405,7 +2459,7 @@ impl Driver {
                     self.input_safety,
                     &mut queued_modes,
                     InjectItem::SetMode(mode),
-                    origin == OutputOrigin::PointerShortcut && matches!(mode, CaptureMode::Remote { .. }),
+                    matches!(origin, OutputOrigin::PointerShortcut) && matches!(mode, CaptureMode::Remote { .. }),
                 ),
                 Output::RestoreLocal { at } => self.inject.push_reserved_mode(
                     self.input_safety,
@@ -3133,17 +3187,28 @@ impl CaptureLoop for Driver {
                 Some(self.adapter.router().contacts_path()),
             );
         }
-        let origin = if local_motion
-            && disposition == Disposition::Pass
-            && self.adapter.router().has_pointer_focus()
-            && self.adapter.router().focus_claim() == claim
+        let router = self.adapter.router();
+        let stable_pointer =
+            disposition == Disposition::Pass && router.has_pointer_focus() && router.focus_claim() == claim;
+        if stable_pointer
+            && claim.1 == self.local
+            && !router.paused()
+            && self.session_locked != Some(true)
+            && !self.environment.secure_input
+            && let Some(tap) = self.display_tap.upgrade()
         {
-            OutputOrigin::LocalMotion
-        } else {
-            OutputOrigin::Other
-        };
+            tap.local(event, source_time.0);
+        }
         self.input_time = Some(source_time);
-        self.outputs_with_origin(None, ModeDispatch::Callback, origin);
+        self.outputs_with_origin(
+            None,
+            ModeDispatch::Callback,
+            OutputOrigin::Captured {
+                local_motion: local_motion && stable_pointer,
+                event,
+                time: source_time,
+            },
+        );
         self.input_time = None;
         self.trail_pointer();
         self.publish();

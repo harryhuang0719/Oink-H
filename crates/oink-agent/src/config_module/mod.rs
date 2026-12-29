@@ -221,6 +221,15 @@ pub fn reset_group_state(
         group_store::StoredGroupState::new(identity.id(), state.wire().clone()).map_err(std::io::Error::other)?;
     group_store::save(&path, &stored).map_err(std::io::Error::other)
 }
+/// Missing transport evidence can consume the session owner's existing grace
+/// period. It never authorizes a new offer, capture or input registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DockStatus {
+    Current,
+    Waiting,
+    Revoked,
+}
+
 /// A local-only receipt, never serialized into visibility or profile data.
 #[derive(Debug, PartialEq)]
 pub(crate) struct DisplayDock {
@@ -229,6 +238,10 @@ pub(crate) struct DisplayDock {
     pub boot: Boot,
     /// Original target in source desktop points, not rounded canvas units.
     pub viewer: Rect,
+    pub roster_digest: [u8; 32],
+    pub viewer_token: String,
+    /// The physical placements before the new extension entered the layout.
+    pub desktop: Arc<Layout>,
 }
 
 #[derive(Clone, Debug)]
@@ -318,17 +331,40 @@ impl ConfigModule {
         self.shared.subscribe()
     }
     pub(crate) fn display_workspace_boot(&self, peer: DeviceId) -> Option<Boot> {
+        let boot = self.links.links().by_peer(peer)?.peer_boot;
+        (boot.device_id == peer && self.display_workspace_status(boot) == DockStatus::Current).then_some(boot)
+    }
+
+    /// A seamless C0 replacement may retain the old Boot's facts until the
+    /// new link sends its own. Never use those, or offline drawing metadata,
+    /// as proof that the viewer is still on the same physical panel.
+    pub(crate) fn display_workspace_status(&self, boot: Boot) -> DockStatus {
         use oink_foundation::window_share::{DISPLAY_CAPABILITY, DISPLAY_KEY_CAPABILITY, WORKSPACE_CAPABILITY};
         use oink_network::link::{LinkPath, LinkState};
+        let peer = boot.device_id;
+        if !self.display_member_current(peer) {
+            return DockStatus::Revoked;
+        }
         let links = self.links.links();
-        let link = links.by_peer(peer)?;
-        (link.state == LinkState::Ready
-            && link.path == LinkPath::Direct
-            && link.peer_boot.device_id == peer
-            && [DISPLAY_CAPABILITY, DISPLAY_KEY_CAPABILITY, WORKSPACE_CAPABILITY]
-                .into_iter()
-                .all(|c| link.agreement.contains(c)))
-        .then_some(link.peer_boot)
+        let Some(link) = links.by_peer(peer) else {
+            return DockStatus::Waiting;
+        };
+        if link.peer_boot != boot || link.path != LinkPath::Direct {
+            return DockStatus::Revoked;
+        }
+        if link.state != LinkState::Ready {
+            return DockStatus::Waiting;
+        }
+        if ![DISPLAY_CAPABILITY, DISPLAY_KEY_CAPABILITY, WORKSPACE_CAPABILITY]
+            .into_iter()
+            .all(|c| link.agreement.contains(c))
+        {
+            return DockStatus::Revoked;
+        }
+        if crate::node::lock(&self.shared.display_fact_links).get(&peer) != Some(&link.link) {
+            return DockStatus::Waiting;
+        }
+        DockStatus::Current
     }
     pub fn peer_boot(&self, device: DeviceId) -> Option<Boot> {
         self.links

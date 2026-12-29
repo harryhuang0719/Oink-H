@@ -3,7 +3,7 @@
 #![cfg(all(target_os = "macos", feature = "test-support"))]
 
 use anyhow::{Context, Result, ensure};
-use oink_foundation::window_share::{WindowGeometry, WindowRect};
+use oink_foundation::window_share::{CapturedPoint, WindowGeometry, WindowRect};
 use oink_video::Sender;
 use oink_video::capture::EncodedFrame;
 use oink_video::cursor::{CursorBitmap, CursorSample};
@@ -86,10 +86,11 @@ async fn connect_with_cursor(
     let errors = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::new(Mutex::new(Vec::new()));
     let sender_errors = Arc::clone(&errors);
-    let on_error: ErrorCallback = Arc::new(move |error| sender_errors.lock().unwrap().push(format!("sender: {error}")));
+    let on_error: Arc<dyn Fn(String) + Send + Sync> =
+        Arc::new(move |error| sender_errors.lock().unwrap().push(format!("sender: {error}")));
     let (sender, input) = match sample_cursor {
-        Some(sample) => Sender::from_encoded_with_cursor(geometry(), sample, Arc::new(|_| {}), on_error).await?,
-        None => Sender::from_encoded(Arc::new(|_| {}), on_error).await?,
+        Some(sample) => Sender::from_encoded_with_cursor(geometry(), 60, sample, Arc::new(|_| {}), on_error).await?,
+        None => Sender::from_encoded(60, Arc::new(|_| {}), on_error).await?,
     };
     let offer = sender.offer().await?;
     let frames = Arc::clone(&received);
@@ -169,6 +170,18 @@ async fn cursor_moves_without_sending_any_video_frames() -> Result<()> {
                 })
                 .await?;
         }
+        link.sender.set_viewer_visible(false)?;
+        x.store(85, Ordering::Relaxed);
+        let restored =
+            |state: &Option<(u64, CursorSample)>| matches!(state, Some((_, CursorSample::Visible { x: 85, .. })));
+        ensure!(
+            tokio::time::timeout(Duration::from_millis(100), latest.wait_for(restored))
+                .await
+                .is_err(),
+            "a cursor update leaked while minimized"
+        );
+        link.sender.set_viewer_visible(true)?;
+        latest.wait_for(restored).await?;
         x.store(0, Ordering::Relaxed);
         latest.wait_for(Option::is_none).await?;
         Ok::<(), anyhow::Error>(())
@@ -225,6 +238,9 @@ impl Link {
                     data: frames[index % frames.len()].clone(),
                     duration: FRAME,
                     timestamp: now,
+                    // Leave the first delta of each GOP untimed, as for a retained
+                    // surface: its RTP must not consume the next fresh point.
+                    captured_us: (index % frames.len() != 1).then_some((index as u32).wrapping_mul(16_667)),
                     geometry: geometry(),
                 })
                 .expect("the sender accepts frames");
@@ -263,6 +279,7 @@ async fn minimizing_suppresses_video_and_restores_the_same_connection_on_an_idr(
             data: data.clone(),
             duration: FRAME,
             timestamp: Instant::now(),
+            captured_us: Some(u32::MAX),
             geometry: geometry(),
         })?;
     }
@@ -270,10 +287,24 @@ async fn minimizing_suppresses_video_and_restores_the_same_connection_on_an_idr(
     link.sender.set_viewer_visible(true)?;
     link.play(&frames, Duration::from_secs(4), |l| l.count() >= 3).await;
     ensure!(link.count() >= 3, "viewer did not recover");
-    ensure!(
-        link.received.lock().unwrap()[0].keyframe,
-        "first frame was not decodable"
-    );
+    let mut points = Vec::new();
+    link.sender.drain_presentations(&mut points);
+    {
+        let received = link.received.lock().unwrap();
+        ensure!(received[0].keyframe, "first frame was not decodable");
+        ensure!(points.len() >= 2, "missing fresh frame markers");
+        ensure!(
+            points[0].rtp_timestamp == received[0].rtp_timestamp
+                && points[1].rtp_timestamp == received[2].rtp_timestamp
+                && points[1].captured_us.wrapping_sub(points[0].captured_us) == 2 * 16_667
+                && points.iter().all(|point| point.captured_us != u32::MAX),
+            "hidden or untimed frames changed the RTP timeline: {points:?}"
+        );
+    }
+    link.sender.set_viewer_visible(false)?;
+    points.clear();
+    link.sender.drain_presentations(&mut points);
+    ensure!(points.is_empty(), "hidden viewer retained presentation history");
     link.close().await
 }
 
@@ -443,6 +474,10 @@ async fn a_burst_beyond_the_default_srtp_window_is_repaired_in_place() -> Result
     .await
     .context("warm-up frames did not arrive")?;
 
+    let mut points = Vec::new();
+    link.sender.drain_presentations(&mut points);
+    points.clear();
+
     // One small user_data_unregistered SEI NAL per RTP packet. The first
     // surviving packet is already 80 ahead of the first loss, independent of
     // link speed. Keep the byte count small enough for the loopback socket.
@@ -460,6 +495,7 @@ async fn a_burst_beyond_the_default_srtp_window_is_repaired_in_place() -> Result
         data: data.clone(),
         duration: FRAME,
         timestamp: Instant::now(),
+        captured_us: Some(0),
         geometry: geometry(),
     })?;
     let after = tokio::time::timeout(Duration::from_secs(2), async {
@@ -484,6 +520,16 @@ async fn a_burst_beyond_the_default_srtp_window_is_repaired_in_place() -> Result
     {
         let received = link.received.lock().unwrap();
         let recovered = &received[before.assembly.frames as usize];
+        link.sender.drain_presentations(&mut points);
+        ensure!(
+            points
+                == [CapturedPoint {
+                    revision: geometry().revision,
+                    captured_us: 0,
+                    rtp_timestamp: recovered.rtp_timestamp
+                }],
+            "retransmissions must not duplicate or change the original marker: {points:?}"
+        );
         ensure!(
             picture_units(&recovered.data) == picture_units(&data),
             "the repaired access unit changed"

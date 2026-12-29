@@ -17,16 +17,23 @@ import {
 } from './types';
 import './window-share.css';
 
-function retainInitialOffer(previous: WindowSession | null, next: WindowSession): WindowSession {
+const transportEpoch = (session: WindowSession | null) => session?.workspace?.transport_epoch ?? 0;
+const terminal = (session: WindowSession | null) => session?.state === 'closed' || session?.state === 'failed';
+
+function retainOffer(previous: WindowSession | null, next: WindowSession): WindowSession {
+  const before = transportEpoch(previous);
+  const epoch = transportEpoch(next);
   if (previous && (next.id !== previous.id || next.peer !== previous.peer || next.direction !== previous.direction
-    || previous.state === 'closed' || previous.state === 'failed'
-    || (previous.state === 'ready' && next.state === 'connecting')
-    || (next.state === 'ready' && next.geometry.revision < previous.geometry.revision))) return previous;
-  if (next.state === 'closed' || next.state === 'failed') return { ...next, offer_sdp: null };
-  // The backend clears SDP after accepting the answer; that acknowledgement
-  // must not retire the receiver which is still connecting or playing.
-  return previous?.id === next.id && previous.offer_sdp
-    ? { ...next, offer_sdp: previous.offer_sdp } : next;
+    || terminal(previous) || (epoch !== 0 && epoch < before))) return previous;
+  if (terminal(next)) return { ...next, offer_sdp: null };
+  if (previous && ((before === 0) !== (epoch === 0)
+    || (next.state === 'reconnecting' && (epoch === 0 || (before === epoch && previous.state !== 'reconnecting')))
+    || (next.state === 'connecting' && before === epoch && previous.state === 'ready')
+    || (next.state === 'ready' && (before !== epoch || previous.state === 'reconnecting'
+      || next.geometry.revision < previous.geometry.revision)))) return previous;
+  if (next.state === 'reconnecting') return { ...next, offer_sdp: null };
+  // Ready clears SDP. Keep the offer only within this receiver's epoch.
+  return previous?.offer_sdp && before === epoch ? { ...next, offer_sdp: previous.offer_sdp } : next;
 }
 
 type Choice = { value: ViewerTransport; epoch: number };
@@ -62,19 +69,25 @@ export function ViewerApp() {
   // (a native picture above this page) or this page's own receiver.
   const [receiver, setReceiver] = useState<'native' | 'page' | null>(null);
   const [nativeStatus, setNativeStatus] = useState<NativeStatus | null>(null);
+  const [interrupted, setInterrupted] = useState(false);
+  const closing = useRef(false);
+  const mediaEpoch = useRef<number | null>(null);
+  const page = useRef<AbortController | null>(null);
+  const epoch = transportEpoch(session);
+  const ended = terminal(session);
+  const native = receiver === 'native';
+  const waiting = session?.state === 'reconnecting' || interrupted || (native && !!nativeStatus?.transport_error && epoch !== 0);
+  const showing = !waiting && (native ? !!nativeStatus?.playing && !nativeStatus.error : playing);
+  const reconnecting = !ended && !error && (waiting || (epoch > 1 && (session?.state !== 'ready' || !showing)));
   const video = useRef<HTMLVideoElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const changeFullscreen = useCallback((next: boolean) => {
     void viewer.fullscreen(next).then(() => setFullscreen(next)).catch(() => {});
   }, []);
   const { toolbar, overlay, setControls, focusProps } = useToolbar(fullscreen, receiver === 'native',
-    session?.state === 'failed' || session?.state === 'closed' || !!error || switchFailed, changeFullscreen);
+    ended || reconnecting || !!error || switchFailed, changeFullscreen);
   const lastFrame = useRef<{ width: number; height: number; rtpTimestamp?: number } | null>(null);
-  const native = receiver === 'native';
-  // The native picture is the only witness of what it shows.
-  const showing = native ? !!nativeStatus?.playing && !nativeStatus.error : playing;
   const shownRevision = native ? nativeStatus?.presented_revision ?? 0 : presentedRevision;
-  const ended = session?.state === 'closed' || session?.state === 'failed';
   const state = useRef({ session, playing: showing, error, presentedRevision: shownRevision, choice, native, overlay });
   state.current = { session, playing: showing, error, presentedRevision: shownRevision, choice, native, overlay };
 
@@ -93,7 +106,8 @@ export function ViewerApp() {
     void viewer.bounds({ rect, viewport_width: viewport.width || window.innerWidth, viewport_height: viewport.height || window.innerHeight,
       overlay_height: state.current.overlay ? toolbar.current?.getBoundingClientRect().height ?? 0 : 0,
       geometry_revision: current.geometry.revision,
-      media_ready: ready && !failure && !state.current.overlay && document.visibilityState === 'visible'
+      media_ready: mediaEpoch.current === transportEpoch(current) && ready && !failure && !state.current.overlay
+        && document.visibilityState === 'visible' && current.workspace?.visible !== false
         && revision === current.geometry.revision && current.state === 'ready'
         // A native picture reports its revision only for a picture of the geometry's size.
         && (nativePicture || (element.videoWidth === current.geometry.width
@@ -103,13 +117,38 @@ export function ViewerApp() {
     }).catch(() => { /* A closing native window has already released its input. */ });
   }, []);
 
+  const retire = useCallback(() => {
+    // Invalidate callbacks synchronously: a queued play(), ICE completion or
+    // frame callback can run before React has cleaned up the previous effect.
+    mediaEpoch.current = null;
+    page.current?.abort();
+    page.current = null;
+    lastFrame.current = null;
+    setReceiver(null);
+    setNativeStatus(null);
+    setRate(null);
+    setPlaying(false);
+    setStarted(false);
+    setPresentedRevision(0);
+    setInputCompatible(true);
+    setInterrupted(false);
+  }, []);
+
+  const failed = useCallback((epoch: number) => {
+    if (mediaEpoch.current !== epoch || closing.current) return;
+    retire();
+    setError(tr('窗口连接已中断'));
+    void (epoch ? viewer.stop(false, epoch) : viewer.stop(false)).catch(() => {});
+  }, [retire]);
+
   useEffect(() => {
     let stopped = false;
     const listeners: (() => void)[] = [];
     let current: WindowSession | null = null;
     let pendingSession: WindowSession | null = null;
     const pending: { request?: ResolutionRequest } = {};
-    let epoch = 0;
+    let status: NativeStatus | null = null;
+    let controlEpoch = 0;
     const { __OINK_WINDOW_GENERATION__: generation, __OINK_VIEWER_PEER__: peer } = window as Window & {
       __OINK_WINDOW_GENERATION__?: number;
       __OINK_VIEWER_PEER__?: string;
@@ -118,13 +157,81 @@ export function ViewerApp() {
     document.documentElement.dataset.view = 'viewer';
     const applyRequest = (request: ResolutionRequest, fromAttach = false) => {
       if (!current?.workspace || !current.display || current.id !== request.session_id
-        || current.state === 'closed' || current.state === 'failed' || request.generation !== generation
-        || (fromAttach ? request.epoch !== epoch : request.epoch <= epoch)
+        || terminal(current) || current.state === 'reconnecting' || request.generation !== generation
+        || (fromAttach ? request.epoch !== controlEpoch : request.epoch <= controlEpoch)
         || !resolutionOptions().some(option => option.value === request.resolution)) return false;
-      epoch = request.epoch;
+      controlEpoch = request.epoch;
       remember(current.peer, request.resolution);
-      setChoice({ value: request.resolution, epoch });
+      setChoice({ value: request.resolution, epoch: controlEpoch });
       return true;
+    };
+    const picture = (next: NativeStatus) => {
+      const epoch = next.transport_epoch ?? 0;
+      if (current && (terminal(current) || current.state === 'reconnecting' || epoch !== transportEpoch(current))) return;
+      if (status && (status.transport_epoch ?? 0) > epoch) return;
+      status = newerNativeStatus((status?.transport_epoch ?? 0) === epoch ? status : null, next);
+      if (current) setNativeStatus(status);
+    };
+    const attach = async (expected?: number) => {
+      // A resumed transport reuses this window's live choice, even when the
+      // WebView could not save it. Never reveal or focus the HWND again.
+      const initial = state.current.choice?.value ?? (peer ? savedResolution(peer) : undefined);
+      const attached = await (expected ? viewer.attach(initial, expected) : viewer.attach(initial)).catch(() => {
+        if (stopped || closing.current || (expected && (expected !== transportEpoch(current) || terminal(current)))) return;
+        setError(tr('无法打开共享窗口'));
+        if (expected) void viewer.stop(false, expected).catch(() => {});
+      });
+      if (!attached || stopped || closing.current) return;
+      if (expected && (expected !== transportEpoch(current) || terminal(current) || !current
+        || expected !== transportEpoch(attached.session) || current.id !== attached.session.id
+        || current.peer !== attached.session.peer || current.direction !== attached.session.direction)) return;
+      setLanguage(attached.language);
+      const snapshot = attached.session;
+      if (!current) {
+        current = pendingSession ? retainOffer(snapshot, pendingSession) : snapshot;
+        pendingSession = null;
+      }
+      setSession(current);
+      if (terminal(current)) return;
+      const epoch = transportEpoch(current);
+      if (epoch !== transportEpoch(snapshot) || (snapshot.state === 'reconnecting' && current.state !== 'reconnecting')) {
+        if (current.state === 'connecting' && current.offer_sdp) void attach(epoch);
+        return;
+      }
+      if (current.state !== 'reconnecting') {
+        mediaEpoch.current = epoch;
+        if (attached.native) picture(attached.native);
+        setReceiver(attached.native ? 'native' : 'page');
+      }
+      const requested = attached.resolution_request;
+      controlEpoch = attached.control_epoch ?? 0;
+      if (pending.request && applyRequest(pending.request)) return;
+      if (requested && applyRequest(requested, true)) return;
+      const saved = current.display ? (current.peer === peer ? initial : savedResolution(current.peer)) : undefined;
+      const fallback = current.workspace?.enhanced ? current.workspace.resolution : 'fixed_1200p';
+      const selected = controlEpoch;
+      setChoice(previous => ({ value: previous?.value ?? saved ?? fallback, epoch: selected }));
+    };
+    const changed = (next: WindowSession) => {
+      if (closing.current) return;
+      if (!current) {
+        pendingSession = retainOffer(pendingSession, next);
+        return;
+      }
+      const previous = current;
+      current = retainOffer(previous, next);
+      if (current === previous) return;
+      const replaced = transportEpoch(current) !== transportEpoch(previous);
+      if (terminal(current) || replaced) {
+        retire();
+        status = null;
+        pending.request = undefined;
+        if (!terminal(current)) setError(null);
+      }
+      setSession(current);
+      if (current.state === 'connecting' && current.offer_sdp && (replaced || previous.state === 'reconnecting')) {
+        void attach(transportEpoch(current));
+      }
     };
     void (async () => {
       const webview = getCurrentWebviewWindow();
@@ -134,50 +241,29 @@ export function ViewerApp() {
         else listeners.push(off);
       };
       await Promise.all([
-        listen<WindowSession>('viewer-session', next => {
-          if (!current) {
-            pendingSession = retainInitialOffer(pendingSession, next);
-            return;
-          }
-          current = retainInitialOffer(current, next);
-          setSession(current);
-        }),
-        listen<NativeStatus>('viewer-native', next => setNativeStatus(previous => newerNativeStatus(previous, next))),
+        listen<WindowSession>('viewer-session', changed),
+        listen<NativeStatus>('viewer-native', picture),
         listen<[number, number]>('viewer-rate', ([revision, fps]) => {
           if (current?.geometry.revision === revision) setRate({ revision, fps });
         }),
         listen<boolean>('viewer-toolbar', setControls),
         listen<ResolutionRequest>('viewer-resolution', request => {
-          if (current) applyRequest(request);
+          if (current && mediaEpoch.current !== null) applyRequest(request);
           else if (request.generation === generation && (!pending.request || request.epoch > pending.request.epoch)) {
             pending.request = request;
           }
         }),
       ]);
-      if (stopped) return;
-      // Native playback can answer the offer before attach resolves. Hand it
-      // this viewer's stored choice now, never a temporary 1200p selection.
-      const initialResolution = peer ? savedResolution(peer) : undefined;
-      const attached = await viewer.attach(initialResolution);
-      if (stopped) return;
-      setLanguage(attached.language);
-      const snapshot = attached.native;
-      if (snapshot) setNativeStatus(previous => newerNativeStatus(previous, snapshot));
-      setReceiver(snapshot ? 'native' : 'page');
-      current = pendingSession ? retainInitialOffer(attached.session, pendingSession) : attached.session;
-      setSession(current);
-      // Don't publish a transient default or write an echoed workspace back
-      // to storage. A command may have arrived before attach or overtaken it.
-      const initial = attached.resolution_request;
-      epoch = attached.control_epoch ?? 0;
-      if (pending.request && applyRequest(pending.request)) return;
-      if (initial && applyRequest(initial, true)) return;
-      const saved = current.display ? (current.peer === peer ? initialResolution : savedResolution(current.peer)) : undefined;
-      const fallback = current.workspace?.enhanced ? current.workspace.resolution : 'fixed_1200p';
-      setChoice({ value: saved ?? fallback, epoch });
+      if (!stopped && !closing.current) await attach();
     })().catch(() => { if (!stopped) setError(tr('无法打开共享窗口')); });
-    return () => { stopped = true; stopReveal(); listeners.forEach(off => off()); };
-  }, [setControls]);
+    return () => {
+      stopped = true;
+      mediaEpoch.current = null;
+      page.current?.abort();
+      stopReveal();
+      listeners.forEach(off => off());
+    };
+  }, [setControls, retire]);
 
   const switchToWindows = useCallback(() => {
     setSwitchFailed(false);
@@ -196,7 +282,7 @@ export function ViewerApp() {
 
   useEffect(() => {
     const element = video.current;
-    if (receiver !== 'page' || !element || !session?.id || ended) return;
+    if (receiver !== 'page' || !element || !session?.id || ended || waiting) return;
     if (typeof element.requestVideoFrameCallback !== 'function') {
       setInputCompatible(false);
       return;
@@ -208,7 +294,7 @@ export function ViewerApp() {
     const sampler = presentedSampler();
     const report = setInterval(() => {
       const { session: current, presentedRevision: revision, choice } = state.current;
-      if (!current || !choice || document.hidden || current.workspace?.visible === false
+      if (mediaEpoch.current !== epoch || !current || !choice || document.hidden || current.workspace?.visible === false
         || current.geometry.revision !== session.geometry.revision
         || (enhanced && (current.state !== 'ready' || revision !== current.geometry.revision))) return;
       const rate = sampler.flush(performance.now());
@@ -218,7 +304,7 @@ export function ViewerApp() {
         .catch(() => { /* A closing viewer drops its last window. */ });
     }, enhanced ? PLAYBACK_WINDOW_MS : PRESENTED_WINDOW_MS);
     const presented = (now: number, metadata: VideoFrameCallbackMetadata) => {
-      if (stopped) return;
+      if (stopped || mediaEpoch.current !== epoch) return;
       const current = state.current.session;
       const frame = metadata;
       const revision = current && frameMatchesGeometry(current.geometry, frame) ? current.geometry.revision : 0;
@@ -236,58 +322,47 @@ export function ViewerApp() {
     callback = element.requestVideoFrameCallback(presented);
     return () => { stopped = true; clearInterval(report); element.cancelVideoFrameCallback(callback); };
   }, [receiver, session?.id, session?.geometry.revision, session?.workspace?.enhanced,
-    session?.workspace?.visible, choice?.epoch, hidden, ended]);
+    session?.workspace?.visible, choice?.epoch, hidden, ended, epoch, waiting]);
   useEffect(() => {
     if (!session) return;
     setPresentedRevision(lastFrame.current && frameMatchesGeometry(session.geometry, lastFrame.current)
       ? session.geometry.revision : 0);
   }, [session?.geometry.revision, session?.geometry.rtp_timestamp, session?.geometry.width, session?.geometry.height]);
   useEffect(() => {
-    setError(null);
-    setPlaying(false);
-  }, [session?.id]);
+    // Native RTC failures are already routed from the receiver to the agent.
+    if (native && nativeStatus?.error && !waiting && !ended) failed(epoch);
+  }, [native, nativeStatus?.error, waiting, ended, epoch, failed]);
   useEffect(() => {
-    // The native picture ended (decoder, device or connection): so does the session.
-    if (!native || !nativeStatus?.error || ended) return;
-    setError(tr('窗口连接已中断'));
-    void viewer.stop(false).catch(() => {});
-  }, [native, nativeStatus?.error, ended]);
-  useEffect(() => {
-    // A minimized viewer may intentionally receive no video at all. Count
-    // only a continuous visible wait for the first picture, never a pause.
-    if (!receiver || hidden || session?.workspace?.visible === false || ended || error || (native ? showing : started)) return;
-    const deadline = setTimeout(() => {
-      setError(tr('窗口连接已中断'));
-      void viewer.stop(false).catch(() => {});
-    }, 30_000);
+    // Count only a continuous visible wait for this receiver's first picture.
+    if (!receiver || waiting || hidden || session?.workspace?.visible === false || ended || error || (native ? showing : started)) return;
+    const deadline = setTimeout(() => failed(epoch), 30_000);
     return () => clearTimeout(deadline);
-  }, [receiver, hidden, session?.workspace?.visible, ended, error, native, showing, started]);
+  }, [receiver, hidden, session?.workspace?.visible, ended, error, native, showing, started, waiting, epoch, failed]);
   useEffect(() => {
-    // Not before the window says who receives: a native picture has answered the offer already.
-    if (receiver !== 'page' || !session?.offer_sdp || ended || error) return;
+    if (receiver !== 'page' || !session?.offer_sdp || ended || error || waiting || mediaEpoch.current !== epoch) return;
     const controller = new AbortController();
-    const failed = () => {
-      if (controller.signal.aborted) return;
-      setPlaying(false);
-      setError(tr('窗口连接已中断'));
-      void viewer.stop(false).catch(() => {});
-      controller.abort();
-    };
-    setError(null);
-    setPlaying(false);
+    page.current = controller;
     const element = video.current;
+    const fatal = () => { if (!controller.signal.aborted) failed(epoch); };
+    const disconnected = () => {
+      if (controller.signal.aborted) return;
+      if (!epoch) return fatal();
+      controller.abort();
+      setPlaying(false);
+      setInterrupted(true);
+      void viewer.interrupted(epoch).catch(() => failed(epoch));
+    };
     void receiveWindow(session.offer_sdp, controller.signal, stream => {
       if (!element || controller.signal.aborted) return;
       element.srcObject = stream;
-      void element.play().catch(failed);
-    }, failed, sdp => viewer.answer(sdp)).catch(error => {
-      if (!(error instanceof DOMException && error.name === 'AbortError')) failed();
-    });
+      void element.play().catch(fatal);
+    }, disconnected, sdp => epoch ? viewer.answer(sdp, epoch) : viewer.answer(sdp)).catch(fatal);
     return () => {
       controller.abort();
+      if (page.current === controller) page.current = null;
       if (element) element.srcObject = null;
     };
-  }, [receiver, session?.id, session?.offer_sdp, ended, error]);
+  }, [receiver, session?.id, session?.offer_sdp, ended, error, waiting, epoch, failed]);
 
   useEffect(() => {
     const observer = new ResizeObserver(publishBounds);
@@ -306,22 +381,24 @@ export function ViewerApp() {
       window.removeEventListener('resize', publishBounds);
       document.removeEventListener('visibilitychange', visibility);
     };
-  }, [publishBounds]);
+  }, [publishBounds, epoch]);
   useEffect(publishBounds, [session, showing, error, shownRevision, choice, native, fullscreen, overlay, publishBounds]);
 
   // A Mac of the first release shares one window and keeps its own size.
   const display = session?.display ?? false;
   const status = error ?? (session?.state === 'failed' ? tr('窗口连接已中断')
     : session?.state === 'closed' ? (display ? tr('扩展屏已结束') : tr('窗口共享已结束'))
+    : reconnecting ? tr('正在重新连接扩展屏…')
     : !showing ? (display ? tr('正在连接扩展屏…') : tr('正在连接共享窗口…')) : null);
   const name = session ? (display ? tr('{0} 的扩展屏', session.source_window.app_name) : session.source_window.app_name) : 'Oink-H';
   const geometry = display && session && !ended && showing && shownRevision === session.geometry.revision
     ? session.geometry : null;
   return <OinkProvider defaultTheme="dark" defaultAccent={DEFAULT_ACCENT.value} locale={language === 'zh-Hans' ? 'zh-CN' : 'en-US'}><main className="window-viewer" data-fullscreen={fullscreen}>
     <div className="window-viewer__stage" ref={stage}>
-      <video ref={video} autoPlay muted playsInline disablePictureInPicture
+      <video key={epoch} ref={video} autoPlay muted playsInline disablePictureInPicture
         aria-label={display ? name : session?.source_window.title || tr('共享窗口')}
-        onPlaying={() => { setStarted(true); setPlaying(true); }} onWaiting={() => setPlaying(false)}
+        onPlaying={() => { if (mediaEpoch.current === epoch) { setStarted(true); setPlaying(true); } }}
+        onWaiting={() => { if (mediaEpoch.current === epoch) setPlaying(false); }}
         onResize={publishBounds} onLoadedMetadata={publishBounds}
         onContextMenu={event => event.preventDefault()} />
       {status && <div className="window-viewer__status">
@@ -334,16 +411,21 @@ export function ViewerApp() {
     </div>
     <footer ref={toolbar} {...focusProps} className="window-viewer__toolbar" hidden={fullscreen && !overlay}>
       <ViewerControls name={name} title={display ? name : session?.source_window.title}
-        session={session} toolbarVisible={!hidden && (!fullscreen || overlay)}
+        session={session} reconnecting={reconnecting} toolbarVisible={!hidden && (!fullscreen || overlay)}
         geometry={geometry} fps={rate && rate.revision === geometry?.revision ? rate.fps : null}
         display={display} ended={ended} fullscreen={fullscreen} inputCompatible={inputCompatible} switchFailed={switchFailed}
         transport={choice?.value ?? 'fixed_1200p'} choose={value => {
-          if (!session || ended || !choice) return;
+          if (!session || ended || reconnecting || !choice) return;
           remember(session.peer, value);
           setChoice(current => current && { ...current, value });
         }}
         switchDesktop={switchToWindows} toggleFullscreen={() => changeFullscreen(!fullscreen)}
-        stop={() => { void viewer.stop().catch(() => { void shell.close(); }); }} />
+        stop={() => {
+          if (closing.current) return;
+          closing.current = true;
+          retire();
+          void viewer.stop().catch(() => { void shell.close(); });
+        }} />
     </footer>
   </main></OinkProvider>;
 }
@@ -414,6 +496,7 @@ interface ControlProps {
   fps: number | null;
   display: boolean;
   ended: boolean;
+  reconnecting: boolean;
   fullscreen: boolean;
   inputCompatible: boolean;
   switchFailed: boolean;
@@ -425,7 +508,7 @@ interface ControlProps {
 }
 
 function ViewerControls({ session, toolbarVisible, preview, name, title, geometry, fps, display, ended, fullscreen, inputCompatible,
-  switchFailed, transport, choose, switchDesktop, toggleFullscreen, stop }: ControlProps) {
+  switchFailed, transport, choose, switchDesktop, toggleFullscreen, stop, reconnecting }: ControlProps) {
   const stopLabel = ended ? tr('关闭') : display ? tr('停止扩展屏') : tr('停止共享窗口');
   const fullLabel = fullscreen ? tr('退出全屏') : tr('全屏');
   const pointerSelection = useRef(false);
@@ -437,11 +520,11 @@ function ViewerControls({ session, toolbarVisible, preview, name, title, geometr
         <span>{geometry.width} × {geometry.height}</span>{fps !== null && <span>{fps} fps</span>}
       </span>}
     </span>
-    {!inputCompatible && <span role="status">{tr('请更新系统浏览器组件以启用窗口控制')}</span>}
+    {!inputCompatible && !reconnecting && <span role="status">{tr('请更新系统浏览器组件以启用窗口控制')}</span>}
     {switchFailed && <span role="alert">{tr('操作失败')}</span>}
-    {toolbarVisible && session && <DisplayMonitor session={session} viewer preview={preview} />}
+    {toolbarVisible && session && !reconnecting && <DisplayMonitor session={session} viewer preview={preview} />}
     <span className="window-viewer__actions">
-      {display && <select aria-label={tr('传输分辨率')} disabled={ended} value={transport}
+      {display && <select aria-label={tr('传输分辨率')} disabled={ended || reconnecting} value={transport}
         title={options.find(option => option.value === transport)?.label}
         onPointerDown={() => { pointerSelection.current = true; }}
         onKeyDown={() => { pointerSelection.current = false; }}
@@ -479,7 +562,8 @@ export function ViewerPreview() {
   const [fullscreen, setFullscreen] = useState(false);
   const [windows, setWindows] = useState(false);
   const [ended, setEnded] = useState(false);
-  const { toolbar, overlay, focusProps } = useToolbar(fullscreen, false, ended, setFullscreen);
+  const reconnecting = !ended && new URLSearchParams(location.search).get('state') === 'reconnecting';
+  const { toolbar, overlay, focusProps } = useToolbar(fullscreen, false, ended || reconnecting, setFullscreen);
   useEffect(() => { document.documentElement.dataset.view = 'viewer'; }, []);
   const name = tr('{0} 的扩展屏', 'MacBook Pro');
   const { width, height } = transport === 'follow'
@@ -487,19 +571,22 @@ export function ViewerPreview() {
   const rect = { x: 0, y: 0, width, height };
   const session: WindowSession = {
     id: 'viewer-preview', peer: 'preview-mac', direction: 'viewer', display: true,
-    state: ended ? 'closed' : 'ready', error: null, offer_sdp: null,
+    state: ended ? 'closed' : reconnecting ? 'reconnecting' : 'ready', error: null, offer_sdp: null,
     source_window: { id: 1, pid: 1, app_name: 'MacBook Pro', title: name, rect },
     geometry: { revision: 1, width, height, rect, rtp_timestamp: 1 },
-    workspace: { enhanced: true, visible: !windows, resolution: transport, docked_to: null },
+    workspace: { enhanced: true, transport_epoch: reconnecting ? 2 : 1, visible: !windows, resolution: transport, docked_to: null },
   };
   return <OinkProvider defaultTheme="dark" defaultAccent={DEFAULT_ACCENT.value} locale={language === 'zh-Hans' ? 'zh-CN' : 'en-US'}>
     <main className="window-viewer" data-fullscreen={fullscreen}>
       <div className="window-viewer__stage">
         {windows && <div className="window-viewer__status"><Button onClick={() => setWindows(false)}>{tr('返回扩展屏')}</Button></div>}
         {ended && <div className="window-viewer__status">{tr('扩展屏已结束')}</div>}
+        {reconnecting && !windows && <div className="window-viewer__status">
+          <strong>Oink-H</strong><div role="status"><p>{tr('正在重新连接扩展屏…')}</p></div>
+        </div>}
       </div>
       <footer ref={toolbar} {...focusProps} className="window-viewer__toolbar" hidden={windows || (fullscreen && !overlay)}>
-        <ViewerControls name={name} title={name} geometry={ended ? null : session.geometry}
+        <ViewerControls name={name} title={name} geometry={ended || reconnecting ? null : session.geometry} reconnecting={reconnecting}
           session={session} toolbarVisible={!windows && (!fullscreen || overlay)} preview
           fps={transport === 'follow' || transport === 'fixed_1800p' ? 59 : 30}
           display ended={ended} fullscreen={fullscreen} inputCompatible switchFailed={false}

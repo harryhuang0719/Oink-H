@@ -190,8 +190,13 @@ struct Queued {
     // Travel with the sequenced mode so a skipped command cannot mark a later edge handoff.
     pointer_shortcut: bool,
     _pending: oink_input::timing::Pending,
+    observations: Observations,
+}
+#[derive(Default)]
+struct Observations {
     source_time: Option<oink_input::source_time::CaptureTime>,
     report: Option<crate::telemetry::Stamp>,
+    display_delivery: Option<super::input::display::Delivery>,
 }
 /// The input owner numbers all mode decisions in one pass before dispatching
 /// any sends. They are contiguous, so no per-output allocation is needed.
@@ -412,10 +417,10 @@ impl InjectHandle {
         source_time: Option<oink_input::source_time::CaptureTime>,
         report: Option<crate::telemetry::Stamp>,
     ) {
-        self.push_reported_in_epoch(self.backend.input_safety(), item, source_time, report);
+        self.push_reported_in_epoch(self.backend.input_safety(), item, source_time, report, None);
     }
     pub(crate) fn push_in_epoch(&self, safety: oink_input::session_gate::InputSafety, item: InjectItem) {
-        self.push_reported_in_epoch(safety, item, None, None);
+        self.push_reported_in_epoch(safety, item, None, None, None);
     }
     pub(crate) fn push_reported_in_epoch(
         &self,
@@ -423,6 +428,7 @@ impl InjectHandle {
         item: InjectItem,
         source_time: Option<oink_input::source_time::CaptureTime>,
         report: Option<crate::telemetry::Stamp>,
+        display_delivery: Option<super::input::display::Delivery>,
     ) {
         if let (Some(trace), InjectItem::Dnd { command, .. }) = (&self.trace, &item) {
             trace.dnd_command(command, "CommandQueued", None, None);
@@ -433,7 +439,17 @@ impl InjectHandle {
             0
         };
         trace_mode_route(&item, sequence, 2, None);
-        self.enqueue_reported(safety, item, sequence, source_time, report, false);
+        self.enqueue_reported(
+            safety,
+            item,
+            sequence,
+            Observations {
+                source_time,
+                report,
+                display_delivery,
+            },
+            false,
+        );
     }
     fn request_mode(&self, item: &InjectItem) -> u64 {
         let sequence = self.next_mode.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -472,7 +488,7 @@ impl InjectHandle {
             return;
         }
         trace_mode_route(&item, sequence, 2, None);
-        self.enqueue_reported(safety, item, sequence, None, None, pointer_shortcut);
+        self.enqueue_reported(safety, item, sequence, Observations::default(), pointer_shortcut);
     }
 
     pub(crate) fn discard_source_motion(&self) -> bool {
@@ -494,10 +510,14 @@ impl InjectHandle {
         safety: oink_input::session_gate::InputSafety,
         item: InjectItem,
         mode_sequence: u64,
-        source_time: Option<oink_input::source_time::CaptureTime>,
-        report: Option<crate::telemetry::Stamp>,
+        observations: Observations,
         pointer_shortcut: bool,
     ) {
+        let Observations {
+            source_time,
+            report,
+            display_delivery,
+        } = observations;
         self.posting.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _posting = Posting(&self.posting);
         if self.suspended.load(std::sync::atomic::Ordering::Acquire) && self.stopped() {
@@ -565,8 +585,11 @@ impl InjectHandle {
                     _pending: self.timing.pending(queued_at),
                     mode_sequence,
                     pointer_shortcut,
-                    source_time,
-                    report,
+                    observations: Observations {
+                        source_time,
+                        report,
+                        display_delivery
+                    },
                 })
                 .is_ok(),
             "input thread exceeded injection reservation"
@@ -604,7 +627,7 @@ impl InjectHandle {
             }
             Err(_) => trace_mode_route(&item, sequence, 1, Some(false)),
         }
-        self.enqueue_reported(safety, item, sequence, None, None, false);
+        self.enqueue_reported(safety, item, sequence, Observations::default(), false);
     }
     pub(crate) fn timing(&self) -> std::sync::Arc<oink_input::timing::InjectionTiming> {
         self.timing.clone()
@@ -1057,7 +1080,7 @@ pub(crate) fn start_with_trace(
                             handoff_timing::native(Stage::FirstMotionStarted, 0);
                         }
                         let source = from
-                            .zip(queued.source_time)
+                            .zip(queued.observations.source_time)
                             .map(|(origin, time)| oink_input::source_time::InjectionSource { origin, time });
                         let class = oink_input::timing::CallClass::event(&event);
                         let called = std::time::Instant::now();
@@ -1096,6 +1119,11 @@ pub(crate) fn start_with_trace(
                                 native.inject(&event)
                             }
                         });
+                        if result.is_ok()
+                            && let Some(delivery) = queued.observations.display_delivery
+                        {
+                            delivery.posted();
+                        }
                         if let Some(trace) = &input_trace {
                             trace.touchpad_injected(&event, from, &result);
                         }
@@ -1106,7 +1134,7 @@ pub(crate) fn start_with_trace(
                         }
                         let completed_at = std::time::Instant::now();
                         measured.native_end(class, completed_at.saturating_duration_since(called).as_micros() as u64);
-                        if let (Some(stamp), Some(p)) = (queued.report, crate::telemetry::producer()) {
+                        if let (Some(stamp), Some(p)) = (queued.observations.report, crate::telemetry::producer()) {
                             p.interval(
                                 stamp,
                                 oink_telemetry::Metric::InputReceiveToNativeComplete,
@@ -1194,7 +1222,9 @@ pub(crate) fn start_with_trace(
                                 "drag injection queue wait finished"
                             );
                         }
-                        if let (Some(stamp), Some(p)) = (queued.report, crate::telemetry::producer().as_ref()) {
+                        if let (Some(stamp), Some(p)) =
+                            (queued.observations.report, crate::telemetry::producer().as_ref())
+                        {
                             p.interval(stamp, oink_telemetry::Metric::DragQueueWait, started);
                         }
                         if let Some(trace) = &input_trace {
@@ -1222,7 +1252,7 @@ pub(crate) fn start_with_trace(
                             safety: queued.safety,
                             command,
                             completion,
-                            report: queued.report,
+                            report: queued.observations.report,
                         });
                     }
                     InjectItem::OwnerBegin(baseline) => {

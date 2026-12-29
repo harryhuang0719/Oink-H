@@ -12,18 +12,22 @@ export async function receiveWindow(
 ): Promise<Receiver> {
   const peer = new RTCPeerConnection({ iceServers: [] });
   let closed = false;
+  let video: MediaStreamTrack | undefined;
   const close = () => {
     if (closed) return;
     closed = true;
     signal.removeEventListener('abort', close);
     peer.ontrack = null;
     peer.onconnectionstatechange = null;
+    video?.stop();
     peer.close();
   };
   if (signal.aborted) { close(); throw new DOMException('Cancelled', 'AbortError'); }
   signal.addEventListener('abort', close, { once: true });
   peer.ontrack = event => {
     if (closed || event.track.kind !== 'video') return;
+    if (video && video !== event.track) video.stop();
+    video = event.track;
     onStream(event.streams[0] ?? new MediaStream([event.track]));
   };
   peer.onconnectionstatechange = () => {
@@ -34,14 +38,17 @@ export async function receiveWindow(
   };
   try {
     await peer.setRemoteDescription({ type: 'offer', sdp: offer });
-    if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
-    await peer.setLocalDescription(await peer.createAnswer());
+    if (closed) throw new DOMException('Cancelled', 'AbortError');
+    const local = await peer.createAnswer();
+    if (closed) throw new DOMException('Cancelled', 'AbortError');
+    await peer.setLocalDescription(local);
+    if (closed) throw new DOMException('Cancelled', 'AbortError');
     await completeIce(peer, signal);
-    if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+    if (closed) throw new DOMException('Cancelled', 'AbortError');
     const sdp = peer.localDescription?.sdp;
     if (!sdp || new TextEncoder().encode(sdp).byteLength > 8192) throw new Error('answer_too_large');
     await answer(sdp);
-    if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+    if (closed) throw new DOMException('Cancelled', 'AbortError');
     return { close };
   } catch (error) {
     close();

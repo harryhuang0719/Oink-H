@@ -41,6 +41,20 @@ it('aborting while ICE is pending cancels signaling and releases the peer', asyn
   expect(Peer.last.close).toHaveBeenCalledOnce();
 });
 
+it('stops a retired video track and ignores a queued track callback after abort', async () => {
+  vi.stubGlobal('RTCPeerConnection', Peer);
+  const controller = new AbortController(), stream = vi.fn(), stop = vi.fn();
+  const receiving = receiveWindow('offer', controller.signal, stream, vi.fn(), async () => {});
+  await ready(); Peer.last.complete(); await receiving;
+  const deliver = Peer.last.ontrack!;
+  const event = { track: { kind: 'video', stop }, streams: [{}] } as unknown as RTCTrackEvent;
+  deliver(event);
+  controller.abort();
+  deliver(event);
+  expect(stop).toHaveBeenCalledOnce();
+  expect(stream).toHaveBeenCalledOnce();
+});
+
 it('a failed connection releases the peer and reports a single failure', async () => {
   vi.stubGlobal('RTCPeerConnection', Peer);
   const failure = vi.fn(), controller = new AbortController();

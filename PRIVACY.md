@@ -12,6 +12,8 @@ Pairing alone does not let a PC start a display. You can grant that device conti
 
 With 0.9, a visible session can exchange bounded performance readings (frame rates, encoding and presentation timing, video bitrate and pressure) over its paired connection. These readings do not carry window IDs, titles, paths or keystrokes. The performance panel only reads the current session. The Mac stores the last confirmed display mode locally per pairing.
 
+With 0.9.1 on both ends, timing samples also correlate input sequence numbers, monotonic timestamps and video frame identifiers with the native Windows presentation. These short-lived measurements do not contain key values, pointer coordinates or images. A brief transport loss suspends media and input while reserving the original desktop for up to eight seconds. Only the same still-running paired apps can agree to resume over a direct connection. Stop or pause sharing to end the session instead.
+
 Only the person at the Mac can move a foreground window with the local button, menu or shortcut. For Mac-initiated sessions, Oink-H keeps a small local history of window numbers, process identities and positions, not titles or documents. A later local start to the same paired device may move eligible open windows back onto the shared display automatically. To prevent this, move those windows back to the Mac before stopping. A Windows-initiated request does not read or replace that history.
 
 ## Original Oink reporting and services notice

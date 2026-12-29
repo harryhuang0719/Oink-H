@@ -426,6 +426,7 @@ pub fn run() {
                 api_call,
                 crate::viewer::viewer_attach,
                 crate::viewer::viewer_answer,
+                crate::viewer::viewer_interrupted,
                 crate::viewer::viewer_bounds,
                 crate::viewer::viewer_stop,
                 crate::viewer::viewer_fullscreen,

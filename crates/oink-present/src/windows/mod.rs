@@ -6,7 +6,7 @@ mod decoder;
 mod surface;
 mod window;
 
-use crate::{CursorOverlay, Event, EventCallback, Frame, Rect, Stats};
+use crate::{CursorOverlay, Event, EventCallback, Frame, Presentation, Rect, Stats};
 use anyhow::{Context, Result, anyhow, bail};
 use decoder::{Decoder, Picture};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
@@ -60,7 +60,7 @@ pub(crate) struct Presenter {
 }
 
 impl Presenter {
-    pub fn start(window: PictureWindow, on_event: EventCallback) -> Result<Self> {
+    pub fn start(window: PictureWindow, on_event: EventCallback, clock: Option<fn() -> u32>) -> Result<Self> {
         // SAFETY: reading the calling thread's identifier has no preconditions.
         if window.thread() == Some(unsafe { GetCurrentThreadId() }) {
             bail!("the presentation pipeline must not start on the picture window's own thread");
@@ -76,7 +76,7 @@ impl Presenter {
             .spawn({
                 let window = Arc::clone(&window);
                 let stats = Arc::clone(&stats);
-                move || run(&window, &receiver, &on_event, &stats, &ready)
+                move || run(&window, &receiver, &on_event, &stats, &ready, clock)
             })
             .context("the presentation thread could not start")?;
         match started.recv_timeout(START_TIMEOUT) {
@@ -154,6 +154,7 @@ struct Pipeline<'a> {
     window: &'a PictureWindow,
     on_event: &'a EventCallback,
     stats: &'a Mutex<Stats>,
+    clock: Option<fn() -> u32>,
     // Declared before the device so they are released first.
     last: Option<Shown>,
     decoder: Option<(Decoder<Meta>, (u32, u32))>,
@@ -171,6 +172,7 @@ fn run(
     on_event: &EventCallback,
     stats: &Mutex<Stats>,
     ready: &mpsc::SyncSender<Result<()>>,
+    clock: Option<fn() -> u32>,
 ) {
     // SAFETY: this thread initializes COM and Media Foundation for itself and
     // balances both below, after every object created here is released.
@@ -188,7 +190,7 @@ fn run(
     }
     // SAFETY: adjusting this thread's own priority.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-    match Pipeline::new(window, on_event, stats) {
+    match Pipeline::new(window, on_event, stats, clock) {
         Ok(mut pipeline) => {
             let _ = ready.send(Ok(()));
             if let Err(error) = pipeline.serve(commands)
@@ -212,7 +214,12 @@ fn run(
 }
 
 impl<'a> Pipeline<'a> {
-    fn new(window: &'a PictureWindow, on_event: &'a EventCallback, stats: &'a Mutex<Stats>) -> Result<Self> {
+    fn new(
+        window: &'a PictureWindow,
+        on_event: &'a EventCallback,
+        stats: &'a Mutex<Stats>,
+        clock: Option<fn() -> u32>,
+    ) -> Result<Self> {
         let gpu = Gpu::new()?;
         // Fail now, while the stream can still be shown another way.
         drop(Decoder::<Meta>::new(&gpu.manager, None)?);
@@ -222,6 +229,7 @@ impl<'a> Pipeline<'a> {
             window,
             on_event,
             stats,
+            clock,
             last: None,
             decoder: None,
             output,
@@ -360,9 +368,11 @@ impl<'a> Pipeline<'a> {
         let window = self.window.client_size().ok_or(WindowGone)?;
         let decoded = Instant::now();
         // A collapsed window is drawn into once it has a size again.
+        let mut stamp = None;
         let drawn = drawable(window);
         if drawn {
-            self.output.present(
+            let clock = self.clock.filter(|_| self.window.visible());
+            let swapped = self.output.present(
                 &self.gpu,
                 &picture.texture,
                 picture.slice,
@@ -370,14 +380,26 @@ impl<'a> Pipeline<'a> {
                 window,
                 self.window.refresh_hz(),
             )?;
-            let presented = Instant::now();
-            let mut stats = lock(self.stats);
-            stats.record_picture(picture.meta.size, window);
-            stats.receive.add(picture.meta.first_packet, picture.meta.completed);
-            stats.queue.add(picture.meta.completed, picture.meta.decode_started);
-            stats.present.add(decoded, presented);
-            stats.total.add(picture.meta.first_packet, presented);
-            drop(stats);
+            if swapped {
+                // Timestamp on return, before contention on statistics or event
+                // delivery. follow_window only repaints and never enters here.
+                let presented = Instant::now();
+                if let Some(clock) = clock {
+                    let at_us = clock();
+                    if self.window.visible() {
+                        stamp = Some(Presentation {
+                            instant: presented,
+                            at_us,
+                        });
+                    }
+                }
+                let mut stats = lock(self.stats);
+                stats.record_picture(picture.meta.size, window);
+                stats.receive.add(picture.meta.first_packet, picture.meta.completed);
+                stats.queue.add(picture.meta.completed, picture.meta.decode_started);
+                stats.present.add(decoded, presented);
+                stats.total.add(picture.meta.first_packet, presented);
+            }
             if self
                 .last
                 .as_ref()
@@ -390,6 +412,7 @@ impl<'a> Pipeline<'a> {
             width: picture.meta.size.0,
             height: picture.meta.size.1,
             rtp_timestamp: picture.meta.rtp_timestamp,
+            stamp,
         });
         self.last = Some(Shown {
             picture,

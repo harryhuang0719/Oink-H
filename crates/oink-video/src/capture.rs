@@ -19,6 +19,9 @@ pub struct EncodedFrame {
     pub data: Vec<u8>,
     pub duration: Duration,
     pub timestamp: Instant,
+    /// Fresh WindowServer display time in raw uptime microseconds modulo 2³²,
+    /// independent of the media clock. Retained and untimed pictures have none.
+    pub captured_us: Option<u32>,
     pub geometry: WindowGeometry,
 }
 
@@ -124,7 +127,7 @@ mod platform {
     }
 
     type NativeFrameCallback =
-        unsafe extern "C" fn(*mut c_void, *const u8, usize, u32, *const u8, usize, u64, u64, NativeGeometry, u32);
+        unsafe extern "C" fn(*mut c_void, *const u8, usize, u32, *const u8, usize, u64, u64, u64, NativeGeometry, u32);
     type NativeErrorCallback = unsafe extern "C" fn(*mut c_void, *const c_char);
 
     #[repr(C)]
@@ -173,6 +176,7 @@ mod platform {
         fn oink_video_start_display(
             display: u32,
             geometry: NativeGeometry,
+            initial_fps: u32,
             context: *mut c_void,
             frame: NativeFrameCallback,
             error_callback: NativeErrorCallback,
@@ -670,13 +674,19 @@ mod platform {
     }
 
     /// Captures and encodes one whole display at `geometry.width × geometry.height`.
+    /// `initial_fps` is the viewer's target limited to the verified panel rate.
     pub fn start_display(
         display: u32,
         geometry: WindowGeometry,
+        initial_fps: u32,
         on_frame: FrameCallback,
         on_error: ErrorCallback,
     ) -> Result<CaptureSession> {
-        if display == 0 || !geometry.valid() || !geometry.width.is_multiple_of(2) || !geometry.height.is_multiple_of(2)
+        if display == 0
+            || !geometry.valid()
+            || !geometry.width.is_multiple_of(2)
+            || !geometry.height.is_multiple_of(2)
+            || !(30..=240).contains(&initial_fps)
         {
             bail!("invalid display capture request");
         }
@@ -693,6 +703,7 @@ mod platform {
             oink_video_start_display(
                 display,
                 native_geometry(geometry),
+                initial_fps,
                 (&mut *context as *mut CallbackContext).cast(),
                 frame_callback,
                 error_callback,
@@ -727,6 +738,7 @@ mod platform {
         parameter_length: usize,
         pts_us: u64,
         duration_us: u64,
+        captured_us: u64,
         native: NativeGeometry,
         target_fps: u32,
     ) {
@@ -807,6 +819,8 @@ mod platform {
                 data,
                 duration: Duration::from_micros(duration_us),
                 timestamp,
+                // Test the full-width sentinel before wrapping: Some(0) is valid.
+                captured_us: (captured_us != 0).then_some(captured_us as u32),
                 geometry,
             });
         }));
@@ -839,7 +853,7 @@ mod platform {
             height: 1800,
         };
         let data = [0, 0, 0, 2, 0x65, 0x88];
-        let mut deliver = |geometry, pts, duration| {
+        let mut deliver = |geometry, pts, duration, captured| {
             // SAFETY: The callback is synchronous; its context and AVCC data
             // are live throughout and no parameter buffer is supplied.
             unsafe {
@@ -852,17 +866,19 @@ mod platform {
                     0,
                     pts,
                     duration,
+                    captured,
                     native_geometry(geometry),
                     60,
                 );
             }
         };
-        deliver(geometry, 100_000, 16_666);
+        deliver(geometry, 100_000, 16_666, 89_000);
         let first = output.try_recv().unwrap();
         assert_eq!(first.geometry, geometry);
         assert_eq!(first.duration, Duration::from_micros(16_666));
+        assert_eq!(first.captured_us, Some(89_000));
         assert_eq!(first.data, [0, 0, 0, 1, 0x65, 0x88]);
-        deliver(geometry, 99_999, 16_666);
+        deliver(geometry, 99_999, 16_666, 88_999);
         assert!(output.try_recv().is_err());
         assert!(faults.try_recv().is_err());
         deliver(
@@ -872,10 +888,15 @@ mod platform {
             },
             116_666,
             16_666,
+            0,
         );
-        deliver(geometry, 133_332, 0);
+        deliver(geometry, 133_332, 0, 120_000);
         assert_eq!(faults.try_iter().count(), 2);
         assert!(output.try_recv().is_err());
+        deliver(geometry, 350_000, 250_000, 0);
+        assert_eq!(output.try_recv().unwrap().captured_us, None);
+        deliver(geometry, (1 << 32) + 16_666, 16_666, 1 << 32);
+        assert_eq!(output.try_recv().unwrap().captured_us, Some(0));
     }
 }
 
@@ -978,7 +999,13 @@ mod unavailable {
     pub fn restore_window(_: &WindowInfo, _: WindowRect) -> bool {
         false
     }
-    pub fn start_display(_: u32, _: WindowGeometry, _: FrameCallback, _: ErrorCallback) -> Result<CaptureSession> {
+    pub fn start_display(
+        _: u32,
+        _: WindowGeometry,
+        _: u32,
+        _: FrameCallback,
+        _: ErrorCallback,
+    ) -> Result<CaptureSession> {
         bail!("display capture is available on macOS only")
     }
 }
@@ -1010,7 +1037,8 @@ mod tests {
             fn oink_vdisplay_source_hz(fps: u32) -> u32;
         }
         for (fps, clock) in [
-            (30, 30),
+            (30, 60),
+            (59, 60),
             (60, 60),
             (75, 121),
             (90, 121),
@@ -1022,6 +1050,93 @@ mod tests {
             assert_eq!(unsafe { oink_vdisplay_source_hz(fps) }, clock);
         }
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn capture_clock_survives_cold_resize_idle_and_cursor_updates() {
+        #[repr(C)]
+        #[derive(Debug, PartialEq, Eq)]
+        struct Plan {
+            target: u32,
+            capture: u32,
+            update_stream: bool,
+        }
+        unsafe extern "C" {
+            fn oink_video_capture_plan(w: u32, h: u32, fps: u32, applied: u32, format: bool) -> Plan;
+        }
+        // SAFETY: This plans the actual SCK and encoder transitions without a display.
+        let plan = |w, h, fps, applied, format| unsafe { oink_video_capture_plan(w, h, fps, applied, format) };
+        let cold = plan(1920, 1200, 30, 0, false);
+        assert_eq!((cold.target, cold.capture), (30, 60));
+        let resized = plan(2880, 1800, 30, cold.capture, true);
+        assert_eq!((resized.target, resized.capture, resized.update_stream), (30, 60, true));
+        let motion = plan(2880, 1800, 60, resized.capture, false);
+        assert_eq!((motion.target, motion.capture, motion.update_stream), (60, 60, false));
+        let warm = plan(2880, 1800, 60, 0, false);
+        assert_eq!((warm.target, warm.capture), (60, 60));
+        // An encoder that can already run at 60 must not hide a stale SCK clock.
+        assert!(plan(2880, 1800, 60, 30, false).update_stream);
+        let faster = plan(1920, 1200, 120, motion.capture, false);
+        assert_eq!((faster.target, faster.capture, faster.update_stream), (120, 120, true));
+        let idle = plan(1920, 1200, 30, faster.capture, false);
+        assert_eq!((idle.target, idle.capture, idle.update_stream), (30, 120, false));
+        let cursor = plan(1920, 1200, 30, idle.capture, true);
+        assert_eq!((cursor.target, cursor.capture, cursor.update_stream), (30, 120, true));
+        assert_eq!(plan(1920, 1200, 120, cursor.capture, false).target, 120);
+        let capped = plan(3840, 2160, 120, cursor.capture, true);
+        assert_eq!((capped.target, capped.capture), (64, 120));
+        for invalid in [0, 29, 241] {
+            let rejected = plan(2880, 1800, invalid, warm.capture, false);
+            assert_eq!((rejected.target, rejected.update_stream), (0, false));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_new_visible_screen_pictures_carry_a_capture_time() {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Picture {
+            newest: u64,
+            eligible_since: u64,
+            pending: u64,
+            fresh: bool,
+        }
+        unsafe extern "C" {
+            fn oink_video_picture_reset(clock: &mut Picture, since: u64);
+            fn oink_video_picture_arrived(clock: &mut Picture, display_time: u64) -> bool;
+            fn oink_video_picture_submitted(clock: &mut Picture, numer: u32, denom: u32) -> u64;
+        }
+        let mut picture = Picture::default();
+        // SAFETY: Native calls only mutate this repr(C) state during the call.
+        // The 125/3 timebase corresponds to 24 ticks per microsecond.
+        unsafe {
+            assert!(oink_video_picture_arrived(&mut picture, 24_000));
+            assert!(!oink_video_picture_arrived(&mut picture, 24_000));
+            assert!(!oink_video_picture_arrived(&mut picture, 23_999));
+            assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 1000);
+            assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 0);
+            assert!(oink_video_picture_arrived(&mut picture, 48_000));
+            assert!(oink_video_picture_arrived(&mut picture, 0));
+            assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 0);
+            assert!(!oink_video_picture_arrived(&mut picture, 48_000));
+
+            oink_video_picture_reset(&mut picture, u64::MAX);
+            assert!(oink_video_picture_arrived(&mut picture, 72_000));
+            oink_video_picture_reset(&mut picture, 96_000);
+            // Retained IDR on restore, then a queued pre-restore SCK sample.
+            assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 0);
+            assert!(oink_video_picture_arrived(&mut picture, 90_000));
+            assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 0);
+            assert!(oink_video_picture_arrived(&mut picture, 96_000));
+            assert!(oink_video_picture_arrived(&mut picture, 120_000));
+            assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 5000);
+            assert!(oink_video_picture_arrived(&mut picture, 144_000));
+            assert_eq!(oink_video_picture_submitted(&mut picture, 125, 0), 0);
+            assert!(oink_video_picture_arrived(&mut picture, 24 << 32));
+            assert_eq!(oink_video_picture_submitted(&mut picture, 125, 3), 1 << 32);
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn refresh_verification_accepts_fractional_rates_but_never_guesses_high_refresh() {

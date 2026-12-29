@@ -33,15 +33,16 @@ export const windowShare = {
 const generation = () => (window as Window & { __OINK_WINDOW_GENERATION__?: number }).__OINK_WINDOW_GENERATION__ ?? 0;
 export const viewer = {
   /** `native` is set when the window shows the stream itself and has already answered the offer. */
-  attach: (initialResolution?: ViewerTransport) => transport.shell<{
+  attach: (initialResolution?: ViewerTransport, transportEpoch?: number) => transport.shell<{
     session: WindowSession; language: string; native?: NativeStatus | null;
     control_epoch?: number;
     resolution_request?: ResolutionRequest | null;
   }>(
-    'viewer_attach', { generation: generation(), initialResolution }),
-  answer: (sdp: string) => transport.shell<void>('viewer_answer', { generation: generation(), sdp }),
+    'viewer_attach', { generation: generation(), initialResolution, transportEpoch }),
+  answer: (sdp: string, transportEpoch?: number) => transport.shell<void>('viewer_answer', { generation: generation(), sdp, transportEpoch }),
+  interrupted: (transportEpoch: number) => transport.shell<void>('viewer_interrupted', { generation: generation(), transportEpoch }),
   bounds: (bounds: ViewerBounds) => transport.shell<void>('viewer_bounds', { generation: generation(), bounds }),
-  stop: (closeWindow = true) => transport.shell<void>('viewer_stop', { generation: generation(), closeWindow }),
+  stop: (closeWindow = true, transportEpoch?: number) => transport.shell<void>('viewer_stop', { generation: generation(), closeWindow, transportEpoch }),
   minimize: () => transport.shell<void>('viewer_minimize', { generation: generation() }),
   restore: (sessionId: string) => transport.shell<void>('viewer_restore', { sessionId }),
   fullscreen: (fullscreen: boolean) => transport.shell<void>('viewer_fullscreen', { generation: generation(), fullscreen }),

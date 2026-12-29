@@ -120,6 +120,42 @@ it('refreshes the viewer on UUID bind, mode change and close, never on each fram
   expect(result.current.live.sessions).toHaveLength(0);
 });
 
+it('retains only the verified projection during an interruption and clears it when the display closes', async () => {
+  const workspace = { visible: true, resolution: 'follow' as const, docked_to: 'main', transport_epoch: 1 };
+  const original = { ...session('viewer'), workspace };
+  harness.share.sessions.mockResolvedValue([original]);
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'win', cards(win)));
+  await waitFor(() => expect(result.current.active.has(mac)).toBe(true));
+  const held = { ...original, state: 'reconnecting' as const, source_display_key: null, workspace: { ...workspace, transport_epoch: 2 } };
+  emit(held);
+  expect(result.current.reconnecting).toMatchObject({ source_display_key: null, retainedDisplayKey: original.source_display_key });
+  emit({ ...held, state: 'connecting', offer_sdp: 'resume' });
+  expect(result.current.reconnecting?.retainedDisplayKey).toBe(original.source_display_key);
+  result.current.restore(mac);
+  expect(harness.restore).not.toHaveBeenCalled();
+  emit({ ...held, state: 'closed', workspace: null });
+  expect(result.current.reconnecting).toBeUndefined();
+  expect(result.current.active.has(mac)).toBe(false);
+  emit({ ...held, id: 'new' });
+  expect(result.current.reconnecting?.retainedDisplayKey).toBeUndefined();
+});
+
+it('uses only the source key when the initial ready snapshot arrives after a loss event', async () => {
+  const workspace = { visible: true, resolution: 'follow' as const, docked_to: 'main', transport_epoch: 1 };
+  const original = { ...session('viewer'), workspace, offer_sdp: 'stale' };
+  harness.share.sessions.mockResolvedValue([original]);
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'win', cards(win)));
+  const next = { ...workspace, transport_epoch: 2, visible: false };
+  emit({ ...original, state: 'reconnecting', source_display_key: null, offer_sdp: null, workspace: next });
+  await waitFor(() => expect(result.current.reconnecting?.retainedDisplayKey).toBe(original.source_display_key));
+  expect(result.current.live.sessions[0]).toMatchObject({
+    state: 'reconnecting', source_display_key: null, offer_sdp: null, workspace: { visible: false },
+  });
+  emit({ ...original, workspace: next });
+  expect(result.current.reconnecting).toBeUndefined();
+  expect(result.current.live.sessions[0].state).toBe('ready');
+});
+
 it('cannot revive a stopped extension from an older snapshot', async () => {
   let resolve!: (value: WindowSession[]) => void;
   harness.share.sessions.mockReturnValueOnce(new Promise<WindowSession[]>(finish => { resolve = finish; }));

@@ -83,6 +83,7 @@ impl Measurements {
                 .filter(|(at, sample)| live(*at, sample.revision))
                 .map(|(_, sample)| sample),
             rtt_ms: None,
+            latency: None,
         }
     }
 
@@ -131,6 +132,9 @@ impl Owner {
             .filter(|s| visible(&s.view))
             .ok_or_else(|| state_error("Display performance is not available"))?;
         let mut sample = session.metrics.current(&session.view, Instant::now());
+        if session.epoch() != 0 {
+            sample.latency = session.timing.sample(session.view.geometry.revision);
+        }
         sample.rtt_ms = self
             .node
             .links()?

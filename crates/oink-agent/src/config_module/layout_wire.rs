@@ -811,6 +811,9 @@ mod tests {
                 nonce: [9; 16],
             },
             viewer: Rect::new(-1667.83, 0., 1667.83, 1042.39375),
+            roster_digest: [1; 32],
+            viewer_token: "windows-native".into(),
+            desktop: std::sync::Arc::new(layout),
         };
         let mut current = original.clone();
         let mut memory = super::super::detached::DetachedScreens::default();

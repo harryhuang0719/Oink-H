@@ -229,6 +229,7 @@ impl Harness {
         };
         let (done, received) = mpsc::channel();
         let shared = Arc::new(Shared {
+            display_tap: crossbeam_queue::ArrayQueue::new(1),
             viewer_pointer: Arc::default(),
             commands: super::super::commands::Commands::new(),
             status: Snapshot::default(),

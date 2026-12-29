@@ -9,15 +9,22 @@ pub(super) struct Snapshot {
     revoked: bool,
     source_requested_by_viewer: bool,
     request_revoked: bool,
+    // A transport fault retires input immediately but, unlike consent
+    // withdrawal, can be cleared by a new authenticated media generation.
+    transport_blocked: bool,
     #[cfg(target_os = "macos")]
     pub(super) window_epoch: u64,
 }
 
 impl Snapshot {
     pub(super) fn docked(&self) -> bool {
-        self.latest
-            .as_ref()
-            .is_some_and(|s| s.workspace.as_ref().is_some_and(|w| w.docked_to.is_some()))
+        self.latest.as_ref().is_some_and(|s| {
+            s.workspace.as_ref().is_some_and(|w| {
+                w.docked_to.is_some()
+                    || s.state == WindowState::Reconnecting
+                    || (s.state == WindowState::Connecting && w.transport_epoch > 1)
+            })
+        })
     }
 
     pub(super) fn sessions(&self) -> Vec<WindowSession> {
@@ -27,6 +34,7 @@ impl Snapshot {
     pub(super) fn outgoing_key(&self, view: &WindowSession, negotiated: bool) -> Option<String> {
         if !negotiated
             || self.revoked
+            || self.transport_blocked
             || view.state != WindowState::Ready
             || !view.display
             || view.direction != WindowDirection::Source
@@ -48,15 +56,29 @@ impl Snapshot {
             self.request_revoked = false;
             self.source_requested_by_viewer = viewer_initiated && view.direction == WindowDirection::Source;
         }
+        let new_transport = self
+            .latest
+            .as_ref()
+            .is_none_or(|old| old.id != view.id || recovery::epoch(old) != recovery::epoch(view));
+        if new_transport {
+            self.transport_blocked = false;
+        }
         let mut visible = view.clone();
-        if self.revoked || !view.display || view.state != WindowState::Ready || view.error.is_some() {
+        if self.revoked
+            || !view.display
+            || view.error.is_some()
+            || matches!(view.state, WindowState::Closed | WindowState::Failed)
+        {
             visible.source_display_key = None;
-            if view.state == WindowState::Connecting && !self.revoked && view.error.is_none() {
-                if let Some(workspace) = &mut visible.workspace {
-                    workspace.docked_to = None;
-                }
-            } else {
-                visible.workspace = None;
+            visible.workspace = None;
+        } else if view.state != WindowState::Ready || self.transport_blocked {
+            visible.source_display_key = None;
+            // While held, the slot stays read-only. Never expose an edit grant.
+            if view.state == WindowState::Connecting
+                && recovery::epoch(view) <= 1
+                && let Some(workspace) = &mut visible.workspace
+            {
+                workspace.docked_to = None;
             }
         }
         #[cfg(target_os = "macos")]
@@ -65,13 +87,44 @@ impl Snapshot {
             .as_ref()
             .and_then(|s| s.workspace.as_ref())
             .is_some_and(|w| w.visible)
-            && visible.workspace.as_ref().is_none_or(|w| !w.visible)
+            && (new_transport || visible.workspace.as_ref().is_none_or(|w| !w.visible))
         {
             // A rapid hide/show must not reactivate a queued AX operation.
             self.window_epoch = self.window_epoch.wrapping_add(1);
         }
         self.latest = Some(visible.clone());
         visible
+    }
+
+    pub(super) fn capture_fault(&mut self, id: &str, epoch: u32, transient: bool) {
+        let Some(view) = self
+            .latest
+            .as_mut()
+            .filter(|s| s.id == id && recovery::epoch(s) == epoch)
+        else {
+            return;
+        };
+        if epoch > 0 && transient {
+            view.source_display_key = None;
+            self.transport_blocked = true;
+        } else {
+            self.revoke(id);
+        }
+    }
+
+    pub(super) fn transport_current(&self, id: &str, epoch: u32) -> bool {
+        !self.input_blocked(id) && self.latest.as_ref().is_some_and(|view| recovery::epoch(view) == epoch)
+    }
+
+    pub(super) fn revoked(&self) -> bool {
+        self.revoked
+    }
+    pub(super) fn viewer_at(&self, id: &str, epoch: u32) -> bool {
+        epoch > 0
+            && self
+                .latest
+                .as_ref()
+                .is_some_and(|s| s.id == id && s.direction == WindowDirection::Viewer && recovery::epoch(s) == epoch)
     }
 
     pub(super) fn revoke(&mut self, id: &str) {
@@ -86,10 +139,13 @@ impl Snapshot {
         if !self.source_requested_by_viewer || self.request_revoked {
             return None;
         }
-        let view = self
-            .latest
-            .as_ref()
-            .filter(|s| s.peer == peer && matches!(s.state, WindowState::Connecting | WindowState::Ready))?;
+        let view = self.latest.as_ref().filter(|s| {
+            s.peer == peer
+                && matches!(
+                    s.state,
+                    WindowState::Connecting | WindowState::Reconnecting | WindowState::Ready
+                )
+        })?;
         let id = view.id.clone();
         self.request_revoked = true;
         self.revoke(&id);
@@ -118,7 +174,7 @@ impl Snapshot {
     }
 
     pub(super) fn input_blocked(&self, id: &str) -> bool {
-        self.revoked || self.latest.as_ref().is_none_or(|s| s.id != id)
+        self.revoked || self.transport_blocked || self.latest.as_ref().is_none_or(|s| s.id != id)
     }
 
     pub(super) fn stop(&mut self, id: &str) -> ApiResult<bool> {

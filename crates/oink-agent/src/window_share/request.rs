@@ -33,6 +33,7 @@ pub(super) struct SourceStart {
     pub id: String,
     pub link: oink_network::link::LinkId,
     pub address: std::net::SocketAddr,
+    pub epoch: u32,
     pub viewer_initiated: bool,
 }
 
@@ -41,7 +42,7 @@ impl SourceStart {
         let Some(handle) = self.node.inner.window_share.get() else {
             return Err(INTERRUPTED.into());
         };
-        if lock(&handle.snapshot).input_blocked(&self.id) {
+        if !lock(&handle.snapshot).transport_current(&self.id, self.epoch) {
             return Err(INTERRUPTED.into());
         }
         let connected = self
@@ -96,7 +97,7 @@ pub(super) fn source_paused(node: &Node) -> bool {
     state.paused || state.emergency || !lock(&node.inner.config).settings.screen_shared
 }
 
-fn peer_paused(node: &Node, peer: DeviceId) -> bool {
+pub(super) fn peer_paused(node: &Node, peer: DeviceId) -> bool {
     let Ok(config) = node.link_config() else { return false };
     let members = config.members();
     let Some(member) = members.members.iter().find(|m| m.device == peer && m.online) else {
@@ -197,10 +198,12 @@ impl Owner {
         let id = session_id()?;
         let mut view = placeholder(peer, id.clone(), &self.node.device_name(peer), WindowDirection::Viewer);
         view.workspace = self.streams.workspace_state(peer);
+        let mut waiting = Session::new(view.clone(), true);
+        waiting.pin_transport(&self.node)?;
         self.streams
             .send(peer, &Action::RequestDisplay { id })
             .map_err(|_| unavailable(INTERRUPTED))?;
-        self.session = Some(Session::new(view.clone(), true));
+        self.session = Some(waiting);
         self.publish();
         Ok(view)
     }
@@ -341,6 +344,7 @@ mod tests {
                 .tx
                 .try_send(Command::Answered {
                     id: source.id.clone(),
+                    epoch: 0,
                     result: Ok(()),
                 })
                 .is_ok()

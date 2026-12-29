@@ -406,6 +406,46 @@ describe('a system-arranged computer on the canvas', () => {
     expect(h.fixture.state().snapshot).toEqual(snapshot);
   });
 
+  it.each([true, false])('locks layout changes and holds the verified slot until reconnect ends (dock=%s)', async dock => {
+    setLanguage('zh-Hans');
+    const owners = devices(true);
+    owners[0].editable_extension = { device: A, display: 'side' };
+    const h = backend.harness = profileHarness({ snapshot: layoutProfilesFixtureSnapshot(), devices: owners });
+    agent.adopt('layout', h.fixture.layout());
+    agent.adopt('cards', { ...cards, cards: cards.cards.map(c => c.device === B ? { ...c, os: 'windows' } : c) });
+    const { container } = render(<App/>);
+    const rect = { x: -1920, y: 0, width: 1920, height: 1200 };
+    const workspace = { visible: true, resolution: 'fixed_1200p', enhanced: true, transport_epoch: 1, docked_to: dock ? 'main' : null } as const;
+    const session: WindowSession = {
+      id: 'rejoin', peer: B, direction: 'source', display: true, state: 'ready', source_display_key: 'side',
+      source_window: { id: 1, pid: 0, app_name: 'Alpha', title: 'Desktop', rect },
+      geometry: { revision: 1, rect, width: 1920, height: 1200 }, offer_sdp: null, error: null, workspace,
+    };
+    const report = async (session: WindowSession) => {
+      await act(async () => agent.receive({ type: 'window_share', data: { session } }));
+    };
+    await report(session);
+    const tile = container.querySelector('[data-screen-kind="extension"]')!;
+    expect(tile.getAttribute('data-ctx')).toBe(dock ? `device:${B}` : `screen:${A}:side`);
+    const next = { ...workspace, transport_epoch: 2 };
+    const held = { ...session, state: 'reconnecting', source_display_key: null, workspace: next } as const;
+    await report(held);
+    expect(container.querySelector('[data-screen-kind="extension"]')).toBe(tile);
+    expect(tile.textContent).toContain('Alpha');
+    expect(tile.textContent).toContain('Beta');
+    expect(button('自动靠拢').disabled).toBe(true);
+    expect(container.querySelector('.scr__hz')).toBeNull();
+    expect(screen.queryByRole('combobox')).toBeNull();
+    await report({ ...held, state: 'connecting' });
+    expect(container.querySelector('[data-screen-kind="extension"]')).toBe(tile);
+    expect(button('自动靠拢').disabled).toBe(true);
+    await report({ ...session, workspace: next, geometry: { ...session.geometry, revision: 2 } });
+    expect(container.querySelector('[data-screen-kind="extension"]')).toBe(tile);
+    expect(button('自动靠拢').disabled).toBe(dock);
+    expect(h.of('commit_arrangement')).toHaveLength(0);
+    expect(h.of('window_share_start')).toHaveLength(0);
+  });
+
   it('drops an extension in free space without translating or compacting its host, then replays the native origin', async () => {
     const owners = devices(true);
     owners[0].editable_extension = { device: A, display: 'side' };

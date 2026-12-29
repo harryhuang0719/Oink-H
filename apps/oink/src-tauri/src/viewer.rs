@@ -2,7 +2,7 @@
 use crate::native_viewer::{self, NativeViewer};
 use oink_agent::api::{AgentApi, ApiError};
 use oink_foundation::window_share::{
-    DEFAULT_VIDEO_FPS, DisplayCommand, DisplayPerformance, DisplayResolution, ViewerSample, ViewerSize,
+    DEFAULT_VIDEO_FPS, DisplayCommand, DisplayPerformance, DisplayResolution, PresentedPoint, ViewerSample, ViewerSize,
     WindowDirection, WindowRect, WindowSession, WindowState, WindowSurface,
 };
 use serde::{Deserialize, Serialize};
@@ -107,12 +107,27 @@ struct DisplayReport {
     epoch: u64,
 }
 
+fn transport_epoch(session: &WindowSession) -> u32 {
+    session
+        .workspace
+        .as_ref()
+        .map_or(0, |workspace| workspace.transport_epoch)
+}
+
+struct Presentation {
+    revision: u64,
+    window: (Instant, u64),
+    points: Vec<PresentedPoint>,
+}
+
 struct Entry {
     session: WindowSession,
     generation: u32,
     bounds: Option<ContentBounds>,
     last_rect: Option<WindowRect>,
     closing: bool,
+    /// Withdraw input while the agent decides a transport failure, even before its next snapshot.
+    interrupted: bool,
     surfaces: SurfaceUpdates,
     sending: Arc<Mutex<()>>,
     /// The picture-area size last reported to the source's extended display.
@@ -124,6 +139,8 @@ struct Entry {
     visible_since: Option<Instant>,
     last_playback: Option<Instant>,
     playback_pending: bool,
+    presenting: bool,
+    presentations: VecDeque<Presentation>,
     /// Reported by the monitor hosting the viewer, independent of the picture size.
     refresh_hz: u32,
     #[cfg(windows)]
@@ -145,6 +162,7 @@ impl Entry {
             bounds: None,
             last_rect: None,
             closing: false,
+            interrupted: false,
             surfaces: SurfaceUpdates::default(),
             sending: Arc::new(Mutex::new(())),
             sent_size: None,
@@ -153,6 +171,8 @@ impl Entry {
             visible_since: None,
             last_playback: None,
             playback_pending: false,
+            presenting: false,
+            presentations: VecDeque::new(),
             refresh_hz: 0,
             #[cfg(windows)]
             display_watch: None,
@@ -163,10 +183,95 @@ impl Entry {
         }
     }
 
-    fn active(&self) -> bool {
+    fn live(&self) -> bool {
         self.generation != 0
             && !self.closing
-            && matches!(self.session.state, WindowState::Connecting | WindowState::Ready)
+            && !matches!(self.session.state, WindowState::Closed | WindowState::Failed)
+    }
+
+    fn active(&self) -> bool {
+        self.live() && !self.interrupted && self.session.state != WindowState::Reconnecting
+    }
+
+    fn owns_transport(&self, generation: u32, epoch: u32) -> bool {
+        self.live()
+            && self.generation == generation
+            && transport_epoch(&self.session) == epoch
+            && self.session.state != WindowState::Reconnecting
+    }
+
+    fn accepts_answer(&self, generation: u32, epoch: u32, native: bool) -> bool {
+        self.owns_transport(generation, epoch)
+            && !self.interrupted
+            && self.session.state == WindowState::Connecting
+            && self.session.offer_sdp.is_some()
+            && self.controls.attachment != 0
+            && self.native.is_none()
+            && self.native_starting == native
+    }
+
+    /// The window generation survives a link loss. The media epoch does not.
+    /// A replayed offer or late snapshot cannot reopen a retired receiver.
+    fn update(&mut self, next: &WindowSession) -> bool {
+        use WindowState::{Closed, Connecting, Failed, Ready, Reconnecting};
+        let epoch = transport_epoch(&self.session);
+        let incoming = transport_epoch(next);
+        let terminal = matches!(next.state, Closed | Failed);
+        if matches!(self.session.state, Closed | Failed) || (incoming != 0 && incoming < epoch) {
+            return false;
+        }
+        if !terminal && (self.closing || (epoch == 0) != (incoming == 0)) {
+            return false;
+        }
+        let valid = match next.state {
+            Reconnecting => incoming != 0 && (incoming > epoch || self.session.state == Reconnecting),
+            Connecting => incoming > epoch || self.session.state != Ready,
+            Ready => {
+                incoming == epoch
+                    && self.session.state != Reconnecting
+                    && next.geometry.revision >= self.session.geometry.revision
+            }
+            Closed | Failed => true,
+        };
+        if !valid {
+            return false;
+        }
+        if self.session.state == Reconnecting && next.state == Connecting {
+            // A page may have loaded during retention with no receiver.
+            self.controls.attachment = 0;
+        }
+        if terminal || incoming != epoch {
+            // Keep the real HWND, toolbar, last client measurement and selected
+            // resolution. Invalidate every authority derived from old media.
+            self.controls.advance();
+            self.controls.attachment = 0;
+            self.controls.show = None;
+            self.controls.pending = None;
+            self.controls.initial = None;
+            self.interrupted = false;
+            self.surfaces.schedule(false);
+            if let Some(bounds) = &mut self.bounds {
+                bounds.media_ready = false;
+            }
+            self.reported = None;
+            self.sent_size = None;
+            self.visible_since = None;
+            self.last_playback = None;
+            self.presentations.clear();
+            self.native_starting = false;
+            if let Some(native) = self.native.take() {
+                native.close();
+            }
+            #[cfg(windows)]
+            {
+                self.display_watch = None;
+                if terminal {
+                    self.toolbar_watch = None;
+                }
+            }
+        }
+        self.session = next.clone();
+        true
     }
 
     fn controlled(&self) -> bool {
@@ -393,6 +498,7 @@ pub(crate) fn allows_command(command: &str) -> bool {
         command,
         "viewer_attach"
             | "viewer_answer"
+            | "viewer_interrupted"
             | "viewer_bounds"
             | "viewer_stop"
             | "viewer_fullscreen"
@@ -470,28 +576,14 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
             .iter_mut()
             .find(|(_, e)| e.session.id == value.id && e.session.peer == value.peer)
         {
-            if matches!(entry.session.state, WindowState::Closed | WindowState::Failed)
-                || (entry.session.state == WindowState::Ready && value.state == WindowState::Connecting)
-                || (value.state == WindowState::Ready && value.geometry.revision < entry.session.geometry.revision)
-            {
+            if !entry.update(value) {
                 return;
-            }
-            entry.session = value.clone();
-            if matches!(value.state, WindowState::Closed | WindowState::Failed) {
-                #[cfg(windows)]
-                {
-                    entry.display_watch = None;
-                    entry.toolbar_watch = None;
-                }
-                if let Some(native) = entry.native.take() {
-                    native.close();
-                }
             }
             (label.clone(), false, entry.native.as_ref().map(NativeViewer::geometry))
         } else {
             // A ready session without its original offer cannot be attached
             // to a new receiver. Only the offer can create a new viewer.
-            if value.state != WindowState::Connecting {
+            if value.state != WindowState::Connecting || transport_epoch(value) > 1 {
                 return;
             }
             let label = format!("viewer-{}", registry.next.fetch_add(1, Ordering::Relaxed) + 1);
@@ -579,14 +671,20 @@ pub(crate) async fn viewer_attach(
     window: WebviewWindow,
     generation: u32,
     initial_resolution: Option<DisplayResolution>,
+    transport_epoch: Option<u32>,
 ) -> Result<Attached, ApiError> {
-    let (current, attachment, reloading, prime) = {
+    let (mut current, attachment, reloading, prime) = {
         let registry = app.state::<Viewers>();
         let mut entries = registry.entries.lock().unwrap();
         let entry = entries
             .get_mut(window.label())
-            .filter(|entry| generation != 0 && entry.generation == generation)
+            .filter(|entry| generation != 0 && entry.generation == generation && !entry.closing)
             .ok_or_else(|| invalid("stale viewer generation"))?;
+        if let Some(epoch) = transport_epoch
+            && (!entry.owns_transport(generation, epoch) || epoch <= 1 || entry.controls.attachment != 0)
+        {
+            return Err(invalid("stale viewer offer"));
+        }
         entry.controls.advance();
         entry.controls.attachment = entry.controls.epoch;
         if let Some(bounds) = &mut entry.bounds {
@@ -627,13 +725,33 @@ pub(crate) async fn viewer_attach(
     {
         tracing::warn!(%error, "could not localize extended display title");
     }
-    let native = attach_native(&app, &window, generation, attachment).await;
+    let native = if current.state == WindowState::Reconnecting {
+        None
+    } else {
+        attach_native(&app, &window, generation, attachment).await
+    };
     let registry = app.state::<Viewers>();
     let entries = registry.entries.lock().unwrap();
     let entry = entries
         .get(window.label())
-        .filter(|entry| entry.generation == generation && entry.controls.attachment == attachment)
+        .filter(|entry| entry.generation == generation)
         .ok_or_else(|| invalid("stale viewer generation"))?;
+    // A queued newer session event may have overtaken the very first attach.
+    // Return its original identity so the page can process that event, but
+    // never pair the retired offer with the new receiver's controls.
+    if entry.controls.attachment != attachment {
+        if transport_epoch.is_some() || entry.controls.attachment != 0 {
+            return Err(invalid("stale viewer attachment"));
+        }
+        current.offer_sdp = None;
+        return Ok(Attached {
+            session: current,
+            language,
+            native: None,
+            control_epoch: attachment,
+            resolution_request: None,
+        });
+    }
     Ok(Attached {
         session: current,
         language,
@@ -788,26 +906,21 @@ async fn attach_native(
     let (status, installed) = {
         let registry = app.state::<Viewers>();
         let mut entries = registry.entries.lock().unwrap();
-        let entry = entries
-            .get_mut(&label)
-            .filter(|entry| entry.generation == generation && entry.session.id == session.id);
+        let entry = entries.get_mut(&label).filter(|entry| {
+            entry.owns_transport(generation, transport_epoch(&session)) && entry.session.id == session.id
+        });
         match (started, entry) {
-            (Ok(native), Some(entry))
-                if !entry.closing && !matches!(entry.session.state, WindowState::Closed | WindowState::Failed) =>
-            {
+            (Ok(native), Some(entry)) => {
                 entry.native_starting = false;
                 let follow = (native.geometry(), entry.session.geometry);
                 let status = native.status();
                 entry.native = Some(native);
                 (Some(status), Some(follow))
             }
-            (Ok(native), entry) => {
-                // The window or its session ended while the pipeline started.
-                if let Some(entry) = entry {
-                    entry.native_starting = false;
-                }
+            (Ok(native), None) => {
+                // The window or this transport ended while the pipeline started.
                 native.close();
-                (Some(native_viewer::Status::default()), None)
+                (None, None)
             }
             (Err(error), entry) => {
                 if let Some(entry) = entry {
@@ -823,6 +936,7 @@ async fn attach_native(
         // The session may have moved on while the pipeline started, and the
         // page may have published its picture area before there was a picture.
         native.changed(geometry);
+        native.armed();
         crate::app::on_main(app, move |app| refresh_surface(app, &label));
     }
     status
@@ -847,21 +961,45 @@ async fn start_native(
         let _ = created.send(oink_present::Window::create(parent));
     })?;
     let picture = picture.await.context("the viewer window closed")??;
-    let (native, answer) = NativeViewer::start(app, label, generation, picture, current.geometry, offer).await?;
-    let api = api(app).map_err(|error| anyhow::anyhow!("{error:?}"));
-    let id = current.id.clone();
-    let delivered = match api {
-        Ok(api) => tauri::async_runtime::spawn_blocking(move || api.window_share_answer(id, answer))
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result.map_err(|error| anyhow::anyhow!("{error:?}"))),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = delivered {
+    let epoch = transport_epoch(current);
+    let (native, answer) = NativeViewer::start(app, label, generation, picture, current.geometry, offer, epoch).await?;
+    if let Err(error) = deliver_answer(app.clone(), label.to_owned(), generation, epoch, true, answer).await {
         native.close();
-        return Err(error.context("the native answer could not be delivered"));
+        return Err(anyhow::anyhow!("the native answer could not be delivered: {error:?}"));
     }
     Ok(native)
+}
+
+async fn deliver_answer(
+    app: AppHandle,
+    label: String,
+    generation: u32,
+    epoch: u32,
+    native: bool,
+    sdp: String,
+) -> Result<(), ApiError> {
+    if sdp.len() > oink_foundation::window_share::MAX_SDP_BYTES {
+        return Err(invalid("answer exceeds the session limit"));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let id = app
+            .state::<Viewers>()
+            .entries
+            .lock()
+            .unwrap()
+            .get(&label)
+            .filter(|entry| entry.accepts_answer(generation, epoch, native))
+            .map(|entry| entry.session.id.clone())
+            .ok_or_else(|| invalid("stale viewer answer"))?;
+        let api = api(&app)?;
+        if epoch == 0 {
+            api.window_share_answer(id, sdp)
+        } else {
+            api.window_share_resume_answer(id, epoch, sdp)
+        }
+    })
+    .await
+    .map_err(|e| ApiError::Internal { message: e.to_string() })?
 }
 
 #[tauri::command]
@@ -869,28 +1007,83 @@ pub(crate) async fn viewer_answer(
     app: AppHandle,
     window: WebviewWindow,
     generation: u32,
+    transport_epoch: Option<u32>,
     sdp: String,
 ) -> Result<(), ApiError> {
-    let current = session(&app, &window, generation)?;
-    if matches!(current.state, WindowState::Closed | WindowState::Failed) {
-        return Err(invalid("window sharing has ended"));
-    }
-    if sdp.len() > oink_foundation::window_share::MAX_SDP_BYTES {
-        return Err(invalid("answer exceeds the session limit"));
-    }
-    // One offer, one answer: a window that presents natively answers itself.
-    if app
-        .state::<Viewers>()
-        .entries
-        .lock()
-        .unwrap()
-        .get(window.label())
-        .is_some_and(|entry| entry.native.is_some() || entry.native_starting)
-    {
-        return Err(invalid("this viewer answers natively"));
-    }
-    let api = api(&app)?;
-    tauri::async_runtime::spawn_blocking(move || api.window_share_answer(current.id, sdp))
+    deliver_answer(
+        app,
+        window.label().to_owned(),
+        generation,
+        transport_epoch.unwrap_or(0),
+        false,
+        sdp,
+    )
+    .await
+}
+
+/// Only the owner of this receiver can report a transport failure. The
+/// agent, not the renderer, decides whether the paired session can resume.
+fn begin_interruption(
+    app: &AppHandle,
+    label: &str,
+    generation: u32,
+    epoch: u32,
+    native: bool,
+) -> Result<String, ApiError> {
+    let id = {
+        let registry = app.state::<Viewers>();
+        let mut entries = registry.entries.lock().unwrap();
+        let entry = entries
+            .get_mut(label)
+            .filter(|entry| {
+                epoch != 0
+                    && entry.owns_transport(generation, epoch)
+                    && !entry.interrupted
+                    && entry.controls.attachment != 0
+                    && (entry.native.is_some() || entry.native_starting) == native
+            })
+            .ok_or_else(|| invalid("stale viewer interruption"))?;
+        entry.interrupted = true;
+        entry.surfaces.schedule(false);
+        entry.session.id.clone()
+    };
+    let label = label.to_owned();
+    crate::app::on_main(app, move |app| refresh_surface(app, &label));
+    Ok(id)
+}
+
+pub(crate) fn interrupted(app: &AppHandle, label: &str, generation: u32, epoch: u32) {
+    let Ok(id) = begin_interruption(app, label, generation, epoch, true) else {
+        return;
+    };
+    let app = app.clone();
+    let label = label.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = api(&app).and_then(|api| api.window_share_interrupted(id, epoch)) {
+            let native = app
+                .state::<Viewers>()
+                .entries
+                .lock()
+                .unwrap()
+                .get(&label)
+                .filter(|entry| entry.owns_transport(generation, epoch))
+                .and_then(|entry| entry.native.as_ref().map(NativeViewer::geometry));
+            if let Some(native) = native {
+                native.fail(error.to_string());
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub(crate) async fn viewer_interrupted(
+    app: AppHandle,
+    window: WebviewWindow,
+    generation: u32,
+    transport_epoch: u32,
+) -> Result<(), ApiError> {
+    let id = begin_interruption(&app, window.label(), generation, transport_epoch, false)?;
+    tauri::async_runtime::spawn_blocking(move || api(&app)?.window_share_interrupted(id, transport_epoch))
         .await
         .map_err(|e| ApiError::Internal { message: e.to_string() })?
 }
@@ -935,18 +1128,39 @@ pub(crate) async fn viewer_stop(
     window: WebviewWindow,
     generation: u32,
     close_window: bool,
+    transport_epoch: Option<u32>,
 ) -> Result<(), ApiError> {
-    let current = session(&app, &window, generation)?;
-    if let Some(entry) = app.state::<Viewers>().entries.lock().unwrap().get_mut(window.label()) {
-        entry.closing = true;
+    let epoch = transport_epoch.unwrap_or(0);
+    let id = {
+        let registry = app.state::<Viewers>();
+        let mut entries = registry.entries.lock().unwrap();
+        let entry = entries
+            .get_mut(window.label())
+            .filter(|entry| {
+                generation != 0
+                    && entry.generation == generation
+                    && (close_window || entry.owns_transport(generation, epoch))
+            })
+            .ok_or_else(|| invalid("stale viewer stop"))?;
+        // A user close is final. A renderer failure only retires its own
+        // transport, even if the next offer has not reached this process yet.
+        entry.closing = close_window || epoch == 0;
+        entry.interrupted = true;
         entry.surfaces.schedule(false);
-    }
+        entry.session.id.clone()
+    };
     let label = window.label().to_owned();
     crate::app::on_main(&app, move |app| refresh_surface(app, &label));
     let api = api(&app)?;
-    let result = tauri::async_runtime::spawn_blocking(move || api.window_share_stop(current.id))
-        .await
-        .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        if close_window || epoch == 0 {
+            api.window_share_stop(id)
+        } else {
+            api.window_share_stop_epoch(id, epoch)
+        }
+    })
+    .await
+    .map_err(|e| ApiError::Internal { message: e.to_string() })?;
     if close_window {
         crate::app::on_main(&app, move |_| {
             let _ = window.destroy();
@@ -1040,7 +1254,7 @@ pub(crate) fn viewer_minimize(app: AppHandle, window: WebviewWindow, generation:
         let mut entries = registry.entries.lock().unwrap();
         let entry = entries
             .get_mut(window.label())
-            .filter(|entry| entry.generation == generation && entry.active())
+            .filter(|entry| entry.generation == generation && entry.live())
             .ok_or_else(|| invalid("viewer is no longer available"))?;
         entry.controls.show = None;
     }
@@ -1075,7 +1289,7 @@ pub(crate) fn viewer_restore(app: AppHandle, window: WebviewWindow, session_id: 
         .lock()
         .unwrap()
         .iter_mut()
-        .find(|(_, entry)| entry.session.id == session_id && entry.active())
+        .find(|(_, entry)| entry.session.id == session_id && entry.live())
         .map(|(label, entry)| {
             entry.controls.show = None;
             label.clone()
@@ -1226,24 +1440,25 @@ pub(crate) async fn viewer_performance(
 ) -> Result<DisplayPerformance, ApiError> {
     tauri::async_runtime::spawn_blocking(move || {
         let registry = app.state::<Viewers>();
-        let id = registry
+        let (id, epoch) = registry
             .entries
             .lock()
             .unwrap()
             .get(window.label())
             .filter(|entry| entry.performance_available(generation))
-            .map(|entry| entry.session.id.clone())
+            .map(|entry| (entry.session.id.clone(), transport_epoch(&entry.session)))
             .ok_or_else(|| invalid("viewer performance unavailable"))?;
         let performance = api(&app)?.window_display_performance(id)?;
         let entries = registry.entries.lock().unwrap();
         let entry = entries
             .get(window.label())
-            .filter(|entry| entry.performance_available(generation))
+            .filter(|entry| entry.performance_available(generation) && transport_epoch(&entry.session) == epoch)
             .ok_or_else(|| invalid("viewer performance unavailable"))?;
         let revision = entry.session.geometry.revision;
         Ok(DisplayPerformance {
             encoder: performance.encoder.filter(|sample| sample.revision == revision),
             viewer: performance.viewer.filter(|sample| sample.revision == revision),
+            latency: performance.latency.filter(|sample| sample.revision == revision),
             ..performance
         })
     })
@@ -1306,6 +1521,65 @@ pub(crate) fn playback(app: &AppHandle, label: &str, generation: u32, source: Pl
             .filter(|entry| entry.generation == generation)
         {
             entry.playback_pending = false;
+        }
+    });
+}
+
+/// Preserve presentation order across blocking IPC without blocking the
+/// presenter or the input-release queue. Discard stale batches on congestion.
+pub(crate) fn presented(app: &AppHandle, label: &str, generation: u32, revision: u64, points: Vec<PresentedPoint>) {
+    if points.is_empty() {
+        return;
+    }
+    {
+        let registry = app.state::<Viewers>();
+        let mut entries = registry.entries.lock().unwrap();
+        let Some(entry) = entries
+            .get_mut(label)
+            .filter(|entry| transport_epoch(&entry.session) != 0)
+        else {
+            return;
+        };
+        let Some(window) = entry.playback_window(generation, revision, PlaybackSource::Native) else {
+            return;
+        };
+        if entry.presentations.len() == 4 {
+            entry.presentations.pop_front();
+        }
+        entry.presentations.push_back(Presentation {
+            revision,
+            window,
+            points,
+        });
+        if entry.presenting {
+            return;
+        }
+        entry.presenting = true;
+    }
+    let app = app.clone();
+    let label = label.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let registry = app.state::<Viewers>();
+        loop {
+            let (id, batch) = {
+                let mut entries = registry.entries.lock().unwrap();
+                let Some(entry) = entries.get_mut(&label).filter(|entry| entry.generation == generation) else {
+                    return;
+                };
+                let Some(batch) = entry.presentations.pop_front() else {
+                    entry.presenting = false;
+                    return;
+                };
+                if entry.playback_window(generation, batch.revision, PlaybackSource::Native) != Some(batch.window) {
+                    continue;
+                }
+                (entry.session.id.clone(), batch)
+            };
+            if let Ok(api) = api(&app)
+                && let Err(error) = api.window_display_presented(id, batch.revision, batch.points)
+            {
+                tracing::debug!(%error, "viewer presentation batch was not accepted");
+            }
         }
     });
 }
@@ -1488,7 +1762,7 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
         });
     #[cfg(windows)]
     let start_watch;
-    let (surface, sequence, sending, resize, report, generation) = {
+    let (surface, sequence, sending, resize, report, generation, epoch) = {
         let registry = app.state::<Viewers>();
         let mut entries = registry.entries.lock().unwrap();
         let Some(entry) = entries.get_mut(label) else {
@@ -1522,9 +1796,7 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
             );
             // The picture window covers exactly the picture, in client pixels,
             // from before its first picture; it is visible only with one.
-            let shown = visible
-                && !entry.closing
-                && matches!(entry.session.state, WindowState::Connecting | WindowState::Ready);
+            let shown = visible && entry.active();
             native.place(
                 native_geometry
                     .and_then(|(_, size)| screen_rect(bounds, (0., 0.), size))
@@ -1542,11 +1814,11 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
         }
         let ready = visible
             && measured.is_some()
-            && !entry.closing
+            && entry.active()
             && entry.session.state == WindowState::Ready
             && entry.session.geometry.rtp_timestamp.is_some()
             && entry.bounds.is_some_and(|bounds| bounds.geometry_revision == entry.session.geometry.revision
-                && bounds.media_ready && bounds.overlay_height == 0.)
+                && bounds.control_epoch == entry.controls.epoch && bounds.media_ready && bounds.overlay_height == 0.)
             // The page relays the native picture's revision; trust only the picture itself.
             && entry
                 .native
@@ -1592,6 +1864,7 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
             resize,
             report,
             entry.generation,
+            transport_epoch(&entry.session),
         )
     };
     #[cfg(windows)]
@@ -1627,7 +1900,7 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
                         .lock()
                         .unwrap()
                         .get_mut(&label)
-                        .filter(|entry| entry.generation == generation)
+                        .filter(|entry| entry.owns_transport(generation, epoch))
                     {
                         entry.reported = Some(report);
                     }
@@ -1699,7 +1972,7 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
                             .lock()
                             .unwrap()
                             .get_mut(&label)
-                            .filter(|entry| entry.generation == generation)
+                            .filter(|entry| entry.owns_transport(generation, epoch))
                         {
                             entry.sent_size = Some(size);
                         }
@@ -1870,6 +2143,70 @@ mod tests {
         entry.generation = 3;
         entry.controls.revealed = true;
         entry
+    }
+
+    #[test]
+    fn resume_withdraws_input_and_rejects_stale_answers_even_if_restore_overtakes_release() {
+        let mut entry = viewer_entry();
+        entry.session.workspace = Some(Default::default());
+        entry.session.workspace.as_mut().unwrap().transport_epoch = 1;
+        entry.controls.advance();
+        entry.controls.attachment = entry.controls.epoch;
+        entry.bounds = Some(bounds());
+        assert!(entry.accepts_answer(3, 1, false));
+        assert!(!entry.accepts_answer(3, 0, false));
+        assert!(!entry.accepts_answer(2, 1, false));
+        entry.session.state = WindowState::Ready;
+        entry.reported = entry.display_report(true);
+        assert!(entry.input_authorized());
+        let old = entry.session.clone();
+        let mut pending = old.clone();
+        pending.state = WindowState::Reconnecting;
+        pending.workspace.as_mut().unwrap().transport_epoch = 2;
+        pending.offer_sdp = None;
+        entry.controls.show = Some(true);
+        assert!(entry.update(&pending));
+        assert!(entry.live() && !entry.active() && !entry.input_authorized());
+        assert!(entry.controls.show.is_none());
+        assert!(!entry.bounds.unwrap().media_ready);
+        assert!(!entry.update(&old));
+        assert!(!entry.owns_transport(3, 1));
+        assert!(!entry.owns_transport(3, 2));
+        let mut offer = pending.clone();
+        offer.state = WindowState::Connecting;
+        offer.offer_sdp = Some("new offer".into());
+        offer.geometry.revision += 1;
+        assert!(entry.update(&offer));
+        assert!(!entry.update(&pending));
+        assert!(!entry.controls.accept(1, 9));
+        assert_eq!(
+            entry.display_report(false).unwrap().resolution,
+            DisplayResolution::Follow
+        );
+        assert!(!entry.display_report(false).unwrap().visible);
+        entry.controls.advance();
+        entry.controls.attachment = entry.controls.epoch;
+        assert!(!entry.accepts_answer(3, 1, false));
+        assert!(entry.accepts_answer(3, 2, false));
+        entry.native_starting = true;
+        assert!(!entry.accepts_answer(3, 2, false));
+        assert!(entry.accepts_answer(3, 2, true));
+        let mut ready = offer.clone();
+        ready.state = WindowState::Ready;
+        ready.offer_sdp = None;
+        assert!(entry.update(&ready));
+        assert!(!entry.input_authorized());
+        let restored = entry.surfaces.schedule(true);
+        assert_eq!(entry.surfaces.claim(restored), Some(true));
+        assert!(!entry.update(&offer));
+        entry.closing = true;
+        ready.workspace.as_mut().unwrap().transport_epoch = 3;
+        ready.state = WindowState::Connecting;
+        assert!(!entry.update(&ready));
+        ready.state = WindowState::Closed;
+        ready.workspace = None;
+        assert!(entry.update(&ready));
+        assert!(!entry.update(&offer));
     }
 
     #[test]
@@ -2294,6 +2631,11 @@ mod tests {
     #[test]
     fn viewer_cannot_invoke_general_device_or_shell_commands() {
         assert!(allows_command("viewer_answer"));
+        assert!(allows_command("viewer_interrupted"));
+        assert!(!allows_command("window_share_interrupted"));
+        assert!(!allows_command("window_share_resume_answer"));
+        assert!(!allows_command("window_share_stop_epoch"));
+        assert!(!allows_command("window_display_presented"));
         assert!(allows_command("viewer_bounds"));
         assert!(allows_command("viewer_fullscreen"));
         assert!(allows_command("viewer_minimize"));

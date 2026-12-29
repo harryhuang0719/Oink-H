@@ -1,7 +1,8 @@
+import { isReconnecting, type DisplaySession } from '../arrange/extensions';
 import type { Device } from '../devices/types';
 import { tr } from '../i18n';
 import type { DisplayAccess } from './api';
-import type { DisplayCommand, ViewerTransport, WindowSession } from './types';
+import type { DisplayCommand, ViewerTransport } from './types';
 
 export const fixedResolutions = {
   fixed_800p: { width: 1280, height: 800, scale: 1 },
@@ -36,10 +37,9 @@ export interface DisplayControls {
   status: ReadonlyMap<string, ExtendScreenStatus>;
   active: ReadonlySet<string>;
   pending: string | null;
-  connecting?: string;
   needsRecording: boolean;
   paused: boolean;
-  live: { localDeviceId?: string; sessions: readonly WindowSession[] };
+  live: { localDeviceId?: string; sessions: readonly DisplaySession[] };
   preview?: boolean;
   moving?: boolean;
   moveActive(sessionId: string): void;
@@ -57,9 +57,10 @@ export function displayAction(device: Device, display?: DisplayControls) {
   if (!display || device.group === 'self') return null;
   const { id, name } = device;
   const viewer = display.role === 'viewer';
-  if (device.os !== (viewer ? 'mac' : 'win')) return null;
   if (display.active.has(id)) {
-    const session = display.live.sessions.find(s => s.display && s.peer === id && s.direction === display.role && s.state === 'ready');
+    const current = display.live.sessions.find(s => s.display && s.peer === id && s.direction === display.role);
+    const reconnecting = current && isReconnecting(current, device);
+    const session = device.group === 'online' && current?.state === 'ready' ? current : undefined;
     const workspace = session?.workspace;
     const switchDesktop = session && workspace ? {
       label: workspace.visible ? tr('切回 Windows') : tr('返回扩展屏'),
@@ -76,9 +77,10 @@ export function displayAction(device: Device, display?: DisplayControls) {
     } : undefined;
     return {
       label: tr('停止扩展屏'), disabled: false, stop: true, run: () => display.stop(id),
-      connecting: display.connecting === id, switchDesktop, resolution, session, move,
+      reconnecting, connecting: current?.state === 'connecting', switchDesktop, resolution, session, move,
     };
   }
+  if (device.os !== (viewer ? 'mac' : 'win')) return null;
   if (device.group === 'offline' && device.offlineReason !== 'protocol_incompatible') return null;
   const status = device.group === 'offline' ? 'unsupported' : display.status.get(id);
   const label = status === 'unsupported' ? (viewer ? tr('请在 Mac 上更新 Oink-H') : tr('请在 Windows 上更新 Oink-H'))

@@ -67,8 +67,25 @@ pub struct ReceiverCounters {
     pub bytes: u64,
 }
 
+/// An unexpected RTC disconnect or EOF can be recovered on a new connection.
+/// A malformed or unsupported stream must not cause another negotiation.
+#[derive(Debug)]
+pub enum ReceiverError {
+    Interrupted(&'static str),
+    Fatal(String),
+}
+
+impl fmt::Display for ReceiverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Interrupted(message) => f.write_str(message),
+            Self::Fatal(message) => f.write_str(message),
+        }
+    }
+}
+
 pub type FrameCallback = Arc<dyn Fn(ReceivedFrame) + Send + Sync>;
-pub type ErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
+pub type ErrorCallback = Arc<dyn Fn(ReceiverError) + Send + Sync>;
 /// The newest cursor sample in its source geometry, or `None` to clear the overlay.
 pub type CursorCallback = Arc<dyn Fn(Option<(u64, CursorSample)>) + Send + Sync>;
 
@@ -88,9 +105,8 @@ struct State {
 }
 
 impl State {
-    fn fail(&self, error: impl Into<String>) {
+    fn fail(&self, error: ReceiverError) {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            let error = error.into();
             tracing::warn!(reason = %error, "window video receiver failed");
             self.stopping.notify_waiters();
             (self.on_error)(error);
@@ -112,9 +128,12 @@ impl PeerConnectionEventHandler for Handler {
         tracing::info!(?state, "window video receiver connection state");
         match state {
             RTCPeerConnectionState::Disconnected | RTCPeerConnectionState::Failed => {
-                self.0.fail("window video connection was interrupted");
+                self.0
+                    .fail(ReceiverError::Interrupted("window video connection was interrupted"));
             }
-            RTCPeerConnectionState::Closed => self.0.fail("window video connection closed"),
+            RTCPeerConnectionState::Closed => self
+                .0
+                .fail(ReceiverError::Interrupted("window video connection closed")),
             _ => {}
         }
     }
@@ -128,7 +147,6 @@ impl PeerConnectionEventHandler for Handler {
         if reader.is_none() {
             *reader = Some(tokio::spawn(async move {
                 read_track(&state, track).await;
-                state.fail("window video track ended");
             }));
         }
     }
@@ -480,7 +498,10 @@ async fn read_track(state: &State, track: Arc<dyn TrackRemote>) {
                         Instant::now(),
                     )
                 }
-                Some(TrackRemoteEvent::OnEnded) | None => return,
+                Some(TrackRemoteEvent::OnEnded) | None => {
+                    state.fail(ReceiverError::Interrupted("window video track ended"));
+                    return;
+                }
                 Some(_) => continue,
             },
             _ = tokio::time::sleep_until(wake.unwrap_or(started).into()), if wake.is_some() => {
@@ -507,7 +528,7 @@ async fn read_track(state: &State, track: Arc<dyn TrackRemote>) {
             let feedback: Box<dyn rtc::rtcp::Packet> = match output {
                 Output::Frame(frame) => {
                     if let Err(error) = deliver(state, frame, &mut size) {
-                        state.fail(error.to_string());
+                        state.fail(ReceiverError::Fatal(error.to_string()));
                         return;
                     }
                     continue;
@@ -530,6 +551,7 @@ async fn read_track(state: &State, track: Arc<dyn TrackRemote>) {
                 }
             };
             if track.write_rtcp(vec![feedback]).await.is_err() {
+                state.fail(ReceiverError::Interrupted("window video feedback connection closed"));
                 return;
             }
         }

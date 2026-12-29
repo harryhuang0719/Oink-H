@@ -965,6 +965,41 @@ impl AgentApi for Node {
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         Ok(self.inner.window_share.get().map(|h| h.sessions()).unwrap_or_default())
     }
+    fn window_share_resume_answer(&self, session_id: String, epoch: u32, sdp: String) -> ApiResult<()> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .answer_at(session_id, epoch, sdp)
+    }
+    fn window_share_interrupted(&self, session_id: String, epoch: u32) -> ApiResult<()> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .interrupted(session_id, epoch)
+    }
+    fn window_share_stop_epoch(&self, session_id: String, epoch: u32) -> ApiResult<()> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .stop_at(session_id, Some(epoch))?;
+        self.refresh_display_hotkey();
+        Ok(())
+    }
+    fn window_display_presented(
+        &self,
+        session_id: String,
+        revision: u64,
+        points: Vec<oink_foundation::window_share::PresentedPoint>,
+    ) -> ApiResult<()> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .presented(session_id, revision, points)
+    }
     fn window_share_answer(&self, session_id: String, sdp: String) -> ApiResult<()> {
         self.inner
             .window_share
