@@ -3,35 +3,66 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #include <stdio.h>
+#include <libproc.h>
+#include <unistd.h>
 
 bool oink_shuttle_fixture_allowed(void) {
     return AXIsProcessTrusted(); // Never prompt or change TCC settings.
+}
+
+// A background shell cannot yield its user's active app to a subprocess.
+// Request focus only for our direct, un-reaped fixture child. Success is
+// established independently by the child and the shuttle's focused-PID check.
+bool oink_shuttle_fixture_focus(pid_t child) {
+    struct proc_bsdinfo info;
+    if (child <= 0 || proc_pidinfo(child, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)
+        || info.pbi_pid != (uint32_t)child || info.pbi_ppid != (uint32_t)getpid()) return false;
+    AXUIElementRef app = AXUIElementCreateApplication(child);
+    if (!app) return false;
+    AXUIElementSetMessagingTimeout(app, 0.5f);
+    AXError result = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute, kCFBooleanTrue);
+    CFRelease(app);
+    return result == kAXErrorSuccess;
 }
 
 int oink_shuttle_fixture_run(void) {
     @autoreleasepool {
         NSApplication *app = NSApplication.sharedApplication;
         if (![app setActivationPolicy:NSApplicationActivationPolicyRegular]) return 1;
+        // A just-attached virtual display can be the key app's current
+        // screen. Put the test subject on the physical primary explicitly.
+        NSScreen *primary = NSScreen.screens.firstObject;
+        if (!primary) return 1;
         NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(160, 240, 480, 280)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable |
                       NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskClosable
-            backing:NSBackingStoreBuffered defer:NO];
+            backing:NSBackingStoreBuffered defer:NO screen:primary];
         window.title = @"Oink-H · Window transfer test";
         window.releasedWhenClosed = NO;
-        [window center];
+        window.animationBehavior = NSWindowAnimationBehaviorNone;
         // A child may be launched by an unfocused terminal. Do not pretend
         // another app's key window is ours if activation was denied.
         dispatch_async(dispatch_get_main_queue(), ^{
             [window makeKeyAndOrderFront:nil];
             [app activate];
         });
-        __block BOOL ready = NO;
+        __block BOOL ready = NO, requested = NO;
+        __block NSRect settled = NSZeroRect;
         NSTimer *check = [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
-            if (window.isKeyWindow && app.isActive) {
+            BOOL active = window.isKeyWindow && app.isActive && window.isVisible && window.screen == primary
+                && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == getpid();
+            if (active && NSEqualRects(settled, window.frame)) {
                 ready = YES;
                 puts("ready");
                 fflush(stdout);
                 [timer invalidate];
+                return;
+            }
+            settled = active ? window.frame : NSZeroRect;
+            if (!active && !requested && window.isVisible && NSRunningApplication.currentApplication.isFinishedLaunching) {
+                requested = YES;
+                puts("visible");
+                fflush(stdout);
             }
         }];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{

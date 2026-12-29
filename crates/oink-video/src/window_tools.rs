@@ -186,17 +186,24 @@ pub fn shuttle_probe(
     display: u32,
     bounds: WindowRect,
     allowed_pid: i32,
-) -> Result<(WindowRect, WindowRect, WindowRect), Error> {
-    if allowed_pid <= 0 {
-        return Err(Error::Unavailable);
-    }
-    let desktop = Desktop::read(display, bounds)?;
-    let window = focused_pid(allowed_pid)?;
-    if window.key.pid != allowed_pid || !desktop.mac.iter().any(|s| s.holds(window.frame)) {
-        return Err(Error::Unavailable);
-    }
-    let sent = desktop.place(window, desktop.extension.centered(window.frame), true, || true)?;
-    let returned = desktop.place(Window { frame: sent, ..window }, window.frame, false, || true)?;
+) -> anyhow::Result<(WindowRect, WindowRect, WindowRect)> {
+    use anyhow::{Context, ensure};
+    ensure!(allowed_pid > 0, "missing test child");
+    let desktop = Desktop::read(display, bounds).context("reading the test display")?;
+    let window = focused_pid(allowed_pid).context("resolving the foreground test window")?;
+    ensure!(window.key.pid == allowed_pid, "the test child lost focus");
+    ensure!(
+        desktop.mac.iter().any(|s| s.holds(window.frame)),
+        "fixture not on a physical screen: {:?}, displays: {:?}",
+        window.frame,
+        desktop.mac
+    );
+    let sent = desktop
+        .place(window, desktop.extension.centered(window.frame), true, || true)
+        .context("sending the focused fixture to the extension")?;
+    let returned = desktop
+        .place(Window { frame: sent, ..window }, window.frame, false, || true)
+        .context("returning the fixture from the extension")?;
     Ok((window.frame, sent, returned))
 }
 

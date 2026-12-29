@@ -44,6 +44,7 @@ fn main() -> std::process::ExitCode {
             .block_on(probe::run())
     };
     let result = match std::env::args().nth(1).as_deref() {
+        Some("--shuttle-focus") => appkit_host::run(probe::check_focus),
         Some("--display-only") => appkit_host::run(probe::display_only),
         Some("--display") => appkit_host::run(run),
         _ => run(),
@@ -77,11 +78,12 @@ mod probe {
 
     const MAX_FIXTURE_BYTES: u64 = 32 * 1024 * 1024;
 
-    fn round_trip(display: u32, bounds: WindowRect) -> Result<()> {
+    fn with_fixture(trial: impl FnOnce(i32) -> Result<()>) -> Result<()> {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
         unsafe extern "C" {
             fn oink_shuttle_fixture_allowed() -> bool;
+            fn oink_shuttle_fixture_focus(child: i32) -> bool;
         }
         // SAFETY: this reads only the test process's existing grant.
         if !unsafe { oink_shuttle_fixture_allowed() } {
@@ -94,14 +96,44 @@ mod probe {
             .stdout(Stdio::piped())
             .spawn()?;
         let trial = (|| -> Result<()> {
+            let pid = i32::try_from(child.id())?;
+            let mut pipe = BufReader::new(child.stdout.take().context("no readiness pipe")?);
             let mut line = String::new();
-            BufReader::new(child.stdout.take().context("no readiness pipe")?).read_line(&mut line)?;
+            pipe.read_line(&mut line)?;
+            if line.trim() == "visible" {
+                // SAFETY: the PID comes only from our un-reaped child. The
+                // native fixture verifies its parent before requesting focus.
+                ensure!(unsafe { oink_shuttle_fixture_focus(pid) }, "fixture activation refused");
+                line.clear();
+                pipe.read_line(&mut line)?;
+            }
             ensure!(
                 line.trim() == "ready",
                 "the test window could not obtain foreground focus"
             );
-            let (home, sent, returned) =
-                oink_video::window_tools::shuttle_probe(display, bounds, i32::try_from(child.id())?)?;
+            trial(pid)
+        })();
+        drop(child.stdin.take());
+        let status = child.wait()?;
+        trial?;
+        ensure!(status.success(), "test window failed: {status}");
+        Ok(())
+    }
+
+    pub fn check_focus() -> Result<()> {
+        with_fixture(|pid| {
+            ensure!(
+                oink_video::window_tools::focused()?.key.pid == pid,
+                "focus left the test process"
+            );
+            println!("Verified the foreground test window by PID; no display or window moved");
+            Ok(())
+        })
+    }
+
+    fn round_trip(display: u32, bounds: WindowRect) -> Result<()> {
+        with_fixture(|pid| {
+            let (home, sent, returned) = oink_video::window_tools::shuttle_probe(display, bounds, pid)?;
             let on_display = |r: WindowRect| {
                 (bounds.x..bounds.x + bounds.width).contains(&(r.x + r.width / 2.0))
                     && (bounds.y..bounds.y + bounds.height).contains(&(r.y + r.height / 2.0))
@@ -112,12 +144,7 @@ mod probe {
             );
             println!("PID-bound AppKit window sent and returned to its exact initial frame: {home:?}");
             Ok(())
-        })();
-        drop(child.stdin.take());
-        let status = child.wait()?;
-        trial?;
-        ensure!(status.success(), "test window failed: {status}");
-        Ok(())
+        })
     }
 
     pub fn display_only() -> Result<()> {
