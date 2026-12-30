@@ -2225,7 +2225,10 @@ fn member_retry_clock_picks_up_reachability_within_five_seconds_after_many_timeo
         assert!(!dial.due(local, peer, reachable));
         assert!(dial.due(local, peer, next));
         assert!(next - reachable <= Duration::from_secs(5));
+        // Match tick's successful reservation. An active dial with a deadline
+        // means a new recovery signal arrived during this attempt.
         dial.active = true;
+        dial.after = None;
         assert!(!dial.due(local, peer, next));
         now = next + oink_network::link::DIAL_BUDGET;
     }
