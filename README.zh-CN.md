@@ -37,9 +37,15 @@
 | Mac | Apple Silicon，macOS 14.2 及以上。未验证 Intel Mac | 使用可信的 Oink-H 本机构建。本次为 Apple Development 签名，未经公证；下方 Windows 构建不含通用 Mac 安装包 |
 | Windows | x64，Windows 11 或 Windows 10 1809（17763）及以上；早于 22H2 的 Windows 10 未实测。部分 LTSC 需另装 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) | 登录 GitHub 下载 [Windows x64 安装包](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml)，解压并校验 MSI。双击安装，让安装器申请授权，不要用「以管理员身份运行」。保留登录启动选项。开始菜单可能仍显示 `Oink` |
 
-**Windows 构建 908002** · [Windows x64 构建记录](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml) · 选择 `0.9.8-inhouse.2` 的成功构建，下载该次运行的安装包 ZIP 及 `sources` 源码包（含应用与 WiX）。
+**Windows 构建 908002** · [安装包 ZIP](https://github.com/harryhuang0719/Oink-H/actions/runs/52774325980/artifacts/18251691833) · [项目与 WiX 源码](https://github.com/harryhuang0719/Oink-H/actions/runs/52774325980/artifacts/18251492415) · [构建记录](https://github.com/harryhuang0719/Oink-H/actions/runs/52774325980) · [源码 `6363f4d`](https://github.com/harryhuang0719/Oink-H/tree/6363f4d7f68c7ff225da6aa133dd53bfa8781850)
+
+本次 GitHub Actions 产物预计 2027-03-30 到期。若失效，请选择成功的 [Oink-H Windows x64 构建](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml)，使用同次运行的校验值和 `sources` 源码包，不要改装上游版本。
 
 `Oink-0.9.8-inhouse.2-windows-x64.msi` 未签名。核对**解压后的 MSI**（不是 ZIP）的 SHA-256 与构建摘要、`SHA256SUMS`、`release.json` 是否一致。`source_commit` 应与该次构建的提交匹配。安装向导应显示 `Oink-H: modified build of Oink`；来源不明或校验不一致时不要安装。
+
+```text
+8470802c9052f9274c401d7dd91bc4e07f8c888facae1338cc526798c7a544e9
+```
 
 ## 首次配对
 

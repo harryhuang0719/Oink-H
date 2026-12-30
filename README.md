@@ -37,9 +37,15 @@ This build uses manual updates. **Finish transfers and upgrade in place to keep 
 | Mac | Apple silicon, macOS 14.2 or later. Intel Macs are untested | Use a trusted local Oink-H build. The current Mac build is Apple Development signed, not notarized. The Windows run below does not publish a general-purpose Mac installer |
 | Windows | x64, Windows 11 or Windows 10 1809 (17763) or later. Windows 10 before 22H2 is untested. Some LTSC systems need the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) | Sign in to GitHub, download the [Windows x64 build](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml), extract it and verify the MSI. Double-click it normally, not as administrator. Let Setup request elevation. Keep the login option if desired. The Start menu entry may still say `Oink` |
 
-**Windows build 908002** · [Windows x64 builds](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml) · Choose a successful run for `0.9.8-inhouse.2` and download its installer ZIP and `sources` together. The latter contains both the application and WiX sources.
+**Windows build 908002** · [Installer ZIP](https://github.com/harryhuang0719/Oink-H/actions/runs/52774325980/artifacts/18251691833) · [App and WiX sources](https://github.com/harryhuang0719/Oink-H/actions/runs/52774325980/artifacts/18251492415) · [Build summary](https://github.com/harryhuang0719/Oink-H/actions/runs/52774325980) · [Source `6363f4d`](https://github.com/harryhuang0719/Oink-H/tree/6363f4d7f68c7ff225da6aa133dd53bfa8781850)
+
+These GitHub Actions artifacts are scheduled to expire on 2027-03-30. If unavailable, use a successful [Oink-H Windows x64 run](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml) with its own matching checksums and `sources` artifact. Do not substitute an upstream release.
 
 `Oink-0.9.8-inhouse.2-windows-x64.msi` is unsigned. Compare the SHA-256 of the **extracted MSI** (not the ZIP) with the build summary, `SHA256SUMS` and `release.json`. Check `source_commit` against the selected run. Setup must identify itself as `Oink-H: modified build of Oink`. Stop if the source or digest differs.
+
+```text
+8470802c9052f9274c401d7dd91bc4e07f8c888facae1338cc526798c7a544e9
+```
 
 ## Pair devices
 
