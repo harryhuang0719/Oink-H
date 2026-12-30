@@ -99,9 +99,15 @@ impl FileQueue {
             wake: None,
         };
         let mut state = self.0.lock().unwrap();
-        if remote.0.queue.set(Arc::downgrade(self)).is_ok() && !state.closed {
-            state.pending = Some(job);
+        if remote.0.queue.set(Arc::downgrade(self)).is_err() {
+            return;
         }
+        if state.closed {
+            drop(state);
+            remote.cancel();
+            return;
+        }
+        state.pending = Some(job);
     }
     pub fn retire_offer(&self) {
         self.0.lock().unwrap().pending = None;
@@ -153,16 +159,35 @@ impl FileQueue {
         self.0.lock().unwrap().finished.clear();
     }
     pub fn reset(&self) {
-        let state = std::mem::replace(
-            &mut *self.0.lock().unwrap(),
+        let finish = self.begin_reset();
+        finish();
+    }
+
+    /// Seal admission and claim cancellation before the owner withdraws its
+    /// policy or transport. Run the returned cleanup outside the owner's locks:
+    /// publication and native readers may call back into the clipboard.
+    #[must_use = "finish receiver cleanup after releasing the policy lock"]
+    pub fn begin_reset(&self) -> impl FnOnce() + use<> {
+        let mut state = self.0.lock().unwrap();
+        // At most one unrequested offer in addition to the bounded FIFO.
+        // Pin each winner until its final progress notification is published.
+        let mut cancelled = [const { None }; RUNNING + WAITING + 1];
+        for (index, job) in state.jobs.iter().chain(&state.pending).enumerate() {
+            cancelled[index] = job.remote.upgrade().map(Remote).filter(Remote::claim_cancel);
+        }
+        let retired = std::mem::replace(
+            &mut *state,
             State {
                 closed: true,
                 ..State::default()
             },
         );
-        for job in state.jobs.into_iter().chain(state.pending) {
-            if let Some(inner) = job.remote.upgrade() {
-                Remote(inner).cancel();
+        drop(state);
+        // Dropping a waiter's sender can itself wake scheduled_delivery.
+        drop(retired);
+        move || {
+            for remote in cancelled.into_iter().flatten() {
+                remote.finish_cancel();
             }
         }
     }
@@ -175,7 +200,7 @@ impl FileQueue {
             .iter()
             .find(|job| job.batch == batch && job.name.is_some())
             .and_then(|job| job.remote.upgrade());
-        target.is_some_and(|inner| Remote(inner).try_cancel())
+        target.is_some_and(|inner| Remote(inner).cancel())
     }
     /// The owner must additionally verify its current clipboard/stream scope.
     pub fn fetch(&self, batch: BatchId) -> bool {

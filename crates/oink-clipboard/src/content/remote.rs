@@ -274,10 +274,18 @@ impl Remote {
         }
         true
     }
-    pub fn cancel(&self) {
-        self.try_cancel();
+    /// Only the winner may publish cancellation or withdraw a native write.
+    pub fn cancel(&self) -> bool {
+        if !self.claim_cancel() {
+            return false;
+        }
+        self.finish_cancel();
+        true
     }
-    fn try_cancel(&self) -> bool {
+
+    // No callbacks or locks here. A queue reset claims every batch before
+    // revoking permissions, waking FIFO waiters or interrupting their IO.
+    fn claim_cancel(&self) -> bool {
         if self
             .0
             .terminal
@@ -286,8 +294,12 @@ impl Remote {
         {
             return false;
         }
-        self.record_delivery(crate::timing::Outcome::Cancelled);
         self.0.cancelled.store(true, Ordering::Release);
+        true
+    }
+
+    fn finish_cancel(&self) {
+        self.record_delivery(crate::timing::Outcome::Cancelled);
         if let Some(history) = self.0.history_files.get() {
             history.revoke();
         }
@@ -296,12 +308,12 @@ impl Remote {
         if let Some(files) = &self.0.files {
             files.cancel();
         }
-        self.finish_queue(super::TransferPhase::Cancelled);
         self.update_progress(false, |p| {
             p.phase = super::TransferPhase::Cancelled;
             p.failure = Some(Unavailable::Cancelled);
+            p.enumerating = false;
         });
-        true
+        self.finish_queue(super::TransferPhase::Cancelled);
     }
     fn wake_readers(&self, failure: Unavailable) {
         let slots = std::mem::take(&mut *self.0.slots.lock().unwrap());

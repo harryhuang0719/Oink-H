@@ -254,19 +254,21 @@ impl ClipHandle {
         self.shared.transfers.queue();
     }
     fn reconfigure(&self, change: std::sync::MutexGuard<'_, ()>) {
+        // Policy guards and link cancellation can both finish a worker on a
+        // different thread. Claim its terminal state before either is revoked.
+        let finish_transfers = self.shared.transfers.replace().begin_reset();
         self.shared.history.clear();
         let active = self.shared.enabled.load(Ordering::Acquire) && !self.shared.paused.load(Ordering::Acquire);
         let settings = self.settings();
         self.shared.policy.update(active && settings.send);
         self.shared.receive_policy.update(active && settings.receive);
-        let retired = self.shared.transfers.replace();
         let target = self.shared.native_target.lock().unwrap().take();
         self.shared.native.cancel_all();
         self.shared.links.cancel_all();
         self.shared.links.pause_changed(!active);
         let generation = self.shared.generation.load(Ordering::Acquire);
         drop(change);
-        retired.reset();
+        finish_transfers();
         if let Some((_, remote)) = target {
             remote.cancel();
         }
@@ -276,9 +278,22 @@ impl ClipHandle {
         let _ = self.tx.send(Input::FetchFiles);
     }
     pub fn cancel_files(&self) {
-        let target = self.shared.native_target.lock().unwrap().clone();
-        if let Some((_, remote)) = target {
-            remote.cancel();
+        // This legacy command has no batch token. Never revoke a text reader
+        // or a provider refusal, neither of which has a live file transfer.
+        let remote = {
+            let target = self.shared.native_target.lock().unwrap();
+            let Some((_, remote)) = target.as_ref() else { return };
+            if !self.shared.transfer.lock().unwrap().as_ref().is_some_and(|status| {
+                matches!(
+                    status.phase,
+                    FileTransferPhase::Pending | FileTransferPhase::Downloading
+                )
+            }) {
+                return;
+            }
+            remote.clone()
+        };
+        if remote.cancel() {
             let _ = self.tx.send(Input::CancelFiles(remote.batch_id()));
         }
     }
@@ -533,10 +548,10 @@ impl Task {
             return true;
         }
         self.fault = Some(dto::ResourceFaultCode::BackendFailed);
+        self.shared.transfers.replace().reset();
         self.shared.policy.update(false);
         self.shared.history.clear();
         self.shared.receive_policy.update(false);
-        self.shared.transfers.replace().reset();
         self.shared.native.cancel_all();
         let target = self.shared.native_target.lock().unwrap().take();
         if let Some((_, remote)) = target {
@@ -666,10 +681,10 @@ impl Task {
             Ok(offer) => offer,
             Err(_) => {
                 self.capture_discard(D::OrderingFailure, count);
+                self.shared.transfers.replace().reset();
                 self.shared.policy.update(false);
                 self.shared.history.clear();
                 self.shared.receive_policy.update(false);
-                self.shared.transfers.replace().reset();
                 self.shared.native.cancel_all();
                 self.streams.set_offer(None);
                 return;

@@ -25,10 +25,12 @@ impl Namespace for Remote {
         self.start_delivery();
     }
     fn cancel_native_delivery(&self) {
+        // Retire this attempt before the cache read's cancellation can wake
+        // its worker. Only this native cache path also stops linked readers.
+        self.cancel();
         if let Some(files) = &self.0.files {
             files.cancel_receiving();
         }
-        self.cancel();
     }
     fn native_lease(&self) -> io::Result<crate::content::namespace::NativeLease> {
         self.files()?.native()?.lease()

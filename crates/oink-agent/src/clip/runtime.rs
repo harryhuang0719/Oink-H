@@ -263,12 +263,15 @@ impl Task {
                     Some(Input::FetchFiles)=>self.fetch(),
                     Some(Input::FetchTransfer(request))=>self.fetch_transfer(request),
                     Some(Input::CancelFiles(batch))=>{
-                        if let Some(id) = self.current_id() && self.current_batch(id) == Some(batch) {
+                        if let Some(id) = self.current_id() && self.current_batch(id) == Some(batch)
+                            && self.provider_retry != Some(id) {
                             self.cancel_native_write();
                             self.fetch_requested = None;
                             self.cancelled = Some(id);
-                            if let Some(mut status) = handle.transfer() {
+                            if let Some(mut status) = handle.transfer()
+                                && matches!(status.phase, FileTransferPhase::Pending | FileTransferPhase::Downloading) {
                                 status.phase = FileTransferPhase::Cancelled;
+                                status.message = None;
                                 self.set_transfer(Some(status));
                             }
                         }

@@ -7,13 +7,22 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 // A grant request is observable before a native provider or disk is needed.
 // Hold it open until cancelled so concurrent delivery order is deterministic.
-struct Stalled(u8, UnboundedSender<u8>);
+struct Stalled(u8, UnboundedSender<u8>, tokio::sync::watch::Sender<bool>);
 impl BulkLink for Stalled {
     fn bind(self: Arc<Self>, _: DeviceId, _: ClipId) -> Arc<dyn BulkLink> {
         self
     }
     fn supports_cloud_links(&self) -> bool {
         true
+    }
+    fn is_cancelled(&self) -> bool {
+        *self.2.borrow()
+    }
+    fn cancelled(&self) -> BoxFuture<'_, ()> {
+        let mut stop = self.2.subscribe();
+        Box::pin(async move {
+            let _ = stop.wait_for(|cancelled| *cancelled).await;
+        })
     }
     fn open(&self, _: DeviceId) -> BoxFuture<'_, io::Result<Box<dyn BulkChannel>>> {
         Box::pin(async {
@@ -41,7 +50,16 @@ impl namespace::NativeFiles for Stalled {
     }
 }
 fn offer(queue: &Arc<FileQueue>, opened: &UnboundedSender<u8>, n: u8, visible: bool) -> Remote {
-    let link = Arc::new(Stalled(n, opened.clone()));
+    offer_on(queue, opened, n, visible, tokio::sync::watch::channel(false).0)
+}
+fn offer_on(
+    queue: &Arc<FileQueue>,
+    opened: &UnboundedSender<u8>,
+    n: u8,
+    visible: bool,
+    stop: tokio::sync::watch::Sender<bool>,
+) -> Remote {
+    let link = Arc::new(Stalled(n, opened.clone(), stop));
     let remote = Remote::new(
         Path::new("unused"),
         BatchId([n; 16]),
@@ -113,6 +131,13 @@ async fn native_and_explicit_demand_share_fifo_without_starting_undemanded_offer
     assert!(queue.cancel(fourth.batch_id()));
     assert!(!queue.cancel(fourth.batch_id()));
     assert_eq!(fourth.progress().borrow().phase, TransferPhase::Cancelled);
+    let cancelled = queue
+        .snapshot()
+        .into_iter()
+        .find(|row| row.batch == fourth.batch_id())
+        .unwrap();
+    assert_eq!(cancelled.progress.failure, Some(Unavailable::Cancelled));
+    assert!(!cancelled.progress.enumerating);
     assert!(queue.snapshot()[2].queued);
     assert!(queue.snapshot()[3].queued);
     tokio::task::yield_now().await;
@@ -130,6 +155,58 @@ async fn native_and_explicit_demand_share_fifo_without_starting_undemanded_offer
     queue.reset();
     assert_eq!(third.progress().borrow().phase, TransferPhase::Cancelled);
     assert_eq!(fifth.progress().borrow().phase, TransferPhase::Cancelled);
+    assert!(queue.snapshot().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_owns_running_waiting_private_and_pending_batches_before_transport_withdrawal() {
+    let (tx, mut opened) = unbounded_channel();
+    let stop = tokio::sync::watch::channel(false).0;
+    let queue = Arc::new(FileQueue::default());
+    let first = offer_on(&queue, &tx, 1, true, stop.clone());
+    assert!(queue.fetch(first.batch_id()));
+    assert_eq!(next(&mut opened).await, 1);
+    let private = offer_on(&queue, &tx, 2, false, stop.clone());
+    private.start_native_delivery();
+    assert_eq!(next(&mut opened).await, 2);
+    let waiting = offer_on(&queue, &tx, 3, true, stop.clone());
+    assert!(queue.fetch(waiting.batch_id()));
+    let pending = offer_on(&queue, &tx, 4, true, stop.clone());
+    assert!(first.in_use() && private.in_use() && waiting.in_use());
+    assert!(stop.receiver_count() > 0);
+
+    let finish = queue.begin_reset();
+    // Run the actual worker cancellation branch before the owner is allowed
+    // to clean up native readers. This is a barrier, not a scheduling delay.
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), stop.closed())
+        .await
+        .unwrap();
+    assert!(queue.snapshot().is_empty());
+    assert!(!queue.fetch(pending.batch_id()));
+    assert!(!queue.cancel(first.batch_id()));
+    assert!(opened.try_recv().is_err());
+
+    let resumed = Arc::new(FileQueue::default());
+    let fresh = offer(&resumed, &tx, 5, true);
+    assert!(resumed.fetch(fresh.batch_id()));
+    assert_eq!(next(&mut opened).await, 5);
+    finish();
+    for remote in [&first, &private, &waiting, &pending] {
+        let progress = remote.progress().borrow().clone();
+        assert_eq!(progress.phase, TransferPhase::Cancelled);
+        assert_eq!(progress.failure, Some(Unavailable::Cancelled));
+        assert!(!progress.enumerating);
+        assert!(remote.receipt().is_none());
+        assert!(!remote.cancel());
+        assert!(!remote.start_delivery());
+    }
+    assert_eq!(resumed.snapshot().len(), 1);
+    assert!(fresh.in_use());
+    assert!(resumed.cancel(fresh.batch_id()));
+    let late = offer(&queue, &tx, 6, true);
+    assert!(!late.start_delivery());
+    assert_eq!(late.progress().borrow().phase, TransferPhase::Cancelled);
     assert!(queue.snapshot().is_empty());
 }
 
@@ -171,6 +248,11 @@ async fn capacity_and_cleanup_are_per_receiver_and_private_rows_never_leak() {
     assert!(!queue.fetch(overflow.batch_id()));
     assert!(!overflow.start_delivery());
     assert_eq!(overflow.progress().borrow().failure, Some(Unavailable::LimitExceeded));
+    assert!(!overflow.cancel(), "a real failure already owns the outcome");
+    let failed = queue.snapshot().pop().unwrap();
+    assert_eq!(failed.batch, overflow.batch_id());
+    assert_eq!(failed.progress.phase, TransferPhase::Failed);
+    assert_eq!(failed.progress.failure, Some(Unavailable::LimitExceeded));
     let other = Arc::new(FileQueue::default());
     let independent = offer(&other, &tx, 12, true);
     assert!(other.fetch(independent.batch_id()));

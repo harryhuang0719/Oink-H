@@ -126,11 +126,11 @@ impl Remote {
                     {
                         remote.record_delivery(crate::timing::Outcome::Completed);
                         *remote.0.receipt.lock().unwrap() = Some(receipt);
-                        remote.finish_queue(super::super::TransferPhase::Stored);
                         remote.update_progress(true, |p| {
                             p.phase = super::super::TransferPhase::Stored;
                             p.enumerating = false;
                         });
+                        remote.finish_queue(super::super::TransferPhase::Stored);
                     }
                 }
                 Err(error) => remote.fail_delivery(reason(&error)),
@@ -250,11 +250,12 @@ impl Remote {
             files.cancel();
         }
         self.wake_readers(failure);
-        self.finish_queue(super::super::TransferPhase::Failed);
         self.update_progress(false, |p| {
             p.phase = super::super::TransferPhase::Failed;
             p.failure = Some(failure);
+            p.enumerating = false;
         });
+        self.finish_queue(super::super::TransferPhase::Failed);
     }
     async fn begin_delivery(&self) -> io::Result<()> {
         let demand = *self.0.demand.lock().unwrap();

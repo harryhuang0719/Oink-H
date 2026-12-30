@@ -74,6 +74,8 @@ fn rich_text_readers_do_not_create_a_waiting_file_transfer() {
             );
             b.fetch_clipboard_files().unwrap();
             handle.settle().await;
+            b.cancel_clipboard_files().unwrap();
+            handle.settle().await;
             assert!(b.clipboard_transfer().unwrap().is_none());
             assert_eq!(
                 handle
@@ -88,7 +90,7 @@ fn rich_text_readers_do_not_create_a_waiting_file_transfer() {
                     .borrow()
                     .phase,
                 content::TransferPhase::Offered,
-                "the file-only CLI must not start an empty delivery for rich text"
+                "file controls must neither start a download nor cancel the rich-text reader"
             );
             b.unsubscribe(subscription);
             a.shutdown().await;
@@ -155,6 +157,12 @@ fn file_offer_has_initial_items_and_late_progress_cannot_restore_a_retired_offer
             let entry = &queue.entries[0];
             assert_eq!(entry.phase, Phase::Failed);
             assert!(!entry.can_fetch && !entry.can_cancel);
+            b.cancel_clipboard_files().unwrap();
+            handle.settle().await;
+            assert_eq!(
+                b.clipboard_transfer().unwrap().unwrap().phase,
+                FileTransferPhase::Failed
+            );
             assert!(
                 b.clipboard_transfers(TransferAction::Fetch { id: entry.id.clone() })
                     .is_err()
@@ -369,6 +377,8 @@ fn queue_targets_the_attempt_across_new_copies_pause_and_resume() {
             drop(release_next);
             drop(next_owner);
             assert_eq!(remote.progress().borrow().phase, content::TransferPhase::Cancelled);
+            assert_eq!(remote.progress().borrow().failure, Some(Unavailable::Cancelled));
+            assert!(remote.receipt().is_none());
             assert_eq!(
                 list(),
                 TransferQueue {
@@ -688,6 +698,11 @@ fn delayed_native_publication_cannot_reset_completed_delivery_to_waiting() {
             );
             assert!(!entry.can_fetch && !entry.can_cancel);
             assert!(!serde_json::to_string(&queue).unwrap().contains("source.bin"));
+            b.cancel_clipboard_files().unwrap();
+            handle.settle().await;
+            assert_eq!(b.clipboard_transfer().unwrap().unwrap().phase, FileTransferPhase::Ready);
+            assert_eq!(b.clipboard_transfers(TransferAction::List {}).unwrap(), queue);
+            assert!(remote.receipt().is_some());
             a.shutdown().await;
             b.shutdown().await;
         },
