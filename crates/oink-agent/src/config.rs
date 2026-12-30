@@ -964,10 +964,17 @@ mod tests {
     }
 
     #[test]
-    fn injected_input_forwarding_defaults_on_and_persists_only_locally() {
+    fn injected_input_forwarding_requires_local_consent_and_survives_upgrade() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = AgentConfig::load_from(dir.path()).unwrap();
-        assert!(config.settings.routing.forward_injected_input);
+        assert!(!config.settings.routing.forward_injected_input);
+        config.save().unwrap();
+        let mut old = stored(dir.path());
+        old["local"]["routing"] = serde_json::json!({"forward_wheel_by_lines":false});
+        std::fs::write(config.settings_path(), serde_json::to_vec(&old).unwrap()).unwrap();
+        config = AgentConfig::load_from(dir.path()).unwrap();
+        assert!(!config.settings.routing.forward_injected_input);
+        assert!(!config.settings.routing.forward_wheel_by_lines);
         config.save().unwrap();
         assert!(
             stored(dir.path())["local"]["routing"]
@@ -1056,8 +1063,8 @@ mod tests {
             let reloaded = AgentConfig::load_from(dir.path()).unwrap();
             assert_eq!(reloaded.settings.routing.quicker_compat, enabled);
             assert!(
-                reloaded.settings.routing.forward_injected_input,
-                "do not pin sibling defaults"
+                !reloaded.settings.routing.forward_injected_input,
+                "Quicker compatibility must not admit other applications' input"
             );
             let mut raw = stored(dir.path());
             assert_eq!(raw["local"]["routing"]["quicker_compat"], enabled);

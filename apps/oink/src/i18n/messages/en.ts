@@ -358,7 +358,7 @@ export const en = {
   "指针离开本机时，接管前台应用，避免本机运行读取物理按键的应用时，按键同时在两边生效。若部分应用在指针离开后行为异常，可关闭此开关。": "When the pointer leaves this computer, take the foreground to prevent apps that read physical input from responding on both devices at once. Turn this off if an app behaves unexpectedly after the pointer leaves.",
   "前台 窗口 游戏 捕获 点击 按键 全屏": "foreground window game capture clicks keys fullscreen",
   "转发程序注入的输入": "Forward injected input",
-  "关闭时，用本机控制其它设备时，本机其它程序注入的输入不转发至被控设备": "When off, input that other apps on this computer inject stays here while you control another device",
+  "使用 UU 远程时请保持关闭。模拟键鼠只控制本机，实体键鼠仍可跨屏。": "Leave this off for UU Remote. Simulated input stays on this PC. Your physical keyboard and mouse can still control other devices.",
   "程序 注入 输入 转发 模拟 自动化 宏 辅助功能 SendInput computer use": "injected input forwarding synthetic automation macro accessibility SendInput computer use",
   "Quicker 兼容模式": "Quicker compatibility mode",
   "使本机被控制时 Quicker 能正常使用": "Lets Quicker work while this computer is being controlled",

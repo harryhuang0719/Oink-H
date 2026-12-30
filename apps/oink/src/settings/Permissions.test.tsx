@@ -36,7 +36,7 @@ it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('shows low-latency network
   const win=render(view(initial,'',vi.fn(),undefined,'win'));
   expect(win.container.querySelector('[data-item="lowLatencyNetwork"]')).toBeNull();
 });
-it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('shows default-on external forwarding only on Windows and searches it in %s', language => {
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('lets Windows users find UU Remote and opt in to external forwarding in %s', language => {
   setLanguage(language);
   const set=vi.fn();
   const {container,unmount}=render(view(initial,'',vi.fn(),undefined,'win',{...prefs,set}));
@@ -44,19 +44,21 @@ it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('shows default-on external
   expect(row).not.toBeNull();
   expect(row.classList.contains('ok-row--stack')).toBe(false);
   const control=within(row).getByRole('switch') as HTMLInputElement;
-  expect(control.checked).toBe(true);
+  expect(control.checked).toBe(false);
   fireEvent.click(control);
-  expect(set).toHaveBeenCalledWith('forwardInjectedInput',false);
+  expect(set).toHaveBeenCalledExactlyOnceWith('forwardInjectedInput',true);
   const item=sectionsFor('win').flatMap(section=>section.items).find(item=>item.id==='forwardInjectedInput')!;
   if(language==='en') {
     expect(item.label).toBe('Forward injected input');
-    expect(item.desc).toBe('When off, input that other apps on this computer inject stays here while you control another device');
+    expect(item.desc).toContain('Leave this off for UU Remote');
   } else if(language==='zh-Hans') {
     expect(item.label).toBe('转发程序注入的输入');
-    expect(item.desc).toBe('关闭时，用本机控制其它设备时，本机其它程序注入的输入不转发至被控设备');
+    expect(item.desc).toContain('UU 远程');
   } else expect(item.label).not.toBe('转发程序注入的输入');
-  const found=searchSections('win','SendInput').get('input');
-  expect(found==='all'||found?.has('forwardInjectedInput')).toBe(true);
+  for (const term of ['SendInput','UU Remote',...(language==='zh-Hans'?['UU远程']:[])]) {
+    const found=searchSections('win',term).get('input');
+    expect(found==='all'||found?.has('forwardInjectedInput')).toBe(true);
+  }
   unmount();
   const mac=render(view());
   expect(mac.container.querySelector('[data-item="forwardInjectedInput"]')).toBeNull();

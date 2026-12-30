@@ -994,8 +994,8 @@ fn local_contacts_capability_and_effective_preference_recover() {
         }
         assert!(a.input_settings().unwrap().mac_scroll_feel);
         assert!(b.input_settings().unwrap().mac_scroll_feel);
-        assert!(a.input_settings().unwrap().forward_injected_input);
-        assert!(b.input_settings().unwrap().forward_injected_input);
+        assert!(!a.input_settings().unwrap().forward_injected_input);
+        assert!(!b.input_settings().unwrap().forward_injected_input);
         assert!(!a.input_settings().unwrap().take_foreground_on_leave);
         assert!(!b.input_settings().unwrap().take_foreground_on_leave);
         for enabled in [false, true] {
@@ -1019,7 +1019,7 @@ fn local_contacts_capability_and_effective_preference_recover() {
                 !b.input_settings().unwrap().take_foreground_on_leave,
                 "must not propagate to peer"
             );
-            assert!(b.input_settings().unwrap().forward_injected_input);
+            assert!(!b.input_settings().unwrap().forward_injected_input);
         }
         for enabled in [true, false] {
             let node = a.clone();
@@ -1049,7 +1049,7 @@ fn local_contacts_capability_and_effective_preference_recover() {
                 serde_json::from_slice(&std::fs::read(configs[0].data_dir.join("settings.json")).unwrap()).unwrap();
             assert_eq!(stored["local"]["routing"]["forward_injected_input"], enabled);
             assert!(
-                b.input_settings().unwrap().forward_injected_input,
+                !b.input_settings().unwrap().forward_injected_input,
                 "capture preference must not propagate to peer"
             );
         }

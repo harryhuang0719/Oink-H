@@ -4,7 +4,7 @@
 
 **One keyboard and mouse for your Mac and PC.** Move across the edge of the screen to work in native Windows apps. When you need more room on the Mac, use the same PC as an extra Mac display. Switch back to Windows without disconnecting the display.
 
-**Unofficial modification** of [Oink v0.3.8](https://github.com/oinkvm/oink/tree/28899575d79074fdd14900156616517710142b63), with extended display support adapted from [Meldow v0.4.9](https://github.com/musterkill007/meldow/tree/d520b1fd828c580e6f79855b675b00ff0a2fccbc). Neither upstream project endorses this fork. This guide covers **`0.9.7-inhouse.1`**.
+**Unofficial modification** of [Oink v0.3.8](https://github.com/oinkvm/oink/tree/28899575d79074fdd14900156616517710142b63), with extended display support adapted from [Meldow v0.4.9](https://github.com/musterkill007/meldow/tree/d520b1fd828c580e6f79855b675b00ff0a2fccbc). Neither upstream project endorses this fork. This guide covers **Windows `0.9.8-inhouse.1` and Mac `0.9.7-inhouse.1`**.
 
 [Feature guide](#feature-guide) · [Install or upgrade](#install-or-upgrade) · [Pair devices](#pair-devices) · [Shortcuts](#shortcuts) · [Performance and troubleshooting](#performance-and-troubleshooting)
 
@@ -26,7 +26,7 @@
 | Restore a working arrangement | [Save a work scene](#windows-and-work-scenes) and select it again later | Start from the Mac; moves only the original open windows |
 | Find out why scrolling feels slow | Check [Display performance](#performance-and-troubleshooting) during motion | Readings depend on both versions |
 
-Oink provides LAN input sharing, screen layouts, clipboard, drag and drop, and audio routing. Oink-H adds menu bar and tray controls, pointer and network pacing improvements, an extended Mac desktop, diagnostics on both ends, and Mac window management. **New in 0.9.7:** an incoming file queue, faster LAN retries, and a longer recovery window for an interrupted extended desktop.
+Oink provides LAN input sharing, screen layouts, clipboard, drag and drop, and audio routing. Oink-H adds menu bar and tray controls, pointer and network pacing improvements, an extended Mac desktop, diagnostics on both ends, and Mac window management. **New in 0.9.8 for Windows:** simulated input stays on the PC by default, even while your physical keyboard and mouse control a Mac. No Mac upgrade is needed.
 
 ## Install or upgrade
 
@@ -37,15 +37,9 @@ This build uses manual updates. **Finish transfers and upgrade in place to keep 
 | Mac | Apple silicon, macOS 14.2 or later. Intel Macs are untested | Use a trusted local Oink-H build. The current Mac build is Apple Development signed, not notarized. The Windows run below does not publish a general-purpose Mac installer |
 | Windows | x64, Windows 11 or Windows 10 1809 (17763) or later. Windows 10 before 22H2 is untested. Some LTSC systems need the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) | Sign in to GitHub, download the [Windows x64 build](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml), extract it and verify the MSI. Double-click it normally, not as administrator. Let Setup request elevation. Keep the login option if desired. The Start menu entry may still say `Oink` |
 
-**Windows build 907001** · [Installer ZIP](https://github.com/harryhuang0719/Oink-H/actions/runs/52685287960/artifacts/18215280173) · [App and WiX sources](https://github.com/harryhuang0719/Oink-H/actions/runs/52685287960/artifacts/18213414094) · [Build summary](https://github.com/harryhuang0719/Oink-H/actions/runs/52685287960) · [Source `7635dbe`](https://github.com/harryhuang0719/Oink-H/tree/7635dbea81d99650cd42db63bafed7db9a1a8841)
+**Windows build 908001** · [Windows x64 builds](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml) · Choose a successful run for `0.9.8-inhouse.1` and download its installer ZIP and `sources` together. The latter contains both the application and WiX sources.
 
-These GitHub Actions artifacts are scheduled to expire on 2027-03-30. If unavailable, use a successful [Oink-H Windows x64 run](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml) with its own matching checksums and `sources` artifact. Do not substitute an upstream release.
-
-`Oink-0.9.7-inhouse.1-windows-x64.msi` is unsigned. Compare the SHA-256 of the **extracted MSI** (not the ZIP) with the build summary, `SHA256SUMS` and `release.json`. Check `source_commit` against the selected run. Setup must identify itself as `Oink-H: modified build of Oink`. Stop if the source or digest differs.
-
-```text
-8cb81177daa784ddcc3e09ea5d31786cd1b6af80bf10047e1f5533b6b30f7721
-```
+`Oink-0.9.8-inhouse.1-windows-x64.msi` is unsigned. Compare the SHA-256 of the **extracted MSI** (not the ZIP) with the build summary, `SHA256SUMS` and `release.json`. Check `source_commit` against the selected run. Setup must identify itself as `Oink-H: modified build of Oink`. Stop if the source or digest differs.
 
 ## Pair devices
 
@@ -61,6 +55,13 @@ These GitHub Actions artifacts are scheduled to expire on 2027-03-30. If unavail
 - **Control feel:** Use corner guards and crossing resistance to prevent accidental transitions. Adjust remote pointer speed by device or screen. Set pointer trails, scroll direction, lines per wheel event and modifier mappings with per-device overrides. Windows can use native touchpad events, multi-finger gestures or shortcut mapping where supported. Windows touchpads as input sources have limited testing.
 - **Latency and compatibility:** Cap outgoing pointer motion at 125, 250 or 500 Hz, or leave it unlimited, from the menu bar or tray. Start at 125 Hz or try 250 Hz for a high-polling mouse. This is not video FPS and does not limit relative game input. macOS can request low-latency networking. Game mode supports automatic detection or manually selected relative motion. Windows has options for foreground handling, injected input and Quicker compatibility.
 - **Daily use:** Change the device name, notifications, theme, accent and motion. The interface supports English, Simplified and Traditional Chinese, Japanese, Korean and Brazilian Portuguese. Keep the display awake while using another device, or propagate manual locking. Automatic unlock requires separate enrollment on the receiving computer and stores its login password encrypted locally. Synchronized unlock applies only to enrolled devices. Windows Hello-only sign-in is incompatible with automatic unlock.
+
+### Use UU Remote on Windows
+
+On the Windows PC, search **Settings → Input** for `UU Remote`. Leave **Forward injected input** off. The switch affects all apps that simulate keyboard and mouse input, including macros. An explicit setting from an older version is preserved. Release any held keys or buttons before switching.
+
+- With the shared pointer on the Mac, use UU Remote to move, click, drag, scroll and type in a Windows app. Input marked by Windows as simulated stays on the PC without moving group focus or triggering Oink-H sharing shortcuts. Physical devices still follow the shared layout. You do not need to pause Oink-H.
+- If a keyboard or mouse driver reports its events as hardware, Oink-H cannot distinguish them from your physical devices. Try turning off [UU mouse simulation](https://uuyc.163.com/blog/guide-gamer-20250708.html) for desktop work. If necessary, set the affected PC device to **Local** in its device menu. That also keeps the corresponding physical device local until you restore **Shared**. If another window takes focus, turn off **Take the foreground when the pointer leaves**.
 
 ## Clipboard and files
 
@@ -208,6 +209,7 @@ Use matching builds when possible. Older peers may hide controls or measurements
 | 0.9.4 / 0.9.5 | 0.9.4 adds Windows receive details, viewer pinning and the higher-rate 2560×1600 option. 0.9.5 adds Mac tiling and work scenes |
 | 0.9.6 | Install on each device where you want local history. Mac login recovery, app matching and smart arrangement do not require an update to a working 0.9.5 viewer |
 | 0.9.7 | Install on the receiver for its file queue. Update both ends for the full 30-second desktop recovery window; an older peer may still time out at 8 seconds |
+| 0.9.8 | Windows-only remote control fix. Keep the Mac on 0.9.7. No new pairing or protocol upgrade |
 
 Report problems in [this fork’s Issues](https://github.com/harryhuang0719/Oink-H/issues) with both versions, OS versions, connection type, resolution and steps to reproduce. **Settings → Diagnostics → Save diagnostics** exports local records. Check for sensitive information before posting. Crash and performance reporting is off by default; see [Privacy](PRIVACY.md).
 

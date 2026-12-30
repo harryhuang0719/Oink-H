@@ -4,7 +4,7 @@
 
 **一套键鼠操作 Mac 和 Windows。** 平时把指针推过屏幕边缘，就能在 Mac 和 Windows 各自的应用里工作；需要更多桌面空间时，把 Windows 屏幕临时变成 Mac 的扩展屏，直接拖入 Mac 窗口。切回 Windows 不用断开扩展屏。
 
-这是基于 [Oink v0.3.8](https://github.com/oinkvm/oink/tree/28899575d79074fdd14900156616517710142b63) 的**非官方修改版**，扩展屏改编自 [Meldow v0.4.9](https://github.com/musterkill007/meldow/tree/d520b1fd828c580e6f79855b675b00ff0a2fccbc)。当前说明对应 **`0.9.7-inhouse.1`**。两个上游项目均未为本项目背书。
+这是基于 [Oink v0.3.8](https://github.com/oinkvm/oink/tree/28899575d79074fdd14900156616517710142b63) 的**非官方修改版**，扩展屏改编自 [Meldow v0.4.9](https://github.com/musterkill007/meldow/tree/d520b1fd828c580e6f79855b675b00ff0a2fccbc)。当前说明对应 **Windows `0.9.8-inhouse.1` 与 Mac `0.9.7-inhouse.1`**。两个上游项目均未为本项目背书。
 
 [功能全览](#功能全览) · [安装与升级](#安装与升级) · [首次配对](#首次配对) · [快捷键](#快捷键) · [性能与排障](#性能与排障)
 
@@ -26,7 +26,7 @@
 | 一键换回整套窗口位置 | [工作场景](#窗口与工作场景)保存多屏摆位，也可撤销上次切换 | 从 Mac 开启扩展屏；只重排仍打开的窗口 |
 | 判断卡在网络、采集还是显示 | [扩展屏性能](#性能与排障)看实时链路，设置里看最近 5 分钟曲线 | 旧版对端可能缺少部分读数 |
 
-原版 Oink 提供局域网键鼠、布局、剪贴板、拖放和音频共享。Oink-H 在此基础上增加了菜单栏与托盘快捷操作、跨屏输入和网络抖动处理、Mac 扩展屏、两端性能诊断，以及 Mac 窗口管理。**0.9.7 新增**文件传输队列，改进局域网重试和拥堵时的键鼠响应，并延长扩展屏的断线恢复时间。
+原版 Oink 提供局域网键鼠、布局、剪贴板、拖放和音频共享。Oink-H 在此基础上增加了菜单栏与托盘快捷操作、跨屏输入和网络抖动处理、Mac 扩展屏、两端性能诊断，以及 Mac 窗口管理。**Windows 0.9.8 新增**：默认把远控软件模拟的键鼠留在 Windows。实体键鼠照常跨屏，Mac 无需升级。
 
 ## 安装与升级
 
@@ -37,15 +37,9 @@
 | Mac | Apple Silicon，macOS 14.2 及以上。未验证 Intel Mac | 使用可信的 Oink-H 本机构建。本次为 Apple Development 签名，未经公证；下方 Windows 构建不含通用 Mac 安装包 |
 | Windows | x64，Windows 11 或 Windows 10 1809（17763）及以上；早于 22H2 的 Windows 10 未实测。部分 LTSC 需另装 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) | 登录 GitHub 下载 [Windows x64 安装包](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml)，解压并校验 MSI。双击安装，让安装器申请授权，不要用「以管理员身份运行」。保留登录启动选项。开始菜单可能仍显示 `Oink` |
 
-**Windows 构建 907001** · [安装包 ZIP](https://github.com/harryhuang0719/Oink-H/actions/runs/52685287960/artifacts/18215280173) · [项目与 WiX 源码](https://github.com/harryhuang0719/Oink-H/actions/runs/52685287960/artifacts/18213414094) · [构建记录](https://github.com/harryhuang0719/Oink-H/actions/runs/52685287960) · [源码 `7635dbe`](https://github.com/harryhuang0719/Oink-H/tree/7635dbea81d99650cd42db63bafed7db9a1a8841)
+**Windows 构建 908001** · [Windows x64 构建记录](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml) · 选择 `0.9.8-inhouse.1` 的成功构建，下载该次运行的安装包 ZIP 及 `sources` 源码包（含应用与 WiX）。
 
-本次 GitHub Actions 产物预计 2027-03-30 到期。若失效，请选择成功的 [Oink-H Windows x64 构建](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml)，使用同次运行的校验值和 `sources` 源码包，不要改装上游版本。
-
-`Oink-0.9.7-inhouse.1-windows-x64.msi` 未签名。核对**解压后的 MSI**（不是 ZIP）的 SHA-256 与构建摘要、`SHA256SUMS`、`release.json` 是否一致。`source_commit` 应与该次构建的提交匹配。安装向导应显示 `Oink-H: modified build of Oink`；来源不明或校验不一致时不要安装。
-
-```text
-8cb81177daa784ddcc3e09ea5d31786cd1b6af80bf10047e1f5533b6b30f7721
-```
+`Oink-0.9.8-inhouse.1-windows-x64.msi` 未签名。核对**解压后的 MSI**（不是 ZIP）的 SHA-256 与构建摘要、`SHA256SUMS`、`release.json` 是否一致。`source_commit` 应与该次构建的提交匹配。安装向导应显示 `Oink-H: modified build of Oink`；来源不明或校验不一致时不要安装。
 
 ## 首次配对
 
@@ -61,6 +55,13 @@
 - **手感**：角落屏蔽和跨屏阻力减少误穿；可按设备、按屏幕调远程指针速度。支持鼠标尾迹、滚轮反转、按行滚动、跨系统修饰键映射及按设备覆盖。Windows 可选原生触控板事件、多指手势或快捷键映射；Windows 触摸板作为输入源的手势未经充分测试。
 - **延迟与兼容**：菜单栏或托盘可调整本机控制其他设备时的指针发送上限（125 / 250 / 500 Hz 或不限）。普通鼠标可从 125 Hz 试起，高回报率鼠标可试 250 Hz。这不影响游戏相对移动，也不是视频帧率。Mac 可请求低延迟网络；游戏模式可自动识别或手动切换相对鼠标输入。Windows 另有前台接管、程序注入输入转发和 Quicker 兼容选项。
 - **日常设置**：可改设备名、通知级别、主题、强调色和动画，支持简繁中文、英语、日语、韩语、巴西葡萄牙语。可在别处操作时保持本机常亮，或选择同步手动锁屏。自动解锁需在目标机单独启用，登录密码加密保存在本机；同步解锁只作用于已启用的设备。Windows 仅允许 Hello 登录时不可用。
+
+### 在 Windows 上使用 UU 远程
+
+在 Windows 的「设置 → 键鼠」搜索 `UU 远程`，保持「转发程序注入的输入」关闭。这个开关也影响宏等其他软件的模拟输入。旧版中手动设置过的值会保留。切换前先松开按键和鼠标按钮。
+
+- 让共享指针停在 Mac，用 UU 在 Windows 应用里移动、点击、拖动、滚动和打字。Windows 标为模拟输入的键鼠操作留在本机，不抢走共享焦点，也不触发 Oink-H 跨屏快捷键。实体键鼠按原布局跨屏，不必暂停 Oink-H。
+- 如果驱动把输入上报成实体键鼠，Oink-H 无法仅凭该标记区分。桌面办公时可先关闭 UU 的[仿真鼠标](https://uuyc.163.com/blog/guide-gamer-20250708.html)。必要时在 Windows 设备菜单把受影响的键盘或鼠标设为「本地」，对应实体设备也会暂时留在本机，用完改回「共享」。若输入焦点被抢走，关闭「指针离开时接管前台」。
 
 ## 剪贴板与文件
 
@@ -202,6 +203,7 @@
 | 0.9.4 / 0.9.5 | 0.9.4 增加 Windows 接收详情、窗口置顶和 2560×1600 高帧率选项；0.9.5 在 Mac 增加窗口平铺与工作场景 |
 | 0.9.6 | 需要在哪台设备查看历史，就在哪台升级。Mac 的登录重连、按应用匹配和智能排列不要求已能正常扩展的 Windows 0.9.5 同步升级 |
 | 0.9.7 | 在接收端升级即可使用本机队列。两端都升级才能获得最长 30 秒的扩展屏恢复时间；旧端可能仍在 8 秒后结束会话 |
+| 0.9.8 | 只需升级 Windows，Mac 保留 0.9.7 即可。远控软件模拟的输入默认不跨屏，无需重新配对 |
 
 如需反馈，请在[本仓库 Issues](https://github.com/harryhuang0719/Oink-H/issues)注明两端版本、系统、连接方式、分辨率和复现步骤。「设置 → 诊断 → 保存诊断包」可导出本地记录，公开前先检查敏感信息。崩溃与性能上报默认关闭，详见[隐私说明](PRIVACY.md)。
 

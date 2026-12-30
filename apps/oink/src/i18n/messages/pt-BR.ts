@@ -362,7 +362,7 @@ export const ptBR: Catalog = {
   "指针离开本机时，接管前台应用，避免本机运行读取物理按键的应用时，按键同时在两边生效。若部分应用在指针离开后行为异常，可关闭此开关。": "Quando o ponteiro sai deste computador, o Oink assume o primeiro plano para que apps que leem as teclas físicas não respondam nos dois lados ao mesmo tempo. Desative se algum app se comportar de forma estranha depois que o ponteiro sair.",
   "前台 窗口 游戏 捕获 点击 按键 全屏": "primeiro plano janela jogo captura cliques teclas tela cheia",
   "转发程序注入的输入": "Encaminhar entrada simulada",
-  "关闭时，用本机控制其它设备时，本机其它程序注入的输入不转发至被控设备": "Quando desativado, a entrada simulada por outros apps deste computador não é enviada ao dispositivo que você está controlando",
+  "使用 UU 远程时请保持关闭。模拟键鼠只控制本机，实体键鼠仍可跨屏。": "Quando desativado, a entrada simulada por outros apps deste computador não é enviada ao dispositivo que você está controlando",
   "程序 注入 输入 转发 模拟 自动化 宏 辅助功能 SendInput computer use": "entrada simulada injetada encaminhar automação macro acessibilidade SendInput computer use",
   "Quicker 兼容模式": "Modo de compatibilidade com o Quicker",
   "使本机被控制时 Quicker 能正常使用": "Permite que o Quicker funcione enquanto este computador é controlado",

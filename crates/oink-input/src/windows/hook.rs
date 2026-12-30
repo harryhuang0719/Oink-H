@@ -308,7 +308,7 @@ struct State {
     touchpad: super::touchpad::Touchpad,
     raw_capture: super::raw_capture::RawCapture,
     relative_requested: bool,
-    touch_uncovered: bool,
+    native_uncovered: bool,
     handler: EventHandler,
     mode: CaptureMode,
     park: POINT,
@@ -812,7 +812,7 @@ fn run(
                 touchpad: super::touchpad::Touchpad::new(),
                 raw_capture: super::raw_capture::RawCapture::default(),
                 relative_requested: false,
-                touch_uncovered: false,
+                native_uncovered: false,
                 drag_anchor: None,
                 handler,
                 mode: CaptureMode::Local,
@@ -1572,7 +1572,7 @@ impl State {
 
     /// 执行模式切换（在钩子回调里调用；兜底定时器除外）。
     fn execute(&mut self, t: Transition, via: Via) {
-        self.touch_uncovered = false;
+        self.native_uncovered = false;
         if matches!(t, Transition::Local(_)) {
             super::mouse_keys::edge(crate::mouse_keys::Reason::Local);
         }
@@ -1603,6 +1603,14 @@ impl State {
                 self.cancel_restore();
                 let from = cursor_pos();
                 self.raw_capture.update(false, self.park);
+                if self.drag_anchor.is_none() && external::local_drag() {
+                    // A crossover cannot pin an in-progress native drag to park.
+                    self.park = p;
+                    self.mode = CaptureMode::Remote { park: to_point(p) };
+                    self.restore_watch = None;
+                    self.yield_native_pointer();
+                    return;
+                }
                 // GiveFeedback can replace SetCursor(NULL). The live catcher
                 // spans departure, outer bottom corner, and re-entry, so one
                 // accounted move hides the arrow without changing OLE targets.
@@ -1680,12 +1688,31 @@ impl State {
         }
     }
 
+    /// Only the native cursor is lent out. Touch may separately propose a
+    /// focus change; desktop automation must never make that proposal.
+    fn yield_native_pointer(&mut self) -> bool {
+        if !self.capture_enabled || !self.continuity.available() || self.drag_anchor.is_some() {
+            return false;
+        }
+        if matches!(self.mode, CaptureMode::Remote { .. }) && !self.native_uncovered {
+            self.native_uncovered = true;
+            self.raw_capture.update(false, self.park);
+            self.park_marker = None;
+            self.park_acceptance = None;
+            self.park_commit.cancel();
+            self.hider.uncover_native_pointer();
+        } else if self.mode == CaptureMode::Local && self.hider.owns_cover() {
+            self.hider.uncover_native_pointer();
+        }
+        true
+    }
+
     fn wants_raw_capture(&self) -> bool {
         let restoring = self
             .pending
             .is_some_and(|p| matches!(p.transition, Transition::Local(_)));
         self.relative_requested
-            && !self.touch_uncovered
+            && !self.native_uncovered
             && self.drag_anchor.is_none()
             && !restoring
             && !self.hider.park_pending()
@@ -2048,10 +2075,13 @@ impl State {
                 }
                 let (dx, dy) = (pt.x - cur.x, pt.y - cur.y);
                 if remote {
-                    // A vetoed touch may leave the native cursor uncovered.
-                    // Resume ordinary capture on the next routed move only.
-                    if self.drag_anchor.is_none() && (self.touch_uncovered || native != self.park) {
-                        self.touch_uncovered = false;
+                    // Re-hide on routed motion, but never in the middle of a
+                    // local drag from another application (e.g. UU Remote).
+                    if self.drag_anchor.is_none()
+                        && (self.native_uncovered || native != self.park)
+                        && !external::local_drag()
+                    {
+                        self.native_uncovered = false;
                         // A foreign warp can also leave a visible cursor outside our cover.
                         // Reacquire hiding before moving it back; never bypass the same handshake.
                         // A held OLE catcher owns its hit-test surface. Never put
@@ -2689,7 +2719,7 @@ fn mouse_proc_with_next(code: i32, wparam: WPARAM, lparam: LPARAM, next: impl Fn
         if origin_kind == crate::windows_external_input::Origin::External
             && external::mouse_local(wparam.0 as u32, info)
         {
-            return external::pass_mouse(wparam.0 as u32, info, next);
+            return external::pass_local_mouse(wparam.0 as u32, info, next);
         }
         if origin_kind == crate::windows_external_input::Origin::Physical {
             // OS event times are wrapping milliseconds; this is callback queue delay, not hardware latency.
@@ -3045,8 +3075,8 @@ fn keyboard_proc_with_next(code: i32, wparam: WPARAM, lparam: LPARAM, next: impl
             }
             Origin::External => {
                 let msg = wparam.0 as u32;
-                // Always close the external chord, including an UP paired with
-                // hardware. The preference controls admission of DOWN only.
+                // Snapshot the external hold before retiring it. An UP with
+                // its own local DOWN is not a replacement for a hardware UP.
                 let (local, local_down) = external::key_local(msg, info);
                 // WeType 3.0.0.38 on Windows 11 26200 replaced a hardware
                 // Win UP. B-30 extends that pairing to swallowed/crossed
@@ -3055,8 +3085,11 @@ fn keyboard_proc_with_next(code: i32, wparam: WPARAM, lparam: LPARAM, next: impl
                 // Only source DOWNs enter this ledger. A peer's OINK-tagged
                 // DOWN is not a local press, even if we hold an injection
                 // reference for it. An IME UP for that alone stays on B.
-                if up && let Some(press) = local_releases::current(info) {
-                    let swallow = press.swallow_replacement(local_down);
+                if up
+                    && !local_down
+                    && let Some(press) = local_releases::current(info)
+                {
+                    let swallow = press.swallow_replacement();
                     keyboard_trace::outcome(
                         &mut key_trace,
                         if swallow {
@@ -3083,6 +3116,13 @@ fn keyboard_proc_with_next(code: i32, wparam: WPARAM, lparam: LPARAM, next: impl
                     if let Some(sc) = keyboard_scancode(info) {
                         let code = keymap::scancode_to_hid(sc).unwrap_or_else(|| KeyCode::new(0xFFAB, sc));
                         crate::capture_loop::injected_disable_release(code, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN));
+                        // A paired local UP must not lift a peer's same-key hold
+                        // on the shared Windows desktop. An unpaired IME UP
+                        // still follows the replacement policy above.
+                        if up && local_down && crate::capture_loop::injected_key_held(code) {
+                            keyboard_trace::outcome(&mut key_trace, TraceOutcome::Swallowed);
+                            return LRESULT(1);
+                        }
                     }
                     keyboard_trace::outcome(&mut key_trace, TraceOutcome::ExternalLocal);
                     return external::pass_key(next);
@@ -3606,7 +3646,7 @@ mod tests {
             raw: RawTracker::default(),
             raw_capture: super::super::raw_capture::RawCapture::default(),
             relative_requested: false,
-            touch_uncovered: false,
+            native_uncovered: false,
             drag_anchor: None,
             keys: HashMap::new(),
             key_outputs: HashMap::new(),

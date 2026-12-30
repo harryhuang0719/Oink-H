@@ -36,21 +36,27 @@ pub(crate) struct ExternalInput {
     forward: bool,
     keys: [bool; 256],
     buttons: [bool; 256],
-    held: usize,
+    held_keys: u16,
+    held_buttons: u16,
 }
 
 impl Default for ExternalInput {
     fn default() -> Self {
         Self {
-            forward: true,
+            forward: false,
             keys: [false; 256],
             buttons: [false; 256],
-            held: 0,
+            held_keys: 0,
+            held_buttons: 0,
         }
     }
 }
 
 impl ExternalInput {
+    pub fn local_drag(&self) -> bool {
+        !self.forward && self.held_buttons != 0
+    }
+
     /// A local-only synthetic DOWN still needs its Windows UP even when
     /// there is a simultaneous swallowed hardware press of the same key.
     pub fn held_locally(&self, vk: u8) -> bool {
@@ -61,21 +67,19 @@ impl ExternalInput {
     /// drag (including motion, wheel and repeats) until all external holds end.
     /// Physical and Oink input never enter this ledger.
     pub fn local(&mut self, kind: Kind, requested_forward: bool) -> bool {
-        if self.held == 0 {
+        if self.held_keys == 0 && self.held_buttons == 0 {
             self.forward = requested_forward;
         }
-        let slot = match kind {
-            Kind::Button(button, down) => Some((&mut self.buttons[usize::from(button)], down)),
-            Kind::Key(key, down) => Some((&mut self.keys[usize::from(key)], down)),
-            _ => None,
+        let (held, count, down) = match kind {
+            Kind::Button(button, down) => (&mut self.buttons[usize::from(button)], &mut self.held_buttons, down),
+            Kind::Key(key, down) => (&mut self.keys[usize::from(key)], &mut self.held_keys, down),
+            _ => return !self.forward,
         };
-        if let Some((held, down)) = slot
-            && *held != down
-        {
+        if *held != down {
             if down {
-                self.held += 1;
+                *count += 1;
             } else {
-                self.held -= 1;
+                *count -= 1;
             }
             *held = down;
         }
@@ -88,7 +92,8 @@ impl ExternalInput {
     pub fn gap(&mut self) {
         self.keys.fill(false);
         self.buttons.fill(false);
-        self.held = 0;
+        self.held_keys = 0;
+        self.held_buttons = 0;
     }
 }
 
@@ -189,6 +194,30 @@ mod tests {
             }
             assert_eq!(policy.local(Kind::Move, !before), before);
         }
+    }
+
+    #[test]
+    fn native_drag_ends_on_the_last_distinct_button_not_the_last_modifier() {
+        let mut policy = ExternalInput::default();
+        assert!(policy.local(Kind::Key(0x10, true), false));
+        for button in [0, 0, 4] {
+            assert!(policy.local(Kind::Button(button, true), true));
+        }
+        for button in [0, 0] {
+            assert!(policy.local(Kind::Button(button, false), true));
+            assert!(policy.local_drag());
+        }
+        assert!(policy.local(Kind::Button(4, false), true));
+        assert!(!policy.local_drag());
+        assert!(policy.local(Kind::Key(0x10, false), true));
+        assert!(!policy.local(Kind::Button(0, true), true));
+        assert!(!policy.local_drag());
+        policy.gap();
+        assert!(policy.local(Kind::Button(0, true), false));
+        assert!(policy.local_drag());
+        policy.gap();
+        assert!(!policy.local_drag());
+        assert!(!policy.local(Kind::Move, true));
     }
 
     #[test]

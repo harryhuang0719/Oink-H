@@ -1,4 +1,4 @@
-//! External synthetic input can be opted out into a native local stream. This state
+//! External synthetic input stays native unless explicitly forwarded. This state
 //! lives outside State so a reentrant downstream hook cannot bypass ownership
 //! or lose the native cursor commit while the router/capture state is borrowed.
 use super::*;
@@ -10,7 +10,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 thread_local! {
     static POLICY: RefCell<ExternalInput> = RefCell::new(ExternalInput::default());
-    static REQUESTED: Cell<bool> = const { Cell::new(true) };
     static COUNTS: RefCell<(u64, Counters)> = RefCell::new((0, Counters::default()));
 }
 
@@ -36,11 +35,8 @@ pub(super) fn key_origin(info: &KBDLLHOOKSTRUCT) -> Origin {
     )
 }
 
-fn requested() -> bool {
-    if let Some(value) = crate::capture_loop::forward_injected_input() {
-        REQUESTED.set(value);
-    }
-    REQUESTED.get()
+pub(super) fn local_drag() -> bool {
+    POLICY.with_borrow(ExternalInput::local_drag)
 }
 
 fn counts(f: impl FnOnce(&mut Counters)) {
@@ -57,7 +53,7 @@ fn counts(f: impl FnOnce(&mut Counters)) {
 }
 
 fn local(kind: Kind, lower: bool) -> bool {
-    let requested = requested();
+    let requested = crate::capture_loop::forward_injected_input();
     let local = POLICY.with_borrow_mut(|policy| policy.local(kind, requested));
     counts(|c| c.observe(kind, lower, local));
     local
@@ -88,6 +84,44 @@ pub(super) fn key_local(msg: u32, info: &KBDLLHOOKSTRUCT) -> (bool, bool) {
         _ => Kind::Other,
     };
     (local(kind, info.flags.0 & LLKHF_LOWER_IL_INJECTED.0 != 0), held_locally)
+}
+
+/// A passed MOVE alone cannot escape an Oink game clip or cancel an outstanding
+/// park. Give the OS the visible pointer, not the group's keyboard or focus.
+/// Quicker's ambiguous echoes use pass_mouse directly and cannot uncover it.
+pub(super) fn pass_local_mouse(msg: u32, info: &MSLLHOOKSTRUCT, next: impl FnOnce() -> LRESULT) -> LRESULT {
+    let reveal = matches!(
+        msg,
+        WM_MOUSEMOVE
+            | WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+    );
+    // CallNext can reenter. An older event must not undo a newer transition or hide.
+    let ticket = if reveal {
+        with_state(|st| match st.mode {
+            CaptureMode::Remote { .. } if st.native_uncovered => None,
+            CaptureMode::Local if !st.hider.owns_cover() => None,
+            _ => Some((st.transitions, st.hider.generation())),
+        })
+        .flatten()
+    } else {
+        None
+    };
+    let result = pass_mouse(msg, info, next);
+    if result.0 == 0
+        && let Some(ticket) = ticket
+    {
+        with_state(|st| {
+            if ticket == (st.transitions, st.hider.generation()) {
+                st.yield_native_pointer();
+            }
+        });
+    }
+    result
 }
 
 pub(super) fn pass_mouse(msg: u32, info: &MSLLHOOKSTRUCT, next: impl FnOnce() -> LRESULT) -> LRESULT {

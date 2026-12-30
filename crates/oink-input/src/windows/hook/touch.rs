@@ -35,30 +35,10 @@ pub(super) fn pass(msg: u32, info: &MSLLHOOKSTRUCT, next: impl FnOnce() -> LRESU
 // an existing proposal or an already acquired local focus.
 pub(super) fn observe(pt: POINT, down: bool, promoted_mouse: bool) {
     if with_state(|st| {
-        if !st.capture_enabled || !st.continuity.available() {
-            return false;
-        }
         if promoted_mouse {
             st.last_mouse_hook = Instant::now();
         }
-        if st.drag_anchor.is_some() {
-            return false;
-        }
-        if matches!(st.mode, CaptureMode::Remote { .. }) && !st.touch_uncovered {
-            // A late cover ACK or game clip must not move the native contact
-            // back to park while the group is checking for an active drag.
-            st.touch_uncovered = true;
-            st.raw_capture.update(false, st.park);
-            st.park_marker = None;
-            st.park_acceptance = None;
-            st.park_commit.cancel();
-            st.hider.uncover_touch();
-        } else if st.mode == CaptureMode::Local && st.hider.owns_cover() {
-            // A touch can arrive between native entry and its cover ACK.
-            // Leave the contact to Windows instead of refreshing the shape.
-            st.hider.uncover_touch();
-        }
-        true
+        st.yield_native_pointer()
     }) == Some(true)
     {
         crate::capture_loop::local_touch(to_point(pt), down);

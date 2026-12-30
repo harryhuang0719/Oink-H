@@ -154,6 +154,50 @@ fn deliver(vk: u32, scan: u32, extended: bool, injected: bool, pressed: bool) ->
 }
 
 #[test]
+fn native_remote_desktop_chords_stay_on_windows_while_hardware_still_controls_the_mac() {
+    let f = Fixture::new();
+    let mut router = router("return_pointer_home");
+    router.set_peer_os(PEER, Os::MacOS, 0);
+    router.drain_outputs();
+    let r = Arc::new(Mutex::new(router));
+    let owner = r.clone();
+    with_state(|s| s.handler = Arc::new(move |e| owner.lock().unwrap().on_local_event(e, 1)));
+    let chord = [(0x5b, 0x5b, true), (0xa1, 0x36, true), (0x4c, 0x26, false)];
+    for (vk, sc, ext) in chord {
+        assert_eq!(deliver(vk, sc, ext, true, true), LRESULT(0));
+    }
+    for msg in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_LBUTTONUP] {
+        assert_eq!(f.mouse(msg, LLMHF_INJECTED), 0);
+    }
+    for (vk, sc, ext) in chord.into_iter().rev() {
+        assert_eq!(deliver(vk, sc, ext, true, false), LRESULT(0));
+    }
+    assert_eq!(r.lock().unwrap().focus().holder, PEER);
+    assert!(r.lock().unwrap().drain_outputs().is_empty());
+    assert!(physical_keys().is_empty());
+    assert!(f.touches.lock().unwrap().is_empty());
+
+    for pressed in [true, false] {
+        assert_eq!(deliver(0x41, 0x1e, false, false, pressed), LRESULT(1));
+    }
+    let keys: Vec<_> = r
+        .lock()
+        .unwrap()
+        .drain_outputs()
+        .into_iter()
+        .filter_map(|o| match o {
+            Output::Send {
+                to: PEER,
+                msg: Packet::Input(InputMsg::Key { code, pressed }),
+                ..
+            } => Some((code, pressed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, [(KeyCode::keyboard(4), true), (KeyCode::keyboard(4), false)]);
+}
+
+#[test]
 fn local_key_up_after_remote_hotkey_ends_press_before_first_returned_down() {
     for action in [
         "lock_remote_windows",
@@ -987,8 +1031,10 @@ fn lower_integrity_syskey_up_closes_only_the_matching_side_and_external_chord() 
         ),
         LRESULT(0)
     );
+    assert_eq!(physical_keys(), [KeyCode::RIGHT_CTRL]);
+    assert_eq!(f.events.lock().unwrap().len(), 1);
+    assert_eq!(deliver(0xa3, 0x1d, true, false, false), LRESULT(1));
     assert!(physical_keys().is_empty());
-    assert_eq!(f.events.lock().unwrap().len(), 2);
     assert_eq!(deliver(0x41, 0x1e, false, true, true), LRESULT(1));
     assert_eq!(deliver(0x41, 0x1e, false, true, false), LRESULT(1));
 }

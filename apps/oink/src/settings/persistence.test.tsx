@@ -68,12 +68,12 @@ it('keeps the stored touchpad preference while injection is temporarily unavaila
   expect(mocks.input).toHaveBeenCalledExactlyOnceWith({wake_displays_on_input:false});
   expect(result.current.prefs.touchpadInject).toBe(true);
 });
-it('defaults external input forwarding on and persists only its local input patch', async()=>{
+it('keeps external input local for legacy settings and persists only an explicit opt-in', async()=>{
   const {result}=renderHook(usePreferences);
-  expect(result.current.prefs.forwardInjectedInput).toBe(true);
+  expect(result.current.prefs.forwardInjectedInput).toBe(false);
   expect(result.current.canEdit('forwardInjectedInput')).toBe(true);
-  await act(async()=>result.current.set('forwardInjectedInput',false));
-  expect(mocks.input).toHaveBeenCalledExactlyOnceWith({forward_injected_input:false});
+  await act(async()=>result.current.set('forwardInjectedInput',true));
+  expect(mocks.input).toHaveBeenCalledExactlyOnceWith({forward_injected_input:true});
   expect(localStorage.getItem('oink:prefs')).toBeNull();
 });
 it.each([false,true])('preserves explicit external forwarding=%s during unrelated edits', async enabled=>{
@@ -363,7 +363,7 @@ it('defaults foreground capture off for old settings and saves only the local ed
     editing.unmount();
     const reloaded=renderHook(usePreferences);
     expect(reloaded.result.current.prefs.takeForegroundOnLeave).toBe(enabled);
-    expect(reloaded.result.current.prefs.forwardInjectedInput).toBe(true);
+    expect(reloaded.result.current.prefs.forwardInjectedInput).toBe(false);
     reloaded.unmount();
   }
   expect(mocks.transform).not.toHaveBeenCalled();

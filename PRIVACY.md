@@ -4,6 +4,10 @@ Sharing follows the individual controls on each device. When clipboard sharing a
 
 Closing the window leaves the host running. Pausing sharing does not unpair devices or delete previously received files or caches. Audio and microphone routing still depend on the chosen devices and operating-system permissions.
 
+## Remote-control software on Windows
+
+Starting in 0.9.8, Oink-H keeps third-party keyboard and mouse events marked as injected by Windows on that PC by default. The local **Forward injected input** switch applies to all such apps; an earlier explicit choice is preserved. This policy uses the event flags, not an inventory of running programs or remote accounts. It cannot identify input that a driver presents as ordinary hardware. Clipboard sharing and files have separate controls.
+
 ## Clipboard history and reconnect checks
 
 Starting in 0.9.6, the local backend keeps up to 20 recent ordinary shared clipboard items in memory, with a combined 32 MiB limit for retained text and image data. The history is local to each device, not a remotely browsable or synchronized database. Sensitive, transient, automatically generated and excluded clipboard formats are not retained. **Unmarked text can still contain sensitive information.** Opening history displays bounded previews, source device names and times on that computer. The shortcut is opt-in. No previews or search queries are sent to other devices or reporting services.

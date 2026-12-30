@@ -126,7 +126,7 @@ fn held_snapshot_excludes_external_and_own_keys_and_gap_cannot_rebuild_them() {
     assert_eq!(f.key(WM_KEYDOWN, 0), 1);
     assert_eq!(physical_keys(), vec![KeyCode::new(0x07, 0x04)]);
     assert_eq!(f.key(WM_KEYUP, LLKHF_INJECTED.0), 0);
-    assert!(physical_keys().is_empty());
+    assert_eq!(physical_keys(), vec![KeyCode::new(0x07, 0x04)]);
     external::gap();
     assert!(physical_keys().is_empty());
     assert_eq!(f.key(WM_KEYDOWN, LLKHF_INJECTED.0), 0);
@@ -206,7 +206,7 @@ fn right_shift_snapshot_and_routing_ignore_fake_shift_edges() {
 }
 
 #[test]
-fn external_mouse_stays_isolated_but_matching_key_up_closes_both_holds_in_either_order() {
+fn independent_local_and_hardware_holds_of_the_same_key_and_button_stay_isolated() {
     for external_first in [false, true] {
         let f = Fixture::new();
         if external_first {
@@ -221,15 +221,15 @@ fn external_mouse_stays_isolated_but_matching_key_up_closes_both_holds_in_either
         }
         assert_eq!(f.mouse(WM_LBUTTONUP, LLMHF_INJECTED), 0);
         assert_eq!(f.key(WM_KEYUP, LLKHF_INJECTED.0), 0);
-        assert_eq!(with_state(|s| s.keys.len()), Some(0));
-        assert_eq!(f.events.lock().unwrap().len(), 3);
+        assert_eq!(physical_keys(), [KeyCode::keyboard(4)]);
+        assert_eq!(f.events.lock().unwrap().len(), 2);
         assert_eq!(f.mouse(WM_LBUTTONUP, 0), 1);
         assert_eq!(f.key(WM_KEYUP, 0), 1);
         let events = f.events.lock().unwrap();
         assert_eq!(events.len(), 4);
-        assert!(!events[2].physical);
+        assert!(events.iter().all(|event| event.physical));
         assert_eq!(
-            events[2].event,
+            events[3].event,
             InputEvent::Key {
                 code: KeyCode::keyboard(4),
                 pressed: false
@@ -326,6 +326,106 @@ fn external_move_realigns_the_next_physical_step_without_changing_mode_or_restor
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event, InputEvent::PointerDelta { dx: 3., dy: -2. });
     assert_eq!(events[0].cursor, None);
+}
+
+#[test]
+fn local_desktop_input_releases_the_cover_and_game_clip_without_taking_remote_focus() {
+    use crate::windows::cursor::test_native as native;
+    for msg in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_MOUSEHWHEEL] {
+        let _native = native::Guard::at(POINT { x: 1920, y: 1080 });
+        let f = Fixture::new();
+        let marker = with_state(|st| {
+            st.hider = native::hider();
+            st.execute(Transition::Remote(st.park), Via::InHook);
+            st.relative_requested = true;
+            native::set_showing(false);
+            st.cover_acknowledged(1).unwrap()
+        })
+        .unwrap();
+        assert_eq!(f.mouse(msg, LLMHF_INJECTED), 0);
+        with_state(|st| {
+            assert!(!st.wants_raw_capture());
+            assert!(!st.hider.is_hidden());
+            assert!(matches!(
+                st.prepare_marker(marker.target, marker.extra),
+                Prepared::Swallow
+            ));
+            st.finish_park_input(marker.extra, true);
+            assert!(!st.hider.park_pending());
+            assert!(matches!(st.mode, CaptureMode::Remote { .. }));
+            st.relative_requested = false;
+        });
+        assert!(native::moves().is_empty());
+        assert!(f.events.lock().unwrap().is_empty());
+        assert!(f.touches.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_native_drag_survives_crossing_and_interleaved_physical_movement_until_its_last_up() {
+    use crate::windows::cursor::test_native as native;
+    let _native = native::Guard::at(POINT { x: 1920, y: 1080 });
+    let f = Fixture::new();
+    assert_eq!(f.mouse(WM_LBUTTONDOWN, LLMHF_INJECTED), 0);
+    with_state(|st| {
+        st.hider = native::hider();
+        st.execute(Transition::Remote(st.park), Via::InHook);
+        assert!(!st.hider.is_hidden());
+    });
+    let step = |x| {
+        let info = MSLLHOOKSTRUCT {
+            pt: POINT { x, y: 1080 },
+            ..Default::default()
+        };
+        mouse_proc_with_next(
+            0,
+            WPARAM(WM_MOUSEMOVE as usize),
+            LPARAM((&info as *const MSLLHOOKSTRUCT) as isize),
+            || panic!("physical movement belongs to the peer"),
+        )
+    };
+    assert_eq!(step(1924), LRESULT(1));
+    assert_eq!(with_state(|st| st.hider.park_pending()), Some(false));
+    assert_eq!(f.mouse(WM_LBUTTONUP, LLMHF_INJECTED), 0);
+    assert_eq!(step(1927), LRESULT(1));
+    assert_eq!(with_state(|st| st.hider.park_pending()), Some(true));
+    let events = f.events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| e.physical));
+}
+
+#[test]
+fn rejected_or_superseded_external_motion_cannot_uncover_a_newer_remote_park() {
+    use crate::windows::cursor::test_native as native;
+    let _native = native::Guard::at(POINT { x: 1920, y: 1080 });
+    let _f = Fixture::new();
+    with_state(|st| {
+        st.hider = native::hider();
+        st.execute(Transition::Remote(st.park), Via::InHook);
+    });
+    let info = MSLLHOOKSTRUCT {
+        pt: POINT { x: 200, y: 100 },
+        flags: LLMHF_INJECTED,
+        ..Default::default()
+    };
+    for rejected in [true, false] {
+        let result = mouse_proc_with_next(
+            0,
+            WPARAM(WM_MOUSEMOVE as usize),
+            LPARAM((&info as *const MSLLHOOKSTRUCT) as isize),
+            || {
+                if rejected {
+                    return LRESULT(17);
+                }
+                with_state(|st| {
+                    st.hider.hide(st.park, st.park, st.hwnd);
+                });
+                LRESULT(0)
+            },
+        );
+        assert_eq!(result.0, if rejected { 17 } else { 0 });
+        assert_eq!(with_state(|st| st.hider.park_pending()), Some(true));
+    }
 }
 
 #[test]

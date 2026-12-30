@@ -165,7 +165,7 @@ export const SECTIONS: SectionMeta[] = [
                 get keywords() { return tr('键盘 修饰键 快捷键 command option control ctrl alt win caps lock 大写 中英 输入法 映射'); },
             },
             { id: 'takeForegroundOnLeave', only: 'win', get label() { return tr('指针离开时接管前台'); }, get desc() { return tr('指针离开本机时，接管前台应用，避免本机运行读取物理按键的应用时，按键同时在两边生效。若部分应用在指针离开后行为异常，可关闭此开关。'); }, get keywords() { return tr('前台 窗口 游戏 捕获 点击 按键 全屏'); } },
-            { id: 'forwardInjectedInput', only: 'win', get label() { return tr('转发程序注入的输入'); }, get desc() { return tr('关闭时，用本机控制其它设备时，本机其它程序注入的输入不转发至被控设备'); }, get keywords() { return tr('程序 注入 输入 转发 模拟 自动化 宏 辅助功能 SendInput computer use'); } },
+            { id: 'forwardInjectedInput', only: 'win', get label() { return tr('转发程序注入的输入'); }, get desc() { return tr('使用 UU 远程时请保持关闭。模拟键鼠只控制本机，实体键鼠仍可跨屏。'); }, get keywords() { return tr('程序 注入 输入 转发 模拟 自动化 宏 辅助功能 SendInput computer use') + ' UU Remote'; } },
             { id: 'quickerCompat', only: 'win', get label() { return tr('Quicker 兼容模式'); }, get desc() { return tr('使本机被控制时 Quicker 能正常使用'); }, get keywords() { return tr('Quicker 轮盘 手势 兼容'); } },
             { id: 'lowLatencyNetwork', only: 'mac', get label() { return tr('使用低延迟网络'); }, get desc() { return tr('在 Oink 转发键鼠或音频时，请求使用低延迟网络，网络带宽可能下降'); } },
             { id: 'pollLimit', get label() {

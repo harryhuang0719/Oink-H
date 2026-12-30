@@ -97,7 +97,7 @@ export const DEFAULT_PREFS: Prefs = {
     touchpadInject: true,
     nativeMultifinger: true,
     macScrollFeel: true,
-    forwardInjectedInput: true,
+    forwardInjectedInput: false,
     takeForegroundOnLeave: false,
     quickerCompat: false,
     syncUnlock: false,

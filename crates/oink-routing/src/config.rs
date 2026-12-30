@@ -104,7 +104,7 @@ pub struct RoutingSettings {
     /// sources keep AcceptContacts and today's synthetic scroll behavior.
     pub touchpad_injection: bool,
     pub native_multifinger: bool,
-    /// Windows capture-local preference: forward other apps' injected input by default.
+    /// Windows source only. Forwarding another app's simulated input requires an explicit opt-in.
     pub forward_injected_input: bool,
     /// Windows source-local foreground capture; never published to peers.
     pub take_foreground_on_leave: bool,
@@ -162,7 +162,7 @@ impl Default for RoutingSettings {
             mac_scroll_feel: true,
             touchpad_injection: true,
             native_multifinger: true,
-            forward_injected_input: true,
+            forward_injected_input: false,
             take_foreground_on_leave: false,
             quicker_compat: false,
             game_mode_preference: crate::GameMode::Auto,
@@ -225,12 +225,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn injected_input_defaults_on_but_explicit_false_is_preserved() {
-        assert!(RoutingSettings::default().forward_injected_input);
-        let absent: RoutingSettings = serde_json::from_str("{}").unwrap();
-        assert!(absent.forward_injected_input);
-        let explicit: RoutingSettings = serde_json::from_str(r#"{"forward_injected_input":false}"#).unwrap();
-        assert!(!explicit.forward_injected_input);
+    fn injected_input_requires_an_explicit_opt_in_even_in_legacy_settings() {
+        let legacy: RoutingSettings = serde_json::from_str(r#"{"forward_wheel_by_lines":false}"#).unwrap();
+        assert!(!legacy.forward_injected_input);
+        let explicit: RoutingSettings = serde_json::from_str(r#"{"forward_injected_input":true}"#).unwrap();
+        assert!(explicit.forward_injected_input);
     }
 
     #[test]

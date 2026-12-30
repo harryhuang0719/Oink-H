@@ -52,10 +52,10 @@ impl Press {
         self.output.is_modifier() && crate::capture_loop::injected_key_held(self.output)
     }
 
-    pub(super) fn swallow_replacement(self, local_down: bool) -> bool {
+    pub(super) fn swallow_replacement(self) -> bool {
         // Passing a native UP would also lift an identical injected key
         // owned by a different source. Its final routed UP releases Windows.
-        (self.swallowed && !local_down) || crate::capture_loop::injected_key_held(self.output)
+        self.swallowed || crate::capture_loop::injected_key_held(self.output)
     }
 
     // CallNext may already have ended this press. Retire its physical

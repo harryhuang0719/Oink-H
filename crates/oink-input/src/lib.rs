@@ -145,8 +145,9 @@ pub struct SessionLockObservation {
 /// 平台实现的约定：
 /// - 必须过滤掉自己注入的事件，不交给回调（用事件上的来源标记识别，如 macOS
 ///   `kCGEventSourceUserData`、Windows `dwExtraInfo`）。
-/// - Windows forwards other software's flagged injected input by default;
-///   disabling the local forward_injected_input preference keeps it local.
+/// - On Windows, other software's flagged injected input stays native unless
+///   the source explicitly enables forward_injected_input. A native pointer
+///   can temporarily uncover this desktop without taking group focus.
 ///   macOS retains its existing source-input policy.
 /// - `Remote` 模式下本机光标隐藏且不动，位移以 `PointerDelta` 上报（已含系统加速），
 ///   事件的 `cursor` 为 `None`（光标停在停靠点或原地冻结，那不是用户指针的位置）。

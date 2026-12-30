@@ -58,9 +58,9 @@ pub trait CaptureLoop: Send {
     fn keyboard_disabled(&self) -> bool {
         false
     }
-    /// Windows-local preference, enabled by default. Other backends retain their source policy.
+    /// A Windows source must explicitly opt in to forwarding other apps' input.
     fn forward_injected_input(&self) -> bool {
-        true
+        false
     }
     /// Guard-specific pass-through for the Windows capturable lock curtain.
     fn keyboard_guard_suspended(&self) -> bool {
@@ -213,13 +213,12 @@ pub(crate) fn keyboard_disabled() -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn forward_injected_input() -> Option<bool> {
-    // A downstream hook may pump a native callback while the owner is borrowed.
-    // The hook keeps the most recent requested value for that reentry only.
+pub(crate) fn forward_injected_input() -> bool {
+    // A nested callback cannot obtain fresh consent from a busy owner. Start
+    // new sequences locally; the external ledger still balances ongoing holds.
     OWNER.with(|slot| {
         slot.try_borrow()
-            .ok()
-            .map(|owner| owner.as_ref().is_none_or(|owner| owner.forward_injected_input()))
+            .is_ok_and(|owner| owner.as_ref().is_some_and(|owner| owner.forward_injected_input()))
     })
 }
 

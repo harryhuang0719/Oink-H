@@ -28,7 +28,7 @@ fn no_stale_releases() -> bool {
 #[test]
 fn injected_non_release_mouse_input_inside_the_window_never_enters_capture() {
     let f = Fixture::new();
-    f.forward.store(true, Ordering::Relaxed); // the default: routed otherwise
+    f.forward.store(true, Ordering::Relaxed); // Explicit opt-in: routed outside the Quicker window.
     MOUSE.arm(Instant::now());
     for flags in [LLMHF_INJECTED, LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED] {
         for msg in DOWNS {

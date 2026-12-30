@@ -116,6 +116,22 @@ fn receiver_ime_up_is_local_even_when_remote_win_ctrl_or_right_alt_is_held() {
 }
 
 #[test]
+fn independent_remote_desktop_ctrl_cannot_lift_a_paired_devices_modifier() {
+    let (f, b) = receiver(false);
+    let code = KeyCode::LEFT_CTRL;
+    receive(&b, InputMsg::Key { code, pressed: true });
+    assert_eq!(injections(&b), [(code, true)]);
+    assert_eq!(deliver(0xa2, 0x1d, false, true, true), LRESULT(0));
+    assert_eq!(deliver(0xa2, 0x1d, false, true, false), LRESULT(1));
+    assert!(crate::capture_loop::injected_key_held(code));
+    assert!(f.events.lock().unwrap().is_empty());
+    assert!(injections(&b).is_empty());
+    receive(&b, InputMsg::Key { code, pressed: false });
+    assert_eq!(injections(&b), [(code, false)]);
+    assert!(!crate::capture_loop::injected_key_held(code));
+}
+
+#[test]
 fn same_ctrl_at_both_devices_releases_only_after_the_last_source_in_either_order() {
     let code = KeyCode::LEFT_CTRL;
     for forward in [false, true] {

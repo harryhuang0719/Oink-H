@@ -70,7 +70,7 @@ struct Harness {
 #[test]
 fn external_forwarding_reads_the_latest_local_snapshot_without_restart_or_poll() {
     let h = Harness::new();
-    assert!(h.driver.forward_injected_input());
+    assert!(!h.driver.forward_injected_input());
     for enabled in [true, false, true] {
         let mut settings = (*h.driver.snapshots.settings.load()).clone();
         settings.forward_injected_input = enabled;

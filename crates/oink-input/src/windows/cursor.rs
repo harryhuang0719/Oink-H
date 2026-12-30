@@ -556,6 +556,10 @@ impl Hider {
         self.pending_park.is_some()
     }
 
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub(crate) fn park_generation(&self) -> Option<u64> {
         self.pending_park.map(|request| request.generation)
     }
@@ -610,9 +614,9 @@ impl Hider {
     pub(crate) fn show_safely(&mut self) {
         self.show_at_kind(None, true);
     }
-    /// Native touch owns position and cursor visibility. Retire the covered
-    /// point so finish_show cannot nudge the first contact even near park.
-    pub(crate) fn uncover_touch(&mut self) {
+    /// A local pointer owns position and visibility. Retire the covered point
+    /// so finish_show cannot nudge the first local event even near park.
+    pub(super) fn uncover_native_pointer(&mut self) {
         self.show_at(None);
         self.covered = None;
         self.safe_show_pending = false;
