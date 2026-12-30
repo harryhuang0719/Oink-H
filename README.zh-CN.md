@@ -4,7 +4,7 @@
 
 **一套键鼠操作 Mac 和 Windows。** 平时把指针推过屏幕边缘，就能在 Mac 和 Windows 各自的应用里工作；需要更多桌面空间时，把 Windows 屏幕临时变成 Mac 的扩展屏，直接拖入 Mac 窗口。切回 Windows 不用断开扩展屏。
 
-这是基于 [Oink v0.3.8](https://github.com/oinkvm/oink/tree/28899575d79074fdd14900156616517710142b63) 的**非官方修改版**，扩展屏改编自 [Meldow v0.4.9](https://github.com/musterkill007/meldow/tree/d520b1fd828c580e6f79855b675b00ff0a2fccbc)。当前说明对应 **`0.9.6-inhouse.1`**。两个上游项目均未为本项目背书。
+这是基于 [Oink v0.3.8](https://github.com/oinkvm/oink/tree/28899575d79074fdd14900156616517710142b63) 的**非官方修改版**，扩展屏改编自 [Meldow v0.4.9](https://github.com/musterkill007/meldow/tree/d520b1fd828c580e6f79855b675b00ff0a2fccbc)。当前说明对应 **`0.9.6-inhouse.2`**。两个上游项目均未为本项目背书。
 
 [功能全览](#功能全览) · [安装与升级](#安装与升级) · [首次配对](#首次配对) · [快捷键](#快捷键) · [性能与排障](#性能与排障)
 
@@ -36,14 +36,14 @@
 | Mac | Apple Silicon，macOS 14.2 及以上。未验证 Intel Mac | 使用可信的 Oink-H 本机构建。本次为 Apple Development 签名，未经公证；下方 Windows 构建不含通用 Mac 安装包 |
 | Windows | x64，Windows 11 或 Windows 10 1809（17763）及以上；早于 22H2 的 Windows 10 未实测。部分 LTSC 需另装 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) | 登录 GitHub 下载 [Windows x64 安装包](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml)，解压并校验 MSI。双击安装，让安装器申请授权，不要用「以管理员身份运行」。保留登录启动选项。开始菜单可能仍显示 `Oink` |
 
-**Windows 构建 906001** · [安装包 ZIP](https://github.com/harryhuang0719/Oink-H/actions/runs/52655486337/artifacts/18203380317) · [项目与 WiX 源码](https://github.com/harryhuang0719/Oink-H/actions/runs/52655486337/artifacts/18203035857) · [构建记录](https://github.com/harryhuang0719/Oink-H/actions/runs/52655486337) · [源码 `ac169c1`](https://github.com/harryhuang0719/Oink-H/tree/ac169c1b47e3e00343d460f2243a191451580a71)
+**Windows 构建 906002** · [安装包 ZIP](https://github.com/harryhuang0719/Oink-H/actions/runs/52664225971/artifacts/18205293226) · [项目与 WiX 源码](https://github.com/harryhuang0719/Oink-H/actions/runs/52664225971/artifacts/18205203282) · [构建记录](https://github.com/harryhuang0719/Oink-H/actions/runs/52664225971) · [源码 `4f2f267`](https://github.com/harryhuang0719/Oink-H/tree/4f2f26747ee7b0e0e9c3d1022f88553d7d7d95a9)
 
 本次 GitHub Actions 产物预计 2027-03-30 到期。若失效，请选择成功的 [Oink-H Windows x64 构建](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml)，使用同次运行的校验值和 `sources` 源码包，不要改装上游版本。
 
-`Oink-0.9.6-inhouse.1-windows-x64.msi` 未签名。核对**解压后的 MSI**（不是 ZIP）的 SHA-256 与构建摘要、`SHA256SUMS`、`release.json` 是否一致。`source_commit` 应与该次构建的提交匹配。安装向导应显示 `Oink-H: modified build of Oink`；来源不明或校验不一致时不要安装。
+`Oink-0.9.6-inhouse.2-windows-x64.msi` 未签名。核对**解压后的 MSI**（不是 ZIP）的 SHA-256 与构建摘要、`SHA256SUMS`、`release.json` 是否一致。`source_commit` 应与该次构建的提交匹配。安装向导应显示 `Oink-H: modified build of Oink`；来源不明或校验不一致时不要安装。
 
 ```text
-69b2b4f262b955097f23990cc17d27800fad3ac91a7dd045214164b7d81c8a58
+c8d5dd8e69d2538e7e3c4bd9a4262574beb404e0fde6786e095757bc4b35ba76
 ```
 
 ## 首次配对
@@ -73,6 +73,8 @@
 ### 剪贴板历史
 
 点主窗口标题栏的 **剪贴板历史**，可按文字预览、文件名或来源设备搜索。上下键选择，`Enter` 复制到本机剪贴板，再到目标应用粘贴。`Esc` 关闭。要用快捷键，在每台需要的设备上打开 **设置 → 快捷键 → 打开剪贴板历史**，默认关闭，未冲突时建议用 `Ctrl+Alt+V`。
+
+如果 `Ctrl+Alt+V` 已占用，请另选组合键。用旧版客户端保存快捷键时，不会把建议键写成你的选择，也不会删除已设置的历史快捷键。
 
 - 每台设备仅在本机内存保留最近 20 条符合条件的共享收发记录，标准文本和图片数据合计上限 32 MiB。标为隐藏、临时或排除的内容不计入历史。可移除所选记录或清空历史，不影响当前剪贴板。暂停、关闭共享、设备组成员变化或退出后会清空本机历史。
 - 重新复制本机来源的记录，会按正常共享设置再次同步；从其他设备收到的记录只恢复到本机。对端不能浏览整份列表，不会额外同步历史库。
