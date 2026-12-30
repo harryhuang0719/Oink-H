@@ -35,8 +35,30 @@ fn a_locally_queued_challenge_rejected_before_viewer_readiness_rejoins_on_a_new_
         let (mac, mac_config) = pair.context(0);
         let (pc, pc_config) = pair.context(1);
         let (source, viewer) = (mac.id(), pc.id());
-        let a = mac_config.display_workspace_link(pc.boot()).unwrap();
-        let b = pc_config.display_workspace_link(mac.boot()).unwrap();
+        // The general stream fixture admits an online member before its
+        // workspace facts necessarily belong to this link. Subscribe before
+        // reading so publication cannot slip between the check and the wait.
+        // Do not process the viewer's W0 LinkReady until after the rejection.
+        let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut mac_changes = mac_config.subscribe();
+            let mut pc_changes = pc_config.subscribe();
+            loop {
+                let a = mac_config.display_workspace_link(pc.boot());
+                let b = pc_config.display_workspace_link(mac.boot());
+                match (a, b) {
+                    (Ok(a), Ok(b)) => break (a, b),
+                    (Err(DockStatus::Waiting), Ok(_) | Err(DockStatus::Waiting))
+                    | (Ok(_), Err(DockStatus::Waiting)) => {}
+                    other => panic!("workspace authority rejected: {other:?}"),
+                }
+                tokio::select! {
+                    next = mac_changes.next() => next.expect("Mac configuration stopped"),
+                    next = pc_changes.next() => next.expect("PC configuration stopped"),
+                };
+            }
+        })
+        .await
+        .expect("both workspace proofs must match the fixture's direct links");
         let mut outgoing = WindowStreams::new(mac, mac_config);
         let mut incoming = WindowStreams::new(pc, pc_config);
         outgoing.link_ready(a, viewer);
