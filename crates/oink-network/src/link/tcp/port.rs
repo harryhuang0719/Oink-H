@@ -37,13 +37,15 @@ pub(crate) struct Status {
     pub available: bool,
     pub failure: Option<crate::LowUnavailable>,
 }
+/// Timestamp at receipt on the network thread, not when the pool gets CPU.
+type ProbeResults = HashMap<ConnectionId, Option<(Duration, std::time::Instant)>>;
 pub(crate) struct Hub {
     pub view: ArcSwap<View>,
     pub changed: Notify,
     pub status: ArcSwap<Vec<Status>>,
     pub failures: ArcSwap<HashMap<LowBinding, crate::LowUnavailable>>,
     pub stopped: AtomicBool,
-    pub observed: ArcSwap<HashMap<ConnectionId, Option<Duration>>>,
+    pub observed: ArcSwap<ProbeResults>,
     pub wake: Arc<Notify>,
 }
 impl Hub {

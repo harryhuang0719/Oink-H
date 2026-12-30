@@ -199,7 +199,7 @@ export function DisplayPreview({ query = params }: { query?: URLSearchParams }) 
             }}
             settings={{ showHotZones: false, snapping: true, compact: false, padding: 24, step: 10 }}/>
         </div>
-          {reconnecting ? <p className="disp__dock-hint">{tr('正在重连，桌面最多保留 8 秒。')}</p>
+          {reconnecting ? <p className="disp__dock-hint">{tr('正在重连，桌面最多保留 30 秒。')}</p>
             : dock && <p className="disp__dock-hint" role="status">{dockHint()}</p>}
         </div></div>
       </div>

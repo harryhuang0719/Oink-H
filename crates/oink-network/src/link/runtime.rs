@@ -117,6 +117,7 @@ struct Network {
     #[cfg(any(target_os = "macos", test))]
     socket: Arc<udp::Socket>,
     probe_client: quinn::ClientConfig,
+    lan_client: quinn::ClientConfig,
     accepting: wire::Waiter<Option<quinn::Incoming>>,
     shared: Arc<Shared>,
     events: mpsc::UnboundedSender<ConfigEvent>,
@@ -146,21 +147,31 @@ struct Network {
     n1_retry: HashMap<ConnectionId, Instant>,
     low_port: Arc<super::tcp::port::Port>,
     probes: HashMap<ConnectionId, low::Probe>,
+    probe_nonce: u64,
 }
+
+fn local_candidate(address: SocketAddr) -> bool {
+    matches!(address.ip(), std::net::IpAddr::V4(ip) if ip.is_loopback() || ip.is_link_local() || ip.is_private())
+}
+
+fn interactive_transport() -> anyhow::Result<quinn::TransportConfig> {
+    let mut t = quinn::TransportConfig::default();
+    t.max_concurrent_uni_streams(frame::MAX_UNI_STREAMS.into())
+        .max_concurrent_bidi_streams(frame::MAX_BIDI_STREAMS.into())
+        .stream_receive_window(frame::STREAM_RECEIVE_WINDOW.into())
+        .keep_alive_interval(Some(KEEP_ALIVE))
+        .max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?))
+        .send_window(crate::qos::SEND_WINDOW)
+        .datagram_send_buffer_size(crate::qos::DATAGRAM_SEND_BUFFER);
+    crate::qos::interactive_congestion(&mut t);
+    Ok(t)
+}
+
 fn transport(
     credentials: &crate::tls::Credentials,
-) -> Result<(quinn::ServerConfig, quinn::ClientConfig), crate::NetError> {
+) -> Result<(quinn::ServerConfig, quinn::ClientConfig, quinn::ClientConfig), crate::NetError> {
     let build = || -> anyhow::Result<_> {
-        let mut t = quinn::TransportConfig::default();
-        t.max_concurrent_uni_streams(frame::MAX_UNI_STREAMS.into())
-            .max_concurrent_bidi_streams(frame::MAX_BIDI_STREAMS.into())
-            .stream_receive_window(frame::STREAM_RECEIVE_WINDOW.into())
-            .keep_alive_interval(Some(KEEP_ALIVE))
-            .max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?))
-            .send_window(crate::qos::SEND_WINDOW)
-            .datagram_send_buffer_size(crate::qos::DATAGRAM_SEND_BUFFER);
-        crate::qos::interactive_congestion(&mut t);
-        let t = Arc::new(t);
+        let t = Arc::new(interactive_transport()?);
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(
             credentials.server_config()?,
         )?));
@@ -169,7 +180,13 @@ fn transport(
             credentials.client_config(None)?,
         )?));
         client.transport_config(t);
-        Ok((server, client))
+        // Give a lost LAN Initial a second chance before the first half-second
+        // heartbeat. Only the pre-sample estimate changes, not the dial budget.
+        let mut local = interactive_transport()?;
+        local.initial_rtt(Duration::from_millis(100));
+        let mut lan_client = client.clone();
+        lan_client.transport_config(Arc::new(local));
+        Ok((server, client, lan_client))
     };
     build().map_err(|e| crate::NetError::Endpoint(e.to_string()))
 }
@@ -191,7 +208,7 @@ pub(super) async fn run(
     };
     let send_errors = crate::qos::SendErrors::default();
     let setup = || -> Result<_, crate::NetError> {
-        let (server, client) = transport(&credentials)?;
+        let (server, client, lan_client) = transport(&credentials)?;
         #[cfg(any(target_os = "macos", test))]
         let socket = udp::Socket::from_std_observed(
             udp_socket,
@@ -209,9 +226,9 @@ pub(super) async fn run(
             Arc::new(quinn::TokioRuntime),
         )?;
         endpoint.set_default_client_config(client.clone());
-        Ok((endpoint, socket, client))
+        Ok((endpoint, socket, client, lan_client))
     };
-    let (endpoint, socket, probe_client) = match setup() {
+    let (endpoint, socket, probe_client, lan_client) = match setup() {
         Ok(endpoint) => endpoint,
         Err(e) => {
             let _ = start.send(Err(e));
@@ -247,6 +264,7 @@ pub(super) async fn run(
         #[cfg(any(target_os = "macos", test))]
         socket,
         probe_client,
+        lan_client,
         accepting: Default::default(),
         shared: shared.clone(),
         events,
@@ -282,6 +300,7 @@ pub(super) async fn run(
             commands: shared.commands.clone(),
         }),
         probes: HashMap::new(),
+        probe_nonce: 0,
     };
     network.publish();
     let _ = start.send(Ok(()));
@@ -400,11 +419,7 @@ impl Network {
             }
         }
         for probe in self.probes.values() {
-            include(
-                probe
-                    .pending
-                    .map_or(probe.next, |(_, sent)| sent + Duration::from_millis(500)),
-            );
+            include(probe.deadline());
         }
         next
     }
@@ -616,20 +631,12 @@ impl Network {
                     connection,
                     tag,
                     message,
+                    heartbeat,
                 } => {
                     if let Some(&uid) = self.connections.get(&connection) {
-                        let heartbeat = match message.as_ref() {
-                            LinkMsg::Pulse(pulse) => self
-                                .core
-                                .links
-                                .values()
-                                .find(|l| l.wire.path_id == pulse.path_id)
-                                .map(|l| (l.id, pulse.nonce)),
-                            _ => None,
-                        };
                         self.send_control(uid, tag, *message);
-                        if let Some((link, nonce)) = heartbeat {
-                            self.write_heartbeat(link, uid, tag, nonce);
+                        if let Some((link, scheduled)) = heartbeat {
+                            self.write_heartbeat(link, uid, tag, scheduled);
                         }
                     }
                 }
@@ -1254,11 +1261,9 @@ impl Network {
             }
             Command::Probe(connection, active) => {
                 if active {
-                    self.probes.entry(connection).or_insert(low::Probe {
-                        next: Instant::now(),
-                        nonce: 0,
-                        pending: None,
-                    });
+                    self.probes
+                        .entry(connection)
+                        .or_insert_with(|| low::Probe::new(Instant::now()));
                 } else {
                     self.probes.remove(&connection);
                 }
@@ -1366,10 +1371,10 @@ impl Network {
             }
         }
     }
-    fn write_heartbeat(&mut self, link: LinkId, uid: usize, tag: u64, nonce: u64) {
+    fn write_heartbeat(&mut self, link: LinkId, uid: usize, tag: u64, scheduled: u64) {
         // No runtime yield between these Quinn writes: N0 and the registered I0/M0
         // records reach the same driver turn. MTU/congestion can still split packets.
-        let periodic = nonce.is_multiple_of(4);
+        let periodic = scheduled.is_multiple_of(4);
         let frozen = self.core.links.get(&link).is_none_or(|l| l.frozen());
         let mut indices = Vec::new();
         for (index, writer) in self.writers.iter_mut().enumerate() {
@@ -1399,7 +1404,7 @@ impl Network {
             .heartbeat_batches
             .lock()
             .unwrap()
-            .push((nonce, Instant::now(), accepted));
+            .push((scheduled, Instant::now(), accepted));
     }
     fn read_one(&mut self, class: u8, cx: &mut Context<'_>) -> bool {
         let Some(index) = self
@@ -2192,7 +2197,13 @@ impl Network {
                 };
                 let mut trace =
                     diagnostics::CandidateDial::start(dial.peer, address, diagnostics::hex(&id.random), dial.origin);
-                match self.endpoint.connect(address, crate::tls::SERVER_NAME) {
+                let attempt = if local_candidate(address) {
+                    self.endpoint
+                        .connect_with(self.lan_client.clone(), address, crate::tls::SERVER_NAME)
+                } else {
+                    self.endpoint.connect(address, crate::tls::SERVER_NAME)
+                };
+                match attempt {
                     Ok(connecting) => {
                         dial.attempts.push(Handshake {
                             trace: Some(trace),

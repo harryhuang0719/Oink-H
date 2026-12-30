@@ -395,9 +395,9 @@ it.each([false, true])('keeps Stop while offline without making a new request (W
   await screen.findByText('24.7 ms');
   const interrupted = { ...current, state: 'reconnecting', source_display_key: null, workspace: { ...capable, transport_epoch: 2 } } as const;
   rerender(<Cards windows={windows} offline/>);
-  expect(screen.getByText('正在重连，桌面最多保留 8 秒。')).toBeTruthy();
+  expect(screen.getByText('正在重连，桌面最多保留 30 秒。')).toBeTruthy();
   act(() => agent.receive({ type: 'window_share', data: { session: interrupted } }));
-  expect(screen.getByText('正在重连，桌面最多保留 8 秒。')).toBeTruthy();
+  expect(screen.getByText('正在重连，桌面最多保留 30 秒。')).toBeTruthy();
   expect(screen.queryByRole('combobox')).toBeNull();
   expect(screen.queryByText('24.7 ms')).toBeNull();
   expect(screen.queryByRole('switch')).toBeNull();
@@ -421,7 +421,7 @@ it('keeps the existing card locked until the replacement transport is ready', as
     ...current, workspace, state: 'connecting', source_display_key: null, offer_sdp: 'new',
   } } }));
   act(() => agent.receive({ type: 'window_share', data: { session: current } }));
-  expect(screen.getByText('正在重连，桌面最多保留 8 秒。')).toBeTruthy();
+  expect(screen.getByText('正在重连，桌面最多保留 30 秒。')).toBeTruthy();
   expect(screen.queryByRole('button', { name: '返回扩展屏' })).toBeNull();
   expect(screen.queryByRole('combobox')).toBeNull();
   act(() => agent.receive({ type: 'window_share', data: { session: { ...current, workspace } } }));

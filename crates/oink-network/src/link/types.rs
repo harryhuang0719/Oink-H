@@ -31,7 +31,7 @@ pub enum LinkPath {
 /// The three dial modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialMode {
-    /// Pairing. Never tries a relay.
+    /// Pairing or a two-member group. Never tries a relay.
     DirectOnly,
     /// New target, own restart. Relay only after the direct dial failed (at once when
     /// there are no candidate addresses).

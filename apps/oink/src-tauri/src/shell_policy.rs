@@ -35,9 +35,10 @@ pub(crate) fn allows_request(label: &str, request: &oink_agent::api::Request) ->
     use oink_agent::api::Request;
     match View::from_label(label) {
         Some(View::Main) => true,
-        Some(View::About | View::Quit) => {
-            !matches!(request, Request::ClipboardHistory { .. } | Request::WindowScenes { .. })
-        }
+        Some(View::About | View::Quit) => !matches!(
+            request,
+            Request::ClipboardHistory { .. } | Request::ClipboardTransfers { .. } | Request::WindowScenes { .. }
+        ),
         None => false,
     }
 }
@@ -308,6 +309,10 @@ mod tests {
     fn private_requests_are_not_available_to_auxiliary_webviews() {
         for json in [
             serde_json::json!({"method":"clipboard_history","params":{"action":{"kind":"list"}}}),
+            serde_json::json!({"method":"clipboard_transfers","params":{"action":{"kind":"list"}}}),
+            serde_json::json!({"method":"clipboard_transfers","params":{"action":{"kind":"fetch","id":"batch"}}}),
+            serde_json::json!({"method":"clipboard_transfers","params":{"action":{"kind":"cancel","id":"batch"}}}),
+            serde_json::json!({"method":"clipboard_transfers","params":{"action":{"kind":"clear_finished"}}}),
             serde_json::json!({"method":"window_scenes","params":{"session_id":"local","action":{"kind":"candidates"}}}),
         ] {
             let request = serde_json::from_value(json).unwrap();

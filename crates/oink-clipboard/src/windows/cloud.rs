@@ -1664,10 +1664,9 @@ impl Work {
             if let Some(waiters) = self.service.fetches.lock().unwrap().get_mut(&self.request.transfer) {
                 waiters.subtract(None, 0, offset as i64);
             }
-            self.delivery
-                .file(self.index)
-                .hydrated
-                .fetch_add(count as u64, Ordering::Release);
+            // Every hydration reads from zero against the same selected
+            // version. A retry must not count an overlapping prefix twice.
+            file.hydrated.fetch_max(offset, Ordering::Release);
         }
         self.service
             .native_complete(self.delivery.id, self.index, metadata.size);
@@ -4843,6 +4842,23 @@ mod tests {
             "the fake callback does not physically delete native files"
         );
     }
+    #[test]
+    fn repeated_hydration_of_the_same_version_does_not_count_bytes_twice() {
+        let _serial = SERIAL.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (service, receiver) = fake(temp.path().join("CloudFiles"));
+        let size = 131073usize;
+        let bytes = Bytes::new(size);
+        let delivery = service
+            .publish(vec![entry("file", size as u64, false)], bytes.clone(), Instant::now())
+            .unwrap();
+        for _ in 0..2 {
+            assert!(request(&service, &delivery, &receiver, 0, false));
+            assert_eq!(delivery.file(0).hydrated.load(Ordering::Acquire), size as u64);
+        }
+        assert_eq!(bytes.opens.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn cancelled_queued_fetch_releases_worker_without_opening_source() {
         let _serial = SERIAL.lock().unwrap();

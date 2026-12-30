@@ -166,10 +166,11 @@ impl Delivery {
         if (code & 0xffff) != ERROR_IO_PENDING as i32 {
             return trace.hr(78, code);
         }
-        let mut progress = self.file(index).hydrated.load(Ordering::Acquire);
+        let slot = self.file(index);
+        let mut progress = slot.hydrated.load(Ordering::Acquire);
         let mut changed = Instant::now();
         loop {
-            let next = self.file(index).hydrated.load(Ordering::Acquire);
+            let next = slot.hydrated.load(Ordering::Acquire);
             if next != progress {
                 progress = next;
                 changed = Instant::now();
@@ -382,11 +383,28 @@ impl Delivery {
             check()?;
             let (_, index, path) = self.native_entry(node.id)?;
             let file = self.checked_file(&service, index, &path, true)?;
-            self.hydrate_native(&service, index, &file, &**check)?;
+            let state = self.file(index);
+            let started = Instant::now();
+            let last_tick = AtomicU64::new(0);
+            let last_bytes = AtomicU64::new(0);
+            self.hydrate_native(&service, index, &file, &|| {
+                check()?;
+                // The native cancellation poll already runs every 25 ms.
+                // Publish at most four updates per second, without another timer.
+                let tick = started.elapsed().as_millis() as u64 / 250;
+                if tick > last_tick.load(Ordering::Relaxed) {
+                    last_tick.store(tick, Ordering::Relaxed);
+                    let bytes = state.hydrated.load(Ordering::Acquire);
+                    if bytes > last_bytes.load(Ordering::Relaxed) {
+                        last_bytes.store(bytes, Ordering::Relaxed);
+                        progress(total.saturating_add(bytes), files.len() as u64);
+                    }
+                }
+                Ok(())
+            })?;
             // The OS can complete hydration before the fetch worker releases
             // its final mutation guard. Join that worker before requesting
             // write access for FlushFileBuffers, and retain its version.
-            let state = self.file(index);
             let selected = state.selected.lock().unwrap();
             let version = selected.1.unwrap_or(node.version);
             // A simultaneous MOVE may already have renamed this object. Reopen

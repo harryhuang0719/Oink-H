@@ -1,4 +1,5 @@
 //! File diagnostics must describe file offers, never ordinary clipboard readers.
+use super::transfers::{Phase, TransferAction, TransferQueue};
 use super::*;
 use crate::api::{AgentApi, ApiEvent, LiveViews};
 use crate::snapshot_tests::{Displays, common, start_with_clip};
@@ -65,6 +66,12 @@ fn rich_text_readers_do_not_create_a_waiting_file_transfer() {
                 b.clipboard_transfer().unwrap()
             );
             assert!(statuses.lock().unwrap().is_empty());
+            assert!(
+                b.clipboard_transfers(TransferAction::List {})
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
             b.fetch_clipboard_files().unwrap();
             handle.settle().await;
             assert!(b.clipboard_transfer().unwrap().is_none());
@@ -143,6 +150,21 @@ fn file_offer_has_initial_items_and_late_progress_cannot_restore_a_retired_offer
             let status = b.clipboard_transfer().unwrap().unwrap();
             assert_eq!(status.phase, FileTransferPhase::Failed);
             assert_eq!(status.files, 1);
+            let queue = b.clipboard_transfers(TransferAction::List {}).unwrap();
+            assert_eq!(queue.entries.len(), 1);
+            let entry = &queue.entries[0];
+            assert_eq!(entry.phase, Phase::Failed);
+            assert!(!entry.can_fetch && !entry.can_cancel);
+            assert!(
+                b.clipboard_transfers(TransferAction::Fetch { id: entry.id.clone() })
+                    .is_err()
+            );
+            assert!(
+                b.clipboard_transfers(TransferAction::ClearFinished {})
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
             assert!(statuses.lock().unwrap().iter().all(|s| s.files > 0));
             let (id, batch, progress) = {
                 let current = handle.shared.native_target.lock().unwrap();
@@ -159,6 +181,12 @@ fn file_offer_has_initial_items_and_late_progress_cannot_restore_a_retired_offer
             assert!(
                 b.clipboard_transfer().unwrap().is_none(),
                 "queued progress re-admitted a retired offer"
+            );
+            assert!(
+                b.clipboard_transfers(TransferAction::List {})
+                    .unwrap()
+                    .entries
+                    .is_empty()
             );
 
             // A new remote ordinary copy must also replace the previous file
@@ -177,6 +205,189 @@ fn file_offer_has_initial_items_and_late_progress_cannot_restore_a_retired_offer
             handle.settle().await;
             assert!(b.clipboard_transfer().unwrap().is_none());
             b.unsubscribe(subscription);
+            a.shutdown().await;
+            b.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn queue_targets_the_attempt_across_new_copies_pause_and_resume() {
+    crate::test_watchdog::run(
+        module_path!(),
+        "queue_targets_the_attempt_across_new_copies_pause_and_resume",
+        Some(4),
+        async {
+            let root = tempfile::tempdir().unwrap();
+            let source = Arc::new(FakeClipboard::new());
+            let target = Arc::new(FakeClipboard::new());
+            target.set_deferred_native(true);
+            let a = start_with_clip(
+                &oink_test_support::network_config(root.path().join("a"), "a", 0),
+                &Displays::new("a"),
+                Some(source.clone()),
+            )
+            .await;
+            let b = start_with_clip(
+                &oink_test_support::network_config(root.path().join("b"), "b", 0),
+                &Displays::new("b"),
+                Some(target.clone()),
+            )
+            .await;
+            common::pair(&a, &b).await;
+            common::active(&[&a, &b]).await;
+            let handle = b.inner.clip.get().unwrap();
+            let list = || b.clipboard_transfers(TransferAction::List {}).unwrap();
+            let copy = |name: &str| {
+                let path = a.data_dir().join(name);
+                // Read just the first tiny file. The second is sparse, above
+                // the Mac eager threshold, and never crosses the gate.
+                let size = oink_clipboard::model::AUTO_PULL_BYTES + 1;
+                std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+                let small = path.with_extension("txt");
+                std::fs::write(&small, b"progress").unwrap();
+                source.copy(
+                    vec![ClipData::Files(vec![
+                        oink_clipboard::FileEntry {
+                            path: format!("{name}.txt"),
+                            is_dir: false,
+                            size: 8,
+                            modified_ms: None,
+                            local_path: Some(small),
+                        },
+                        oink_clipboard::FileEntry {
+                            path: name.into(),
+                            is_dir: false,
+                            size,
+                            modified_ms: None,
+                            local_path: Some(path),
+                        },
+                    ])],
+                    Sensitivity::Normal,
+                );
+            };
+            copy("never-in-ipc.bin");
+            common::until("deferred file declaration", || {
+                target.native_spec().is_some() && !list().entries.is_empty()
+            })
+            .await;
+            handle.settle().await;
+            let first = list().entries.remove(0);
+            assert_eq!(first.phase, Phase::Pending);
+            assert!(!first.can_cancel && !first.can_fetch);
+            assert!(
+                b.clipboard_transfers(TransferAction::Fetch { id: first.id.clone() })
+                    .is_err()
+            );
+            assert!(!serde_json::to_string(&first).unwrap().contains("never-in-ipc"));
+            let namespace = target
+                .native_spec()
+                .unwrap()
+                .file_contents
+                .unwrap()
+                .namespace()
+                .unwrap();
+            assert!(namespace.source_link().is_none(), "listing must not acquire a grant");
+            // Commit a native grant, then hold actual hydration across a new copy.
+            let (owner, release) = NativeCopy::gated(namespace.clone());
+            tokio::task::spawn_blocking(move || namespace.prepare())
+                .await
+                .unwrap()
+                .unwrap();
+            common::until("first grant and native publication ready", || {
+                list().entries[0].can_fetch
+            })
+            .await;
+            let node = b.clone();
+            let request = serde_json::from_value(serde_json::json!({
+                "method":"clipboard_transfers", "params":{"action":{"kind":"fetch","id":first.id}}
+            }))
+            .unwrap();
+            let fetched: TransferQueue = tokio::task::spawn_blocking(move || {
+                let reply = crate::api::dispatch(&node, request).unwrap();
+                serde_json::from_value(serde_json::to_value(reply).unwrap()).unwrap()
+            })
+            .await
+            .unwrap();
+            assert!(fetched.entries[0].can_cancel);
+            assert!(!fetched.entries[0].can_fetch);
+            common::until("first native file stored", || {
+                list().entries.first().is_some_and(|row| {
+                    row.phase == Phase::Downloading && row.done == 8 && row.files_done == 1 && row.files == 2
+                })
+            })
+            .await;
+
+            copy("new-offer.bin");
+            common::until("old delivery and new offer", || {
+                let state = list();
+                state.entries.len() == 2
+                    && state.entries[1].phase == Phase::Pending
+                    && b.clipboard_activity().unwrap().len() >= 2
+            })
+            .await;
+            let namespace = target
+                .native_spec()
+                .unwrap()
+                .file_contents
+                .unwrap()
+                .namespace()
+                .unwrap();
+            let (next_owner, release_next) = NativeCopy::gated(namespace.clone());
+            common::until("next receiver bound", || list().entries[1].can_fetch).await;
+            let prior = list().entries.remove(0);
+            assert_eq!(prior.id, first.id);
+            assert_eq!((prior.phase, prior.done, prior.files_done), (Phase::Downloading, 8, 1));
+            assert!(prior.files_known);
+            assert_eq!(prior.total, oink_clipboard::model::AUTO_PULL_BYTES + 9);
+            let second = list().entries.remove(1);
+            assert_ne!(first.id, second.id);
+            assert!(
+                b.clipboard_transfers(TransferAction::Fetch { id: first.id.clone() })
+                    .is_err()
+            );
+            assert!(
+                b.clipboard_transfers(TransferAction::Cancel { id: "f".repeat(32) })
+                    .is_err()
+            );
+            let count = target.change_count();
+            let cancelled = b
+                .clipboard_transfers(TransferAction::Cancel { id: first.id.clone() })
+                .unwrap();
+            drop(release);
+            drop(owner);
+            assert_eq!(cancelled.entries[0], second);
+            assert_eq!(cancelled.entries[1].phase, Phase::Cancelled);
+            assert_eq!(target.change_count(), count);
+            assert!(b.clipboard_transfers(TransferAction::Cancel { id: first.id }).is_err());
+            let cleared = b.clipboard_transfers(TransferAction::ClearFinished {}).unwrap();
+            assert_eq!(cleared.entries.as_slice(), std::slice::from_ref(&second));
+            namespace.start_native_delivery();
+            assert!(list().entries[0].can_cancel);
+            let (clip, remote) = handle.shared.native_target.lock().unwrap().clone().unwrap();
+            handle.set_paused(true);
+            drop(release_next);
+            drop(next_owner);
+            assert_eq!(remote.progress().borrow().phase, content::TransferPhase::Cancelled);
+            assert_eq!(
+                list(),
+                TransferQueue {
+                    active: false,
+                    entries: vec![]
+                }
+            );
+            handle.set_paused(false);
+            handle
+                .tx
+                .send(Input::Progress(
+                    clip,
+                    remote.batch_id(),
+                    remote.progress().borrow().clone(),
+                ))
+                .unwrap();
+            handle.settle().await;
+            assert!(list().entries.iter().all(|entry| entry.id != second.id));
+            assert!(b.clipboard_transfers(TransferAction::Fetch { id: second.id }).is_err());
             a.shutdown().await;
             b.shutdown().await;
         },
@@ -270,6 +481,21 @@ struct NativeCopy {
     namespace: Arc<dyn content::namespace::Namespace>,
     directory: tempfile::TempDir,
     stored: Mutex<Vec<content::namespace::StoredFile>>,
+    wait: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+impl NativeCopy {
+    fn gated(namespace: Arc<dyn content::namespace::Namespace>) -> (Arc<Self>, std::sync::mpsc::Sender<()>) {
+        let (release, wait) = std::sync::mpsc::channel();
+        let owner = Arc::new(Self {
+            namespace: namespace.clone(),
+            directory: tempfile::tempdir().unwrap(),
+            stored: Mutex::default(),
+            wait: Mutex::new(Some(wait)),
+        });
+        let native: Arc<dyn content::namespace::NativeFiles> = owner.clone();
+        namespace.bind_native(Arc::downgrade(&native)).unwrap();
+        (owner, release)
+    }
 }
 impl content::namespace::NativeFiles for NativeCopy {
     fn persist_link(&self, descriptor: &content::linked::Descriptor) -> std::io::Result<()> {
@@ -296,6 +522,7 @@ impl content::namespace::NativeFiles for NativeCopy {
         check: &content::ReaderGuard,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> std::io::Result<Vec<content::namespace::StoredFile>> {
+        let mut wait = self.wait.lock().unwrap().take();
         let mut stored = self.stored.lock().unwrap();
         if !stored.is_empty() {
             return Ok(stored.clone());
@@ -316,6 +543,10 @@ impl content::namespace::NativeFiles for NativeCopy {
                 size,
             });
             progress(bytes, stored.len() as u64);
+            if let Some(wait) = wait.take() {
+                let _ = wait.recv_timeout(Duration::from_secs(10));
+                check()?;
+            }
         }
         oink_foundation::storage::atomic_write(
             &self.directory.path().join("stored.json"),
@@ -363,6 +594,7 @@ impl ClipboardBackend for GatedFilePublication {
                 namespace: namespace.clone(),
                 directory: tempfile::tempdir().map_err(|_| ClipboardError::Unsupported)?,
                 stored: Mutex::default(),
+                wait: Mutex::default(),
             });
             let native: Arc<dyn content::namespace::NativeFiles> = received.clone();
             namespace
@@ -446,6 +678,16 @@ fn delayed_native_publication_cannot_reset_completed_delivery_to_waiting() {
             assert_eq!(status.phase, FileTransferPhase::Ready);
             assert_eq!((status.files_done, status.files), (1, 1));
             assert_eq!((status.done, status.total), (1024, 1024));
+            let queue = b.clipboard_transfers(TransferAction::List {}).unwrap();
+            assert_eq!(queue.entries.len(), 1);
+            let entry = &queue.entries[0];
+            assert_eq!(entry.phase, Phase::Ready);
+            assert_eq!(
+                (entry.done, entry.total, entry.files_done, entry.files),
+                (1024, 1024, 1, 1)
+            );
+            assert!(!entry.can_fetch && !entry.can_cancel);
+            assert!(!serde_json::to_string(&queue).unwrap().contains("source.bin"));
             a.shutdown().await;
             b.shutdown().await;
         },

@@ -461,7 +461,7 @@ export function DeviceItem({ d, display, now, selected, collapsed, exitName = nu
       </span>
       <Connection d={d}/>
       {action && <div className="dev__display" data-workspace={action.resolution ? '' : undefined}>
-        {action.reconnecting ? <span role="status">{tr('正在重连，桌面最多保留 8 秒。')}</span>
+        {action.reconnecting ? <span role="status">{tr('正在重连，桌面最多保留 30 秒。')}</span>
           : action.connecting && <span role="status">{tr('正在连接扩展屏…')}</span>}
         {action.switchDesktop ? <>
           <button type="button" className="dev__desktop ok-focusable" onClick={action.switchDesktop.run}>

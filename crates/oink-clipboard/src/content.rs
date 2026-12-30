@@ -32,7 +32,7 @@ pub mod native_read;
 mod snapshot;
 mod transfer;
 pub(crate) mod url;
-pub use remote::{Received, Remote};
+pub use remote::{FileDelivery, FileQueue, Received, Remote};
 pub use snapshot::Snapshot;
 pub use transfer::{FileRetention, Registry, SourceLease};
 

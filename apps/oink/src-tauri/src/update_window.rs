@@ -7,6 +7,7 @@ pub(crate) fn decode(request: serde_json::Value) -> Result<oink_agent::api::Requ
     let sensitive = match method {
         Some("save_auto_unlock") => Some("invalid password request"),
         Some("clipboard_history") => Some("invalid clipboard history request"),
+        Some("clipboard_transfers") => Some("invalid clipboard transfer request"),
         _ => None,
     };
     let updating = method == Some("update");
@@ -196,6 +197,15 @@ mod tests {
         }))
         .unwrap_err();
         assert_eq!(error.message(), "invalid clipboard history request");
+        assert!(!format!("{error:?}").contains("synthetic-private-content"));
+    }
+    #[test]
+    fn malformed_transfer_action_never_echoes_its_value() {
+        let error = decode(serde_json::json!({
+            "method":"clipboard_transfers", "params":{"action":{"kind":"synthetic-private-content"}}
+        }))
+        .unwrap_err();
+        assert_eq!(error.message(), "invalid clipboard transfer request");
         assert!(!format!("{error:?}").contains("synthetic-private-content"));
     }
     #[test]

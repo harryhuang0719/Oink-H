@@ -81,7 +81,7 @@ fn error(message: &'static str) -> ApiError {
         message: message.into(),
     }
 }
-fn plain(value: &str, max: usize) -> String {
+pub(super) fn plain(value: &str, max: usize) -> String {
     value
         .chars()
         .take(max)
@@ -566,6 +566,7 @@ impl Task {
                 self.ordering.restore(None);
                 self.ordering.written(*count);
                 self.remote_scope = None;
+                self.retire_offer();
                 self.fetch_requested = None;
                 self.provider_retry = None;
                 self.native_source = None;

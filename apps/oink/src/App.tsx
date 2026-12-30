@@ -485,7 +485,7 @@ export function App() {
     /** Create snapshots the live layout into a new current profile; not a canvas history
      * step. A refusal (including stale_state) keeps the dialog and its name for resubmission. */
     const createProfile = async (name: string) => {
-        if (reconnecting) return tr('正在重连，桌面最多保留 8 秒。');
+        if (reconnecting) return tr('正在重连，桌面最多保留 30 秒。');
         if (dock) return dockHint();
         const current = agent.get().layoutProfiles;
         if (!current) return problemText('unavailable');
@@ -778,7 +778,7 @@ export function App() {
                         setNavOpen(true);
                         setNavMode(navMode === action ? 'devices' : action);
                     } }} version={state.boot?.version ?? version} sideExtra={navMode === 'add' ? <SelfInfo container={winEl}/> : null}
-        titleEnd={<>{!remotePaused && !onboarding && <ClipboardButton/>}<UpgradeButton/><PromoArea sponsor={!prefs.presentation.hide_sponsor} container={winEl}/></>} titleCenter={self?.paused ? <span className="win__paused"><PauseGlyph/>{tr('共享已暂停')}</span> : null} navBack={!remotePaused && platform === 'win' && navMode !== 'devices' ? { title: navMode === 'add' ? tr('添加设备') : tr('设置'), label: tr('返回设备列表'), onBack: () => setNavMode('devices') } : null} nav={collapsed => remotePaused ? null : <>
+        titleEnd={<>{!remotePaused && !self?.paused && !state.overview?.pause?.paused && !onboarding && <ClipboardButton/>}<UpgradeButton/><PromoArea sponsor={!prefs.presentation.hide_sponsor} container={winEl}/></>} titleCenter={self?.paused ? <span className="win__paused"><PauseGlyph/>{tr('共享已暂停')}</span> : null} navBack={!remotePaused && platform === 'win' && navMode !== 'devices' ? { title: navMode === 'add' ? tr('添加设备') : tr('设置'), label: tr('返回设备列表'), onBack: () => setNavMode('devices') } : null} nav={collapsed => remotePaused ? null : <>
           <div className="nav-stack">
             {platform === 'win' && <RequestsGroup pairing={pairing} collapsed={collapsed} onExpand={() => setNavOpen(true)} hidden={navMode === 'settings'}/>}
             <div className="nav-view" key={navMode} data-view={navMode} data-anim={navSwitched ? '' : undefined}>{platform === 'mac' && <><AddHead open={navMode !== 'devices'} title={navMode === 'add' ? tr('添加设备') : tr('设置')} onBack={() => setNavMode('devices')}/><RequestsGroup pairing={pairing} collapsed={collapsed} onExpand={() => setNavOpen(true)} hidden={navMode === 'settings'}/></>}{navMode === 'add' ? <AddPanel pairing={pairing}/> : navMode === 'settings' ? <SettingsNav platform={platform} query={query} onQuery={setQuery} active={section} onJump={id => setJump({ section: id, n: Date.now() })}/> : <DeviceList display={display}
@@ -803,8 +803,8 @@ export function App() {
             </div>
             <Arrangement platform={platform} screens={visible} geometryScreens={screens} readOnly={layoutReadOnly} onProjection={previewScreens} onScreensChange={(next, change) => { void saveScreens(next, change.label, change.merge); }} selectedId={selected} onSelect={selectScreen} settings={{ showHotZones: false, snapping: true, compact: compactLayout, padding: navOpen ? 24 : 48, step: 10 }} keyScope={canvas} hintId={hint} selectedGroup={selectedGroup} contextFor={s => dock?.target.id === s.id ? `device:${dock.peer}` : `screen:${s.id}`} screenEditable={independent} screenPreview={layoutReadOnly ? null : screenPreview} onScreenMove={move => { void moveScreen(move); }}/>
           </div>
-          {reconnecting ? <p id={hint} className="disp__dock-hint">
-            {tr('正在重连，桌面最多保留 8 秒。')}
+          {reconnecting ? <p id={hint} className="disp__dock-hint" role="status">
+            {tr('正在重连，桌面最多保留 30 秒。')}
             {(!navOpen || navMode !== 'devices' || !devices.some(d => d.id === reconnecting.peer)) &&
               <Button size="sm" variant="ghost" onClick={() => display.stop(reconnecting.peer)}>{tr('停止扩展屏')}</Button>}
           </p> : dock && <p id={hint} className="disp__dock-hint" role="status">{dockHint()}</p>}

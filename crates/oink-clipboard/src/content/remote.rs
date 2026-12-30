@@ -13,6 +13,8 @@ mod history;
 pub use history::Received;
 mod memory;
 mod network;
+mod queue;
+pub use queue::{FileDelivery, FileQueue};
 mod tree;
 
 #[derive(Clone)]
@@ -36,6 +38,7 @@ struct Inner {
     progress: tokio::sync::watch::Sender<super::TransferProgress>,
     last_progress: Mutex<tokio::time::Instant>,
     delivery_started: AtomicBool,
+    queue: std::sync::OnceLock<Weak<FileQueue>>,
     automatic_files: AtomicBool,
     delivery_report: std::sync::OnceLock<std::time::Instant>,
     report_drag: bool,
@@ -202,6 +205,7 @@ impl Remote {
             progress: tokio::sync::watch::channel(super::TransferProgress::new()).0,
             last_progress: Mutex::new(tokio::time::Instant::now()),
             delivery_started: AtomicBool::new(false),
+            queue: Default::default(),
             automatic_files: AtomicBool::new(false),
             delivery_report: std::sync::OnceLock::new(),
             report_drag: !matches!(demand, Demand::Clipboard),
@@ -271,13 +275,16 @@ impl Remote {
         true
     }
     pub fn cancel(&self) {
+        self.try_cancel();
+    }
+    fn try_cancel(&self) -> bool {
         if self
             .0
             .terminal
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return;
+            return false;
         }
         self.record_delivery(crate::timing::Outcome::Cancelled);
         self.0.cancelled.store(true, Ordering::Release);
@@ -285,21 +292,24 @@ impl Remote {
             history.revoke();
         }
         self.0.changed.notify_waiters();
-        for slot in self.0.slots.lock().unwrap().values() {
-            let mut result = slot.result.lock().unwrap();
-            if result.is_none() {
-                *result = Some(Err(Unavailable::Cancelled));
-            }
-            slot.ready.notify_all();
-            slot.changed.notify_waiters();
-        }
+        self.wake_readers(Unavailable::Cancelled);
         if let Some(files) = &self.0.files {
             files.cancel();
         }
+        self.finish_queue(super::TransferPhase::Cancelled);
         self.update_progress(false, |p| {
             p.phase = super::TransferPhase::Cancelled;
             p.failure = Some(Unavailable::Cancelled);
         });
+        true
+    }
+    fn wake_readers(&self, failure: Unavailable) {
+        let slots = std::mem::take(&mut *self.0.slots.lock().unwrap());
+        for slot in slots.into_values() {
+            slot.result.lock().unwrap().get_or_insert(Err(failure));
+            slot.ready.notify_all();
+            slot.changed.notify_waiters();
+        }
     }
     fn request(&self, id: RepresentationId) -> Arc<Slot> {
         let demand = *self.0.demand.lock().unwrap();
@@ -536,7 +546,13 @@ impl Remote {
                         *previous = (*previous).max(offset);
                         fresh
                     };
-                    self.update_progress(fresh > 0, |p| p.bytes = p.bytes.saturating_add(fresh));
+                    if self.0.queue.get().is_some() {
+                        if fresh > 0 {
+                            *self.0.last_progress.lock().unwrap() = tokio::time::Instant::now();
+                        }
+                    } else {
+                        self.update_progress(fresh > 0, |p| p.bytes = p.bytes.saturating_add(fresh));
+                    }
                     *deadline = self.deadline_with_floor(slot.deadline_floor);
                 }
                 ContentMsg::RepresentationEnd {

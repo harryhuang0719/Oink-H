@@ -99,6 +99,7 @@ impl Owner {
     pub(super) fn control(&mut self, id: String, command: DisplayCommand) -> ApiResult<()> {
         let session = self
             .workspace_session(&id, true)
+            .filter(|s| !s.recovery.pending())
             .ok_or_else(|| state_error("No live display controls"))?;
         match session.view.direction {
             WindowDirection::Source => {
@@ -120,7 +121,7 @@ impl Owner {
     pub(super) fn receive_control(&self, id: String, command: DisplayCommand) {
         if self
             .workspace_session(&id, true)
-            .is_some_and(|s| s.view.direction == WindowDirection::Viewer)
+            .is_some_and(|s| s.view.direction == WindowDirection::Viewer && !s.recovery.pending())
         {
             self.node.emit(ApiEvent::WindowDisplayControl {
                 session_id: id,
@@ -204,8 +205,8 @@ impl Owner {
             sender.set_viewer_visible(visible).map_err(|error| error.to_string())?;
         }
         let session = self.session.as_mut().expect("validated source");
-        session.viewer_reported = true;
-        if session.observe_viewer(visible, resolution) {
+        let first_report = !std::mem::replace(&mut session.viewer_reported, true);
+        if session.observe_viewer(visible, resolution) || (first_report && session.recovery.pending()) {
             self.publish();
         }
         Ok(())
@@ -251,6 +252,11 @@ impl Owner {
         }
         if let Some(current) = view.workspace.as_ref().and_then(|w| w.docked_to.as_ref()) {
             return *current == target;
+        }
+        // A replacement can only reconfirm the original dock. An undocked
+        // session must not acquire a new placement during rejoin.
+        if session.epoch() > 1 {
+            return false;
         }
         let workspace = self
             .session

@@ -70,6 +70,7 @@ pub(crate) fn start_link_runtime(
         generation: AtomicU64::new(0),
         activity: Mutex::default(),
         history: history::Store::new(group.clone(), &backend),
+        transfers: transfers::Transfers::new(group.clone()),
         transfer: Mutex::default(),
         dnd_files: Mutex::default(),
     });
@@ -104,6 +105,7 @@ pub(crate) fn start_link_runtime(
         tx,
         shared,
         observed,
+        configured: 0,
         copy_report: None,
         apply_report: None,
         last_write: None,
@@ -175,7 +177,6 @@ impl Task {
         .await;
         self.streams.pause_changed(!self.active());
         self.capture();
-        let mut configured = 0;
         let mut published = None;
         loop {
             let observation = (
@@ -245,7 +246,7 @@ impl Task {
                     },
                     Some(Input::Reconfigure(generation))=>if generation == self.shared.generation.load(Ordering::Acquire) {
                         self.reconfigure();
-                        configured = generation;
+                        self.configured = generation;
                         if !self.active() && let Some(store) = &grants {
                             // No watch while paused. End this clipboard owner
                             // now; independent Drop deadlines remain armed.
@@ -260,7 +261,18 @@ impl Task {
                         probe = true;
                     },
                     Some(Input::FetchFiles)=>self.fetch(),
-                    Some(Input::CancelFiles)=>{self.cancel_native_write();self.fetch_requested=None;self.cancelled=self.current_id();if let Some(mut status)=handle.transfer(){status.phase=FileTransferPhase::Cancelled;self.set_transfer(Some(status));}},
+                    Some(Input::FetchTransfer(request))=>self.fetch_transfer(request),
+                    Some(Input::CancelFiles(batch))=>{
+                        if let Some(id) = self.current_id() && self.current_batch(id) == Some(batch) {
+                            self.cancel_native_write();
+                            self.fetch_requested = None;
+                            self.cancelled = Some(id);
+                            if let Some(mut status) = handle.transfer() {
+                                status.phase = FileTransferPhase::Cancelled;
+                                self.set_transfer(Some(status));
+                            }
+                        }
+                    },
                     #[cfg(target_os = "macos")]
                     Some(Input::FileProviderAvailable)=>if self.active()&&self.provider_retry.is_some()&& let Some(offer)=self.ordering.current().cloned(){self.apply(offer);},
                     Some(Input::Progress(id,batch,value))=>self.progress(id,batch,value),
@@ -286,6 +298,7 @@ impl Task {
                     .is_some_and(|(_, from, scope)| from == peer && scope == stream)
                 {
                     self.remote_scope = None;
+                    self.shared.transfers.queue().retire_offer();
                     self.ordering.forget(peer);
                     // A download binds the offer and source Boot, so metadata
                     // stream replacement does not revoke its explicit demand.
@@ -296,7 +309,7 @@ impl Task {
             // resume capture. Then, while the worker runs, Ordering has no
             // quiet-window deadline to keep a competing write from overwriting
             // the source we are about to announce. Both commands wake this loop.
-            let ready = configured == self.shared.generation.load(Ordering::Acquire)
+            let ready = self.configured == self.shared.generation.load(Ordering::Acquire)
                 && self.restoring.is_none()
                 && (self.capture.is_none() || !self.sending());
             let messages = self.streams.poll_with_delivery(Instant::now(), ready);
@@ -318,6 +331,9 @@ impl Task {
                             continue;
                         }
                         if accepted && let Some(id) = self.current_id() {
+                            self.retire_offer();
+                            self.fetch_requested = None;
+                            self.provider_retry = None;
                             self.apply_report = report.map(|stamp| (id, stamp));
                             self.remote_scope = Some((id, peer, stream));
                             self.cancelled = None;
@@ -341,8 +357,10 @@ impl Task {
             }
         }
         self.shared.history.clear();
+        self.shared.transfers.replace().reset();
         self.cancel_native_write();
-        if let Some((_, remote)) = self.shared.native_target.lock().unwrap().take() {
+        let target = self.shared.native_target.lock().unwrap().take();
+        if let Some((_, remote)) = target {
             remote.cancel();
         }
         if let Some(capture) = self.capture.take() {

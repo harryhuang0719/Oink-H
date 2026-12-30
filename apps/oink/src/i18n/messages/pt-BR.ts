@@ -41,7 +41,6 @@ export const ptBR: Catalog = {
   'Mac 捕获的新帧': "Novos quadros capturados no Mac",
   'Windows 呈现帧': "Quadros exibidos no Windows",
   '匹配的样本': "Amostras correspondentes",
-  '正在重连，桌面最多保留 8 秒。': "Reconectando. A área de trabalho será mantida por até 8 segundos.",
   '未能恢复连接，扩展屏已关闭。请检查网络后重新开启。': "Não foi possível restabelecer a conexão. Verifique a rede e abra a tela estendida novamente.",
   '正在重新连接扩展屏…': "Reconectando a tela estendida…",
   '在扩展屏和 Mac 之间移动当前窗口': "Mover a janela ativa entre as telas",

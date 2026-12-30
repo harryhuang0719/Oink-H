@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import { OinkProvider } from 'oink-ui';
 import { ClipboardHistory } from './clipboard-history/ClipboardHistory';
-import type { HistoryAction, HistoryEntry } from './clipboard-history/types';
+import type { HistoryAction, HistoryEntry, TransferAction, TransferEntry } from './clipboard-history/types';
 import { DeviceList } from './devices/DeviceList';
 import type { Device } from './devices/types';
 import { setLanguage, tr } from './i18n';
@@ -44,12 +44,40 @@ function sampleHistory() {
   };
 }
 
+function sampleTransfers() {
+  const entry = (id: string, from_name: string, phase: TransferEntry['phase'], files: number,
+    files_done: number, total: number, done: number): TransferEntry => ({
+    id, from_name, phase, files, files_done, total, done, files_known: total > 0, can_fetch: phase === 'pending',
+    can_cancel: ['queued', 'preparing', 'downloading', 'reconnecting'].includes(phase),
+  });
+  let entries = params.has('empty') ? [] : [
+    entry('1', remote.name, 'downloading', 10, 4, 280000000, 168000000),
+    entry('2', 'Design workstation – north studio – editing suite', 'queued', 2, 0, 0, 0),
+    entry('3', 'Notebook', 'pending', 1, 0, 8500000, 0),
+    entry('4', remote.name, 'ready', 4, 4, 3160000, 3160000),
+    entry('5', 'Studio', 'failed', 3, 1, 0, 220000),
+    entry('6', 'Home', 'cancelled', 2, 0, 6000000, 100000),
+  ];
+  return async (action: TransferAction) => {
+    if (params.has('error')) throw new Error('unavailable');
+    if (action.kind === 'clear_finished') entries = entries.filter(row => row.can_fetch || row.can_cancel);
+    if (action.kind === 'fetch') entries = entries.map(row => row.id === action.id && row.can_fetch
+      ? { ...row, phase: 'queued', can_fetch: false, can_cancel: true } : row);
+    if (action.kind === 'cancel') {
+      const row = entries.find(item => item.id === action.id && item.can_cancel);
+      if (row) entries = [...entries.filter(item => item !== row), { ...row, phase: 'cancelled', can_cancel: false }];
+    }
+    return { active: !params.has('inactive'), entries };
+  };
+}
+
 export function SharingPreview() {
   const [container, setContainer] = useState<HTMLDivElement | null>(null);
   const [expanded, setExpanded] = useState(true);
   const [online, setOnline] = useState(pc || params.has('online'));
   const [selected, setSelected] = useState<string | null>(null);
   const [request] = useState(sampleHistory);
+  const [transferRequest] = useState(sampleTransfers);
   const state = params.has('blocked') ? 'denied' : params.has('unknown') ? 'not_granted' : 'granted';
   const reconnect = async () => {
     if (params.has('failure')) throw new Error('unavailable');
@@ -64,7 +92,7 @@ export function SharingPreview() {
           onSelect={setSelected} collapsed={collapsed} offlineHelp={<LocalNetworkHelp state={state} retry={reconnect} openSettings={reconnect}/>}/>}>
         <div className="disp"><div className="disp__canvas"/></div>
       </DesktopWindow>
-      {container && <ClipboardHistory container={container} request={request}/>}
+      {container && <ClipboardHistory container={container} request={request} transferRequest={transferRequest}/>}
     </div>
   </OinkProvider>;
 }

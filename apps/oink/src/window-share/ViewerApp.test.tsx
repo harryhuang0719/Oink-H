@@ -404,7 +404,7 @@ it('retires the native picture and ignores stale status, deadlines and offers th
   await act(async () => fireEvent.click(view.getByText('Full screen')));
   await publishSession(capable(2, 'reconnecting'));
   expect(latest().media_ready).toBe(false);
-  expect(view.getByRole('status')).toBeTruthy();
+  expect(view.queryByRole('status')).toBeNull();
   expect(select.disabled).toBe(true);
   expect(view.getByRole('button', { name: 'Exit full screen' })).toBeTruthy();
   fireEvent.keyDown(window, { key: 'F8' });
@@ -498,6 +498,49 @@ it('lets a fresh snapshot reclaim an ungranted offer once without a second answe
   expect(native.answer).toHaveBeenCalledExactlyOnceWith('receiver-answer', 2);
 });
 
+it('consumes a fresh snapshot that overtook a rejected attach, without replaying a granted answer', async () => {
+  native.attach.mockResolvedValueOnce({ session: capable(1, 'ready'), language: 'en',
+    native: { ...waiting, transport_epoch: 1, playing: true, presented_revision: 1 } });
+  native.attach.mockImplementationOnce(async () => {
+    native.session?.({ payload: capable(2, 'connecting') });
+    throw new Error('superseded attachment');
+  });
+  native.attach.mockResolvedValueOnce({ session: capable(2, 'connecting'), language: 'en', control_epoch: 3 });
+  native.answer.mockResolvedValue(undefined);
+  const view = await openViewer();
+  await publishSession(capable(2, 'connecting'));
+  await publishSession(capable(2, 'ready'));
+  expect(view.queryByRole('alert')).toBeNull();
+  expect(native.attach).toHaveBeenCalledTimes(3);
+  expect(native.answer).toHaveBeenCalledExactlyOnceWith('receiver-answer', 2);
+  expect(native.stop).not.toHaveBeenCalled();
+});
+
+it('keeps control paused through a short flap without flashing a notice or relabeling later resizes as losses', async () => {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 800, height: 600 } as DOMRect);
+  for (const epoch of [1, 2]) native.attach.mockResolvedValueOnce({
+    session: capable(epoch, 'ready'), language: 'en', control_epoch: epoch,
+    native: { ...waiting, transport_epoch: epoch, playing: true, presented_revision: epoch },
+  });
+  const view = await openViewer();
+  const ready = () => native.bounds.mock.calls.at(-1)?.[0].media_ready;
+  expect(ready()).toBe(true);
+  await publishSession(capable(2, 'reconnecting'));
+  expect(ready()).toBe(false);
+  expect(view.getByText('Stop extended display')).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+  expect(view.queryByRole('status')).toBeNull();
+  await publishSession(capable(2, 'ready'));
+  expect(ready()).toBe(true);
+  const current = capable(2, 'ready');
+  await publishSession({ ...current, geometry: { ...current.geometry, revision: 3, rtp_timestamp: null } });
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+  expect(ready()).toBe(false);
+  expect(view.queryByRole('status')).toBeNull();
+  expect(native.attach).toHaveBeenCalledTimes(2);
+  expect(native.stop).not.toHaveBeenCalled();
+});
+
 it('never lets a late attach or an old frame claim a newer page receiver', async () => {
   native.attach.mockResolvedValueOnce({ session: capable(1, 'connecting'), language: 'en', control_epoch: 1 });
   native.answer.mockResolvedValue(undefined);
@@ -522,7 +565,8 @@ it('never lets a late attach or an old frame claim a newer page receiver', async
   await publishSession(capable(2, 'connecting'));
   await publishSession(capable(3, 'ready'));
   fireEvent.playing(old);
-  expect(view.getByRole('status')).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+  expect(view.getByRole('status').textContent).toContain('Restoring the extended display picture');
   expect(native.answer).toHaveBeenCalledTimes(2);
   expect(native.answer).toHaveBeenLastCalledWith('receiver-answer', 3);
   expect(Peer.instances[1].setRemoteDescription).toHaveBeenCalledExactlyOnceWith({ type: 'offer', sdp: 'offer-3' });
@@ -629,12 +673,18 @@ it('retires an old deadline while the agent owns the grace period and never reop
   const view = await openViewer();
   await act(async () => { await vi.advanceTimersByTimeAsync(29_999); });
   await publishSession(capable(2, 'reconnecting'));
-  await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
-  expect(view.getByRole('status').textContent).toBe('Reconnecting extended display…');
+  await act(async () => { await vi.advanceTimersByTimeAsync(15_960); });
+  const notice = view.getByRole('status').textContent;
+  expect(notice).toContain('Reconnecting extended display…');
+  expect(notice).toContain('up to 30 seconds');
+  expect(notice).toContain('Older versions may stop sooner');
+  await publishSession(capable(3, 'reconnecting'));
+  await act(async () => { await vi.advanceTimersByTimeAsync(14_040); });
+  expect(view.getByRole('status').textContent).toBe(notice);
   expect(native.stop).not.toHaveBeenCalled();
-  await publishSession({ ...capable(2, 'failed'), workspace: null });
-  await publishSession(capable(2, 'connecting'));
-  expect(view.getByRole('alert')).toBeTruthy();
+  await publishSession({ ...capable(3, 'failed'), workspace: null, error: 'display_reconnect_timeout' });
+  await publishSession(capable(3, 'connecting'));
+  expect(view.getByRole('alert').textContent).toContain('Check your network');
   expect(native.attach).toHaveBeenCalledOnce();
   expect(native.stop).not.toHaveBeenCalled();
 });

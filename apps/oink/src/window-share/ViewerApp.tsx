@@ -53,6 +53,24 @@ function remember(peer: string, value: ViewerTransport) {
   catch { /* The live selection still applies without storage. */ }
 }
 
+function RecoveryStatus({ waitingForPicture }: { waitingForPicture: boolean }) {
+  // The agent owns the only expiry clock. Delay just the notice, never
+  // input withdrawal or Stop, and keep it mounted across replacement offers.
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setShown(true), 300);
+    return () => clearTimeout(timer);
+  }, []);
+  if (!shown) return null;
+  return <div className="window-viewer__status" role="status">
+    <strong>{waitingForPicture ? tr('正在恢复扩展屏画面…') : tr('正在重新连接扩展屏…')}</strong>
+    <div>
+      <p>{tr('画面恢复前，键鼠控制已暂停。')}</p>
+      {!waitingForPicture && <p className="window-viewer__detail">{tr('桌面最多保留 30 秒，旧版本可能提前结束。')}</p>}
+    </div>
+  </div>;
+}
+
 export function ViewerApp() {
   const language = useLanguage();
   const [session, setSession] = useState<WindowSession | null>(null);
@@ -76,6 +94,7 @@ export function ViewerApp() {
   const [receiver, setReceiver] = useState<'native' | 'page' | null>(null);
   const [nativeStatus, setNativeStatus] = useState<NativeStatus | null>(null);
   const [interrupted, setInterrupted] = useState(false);
+  const [restoredEpoch, setRestoredEpoch] = useState(0);
   const closing = useRef(false);
   const mediaEpoch = useRef<number | null>(null);
   const page = useRef<AbortController | null>(null);
@@ -85,8 +104,14 @@ export function ViewerApp() {
   const waiting = session?.state === 'reconnecting' || interrupted || (native && !!nativeStatus?.transport_error && epoch !== 0);
   const showing = !waiting && (native ? !!nativeStatus?.playing && !nativeStatus.error : playing);
   const shownRevision = native ? nativeStatus?.presented_revision ?? 0 : presentedRevision;
-  const reconnecting = !ended && !error && (waiting || (epoch > 1 && (session?.state !== 'ready' || !showing
-    || ((native || inputCompatible) && shownRevision !== session.geometry.revision))));
+  // A later resize, minimize or buffering pause is not another link loss.
+  // Only the first matching picture completes the visible rejoin for this epoch.
+  const restored = session?.state === 'ready' && showing && session.geometry.rtp_timestamp != null
+    && ((!native && !inputCompatible) || shownRevision === session.geometry.revision);
+  const reconnecting = !ended && !error && (waiting || (epoch > 1 && restoredEpoch !== epoch && !restored));
+  useEffect(() => {
+    if (epoch > 1 && restored) setRestoredEpoch(epoch);
+  }, [epoch, restored]);
   const video = useRef<HTMLVideoElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const changeFullscreen = useCallback((next: boolean) => {
@@ -134,7 +159,7 @@ export function ViewerApp() {
       geometry_revision: current.geometry.revision,
       media_ready: mediaEpoch.current === transportEpoch(current) && ready && !failure && !state.current.overlay
         && document.visibilityState === 'visible' && current.workspace?.visible !== false
-        && revision === current.geometry.revision && current.state === 'ready'
+        && revision === current.geometry.revision && current.state === 'ready' && current.geometry.rtp_timestamp != null
         // A native picture reports its revision only for a picture of the geometry's size.
         && (nativePicture || (lastFrame.current !== null && element.videoWidth === current.geometry.width
           && element.videoHeight === current.geometry.height)),
@@ -176,6 +201,7 @@ export function ViewerApp() {
     let status: NativeStatus | null = null;
     let controlEpoch = 0;
     let attaching: number | undefined;
+    let reclaimed: number | undefined;
     const { __OINK_WINDOW_GENERATION__: generation, __OINK_VIEWER_PEER__: peer } = window as Window & {
       __OINK_WINDOW_GENERATION__?: number;
       __OINK_VIEWER_PEER__?: string;
@@ -202,6 +228,7 @@ export function ViewerApp() {
     const attach = async (expected?: number) => {
       if (expected && (attaching === expected || mediaEpoch.current === expected)) return;
       attaching = expected;
+      const observed = current;
       // A resumed transport reuses this window's live choice, even when the
       // WebView could not save it. Never reveal or focus the HWND again.
       const initial = state.current.choice?.value ?? (peer ? savedResolution(peer) : undefined);
@@ -211,6 +238,15 @@ export function ViewerApp() {
         // never stop the receiver which actually owns this epoch. A fresh
         // agent snapshot may authorize another attempt.
         attaching = undefined;
+        // A newer snapshot may have arrived *during* the failed claim,
+        // when changed() correctly deduplicated it. Consume it once, only
+        // if this window still owns that exact offer and got no receiver.
+        if (expected && reclaimed !== expected && current !== observed && current
+          && (current.state === 'ready' || (current.state === 'connecting' && current.offer_sdp))) {
+          reclaimed = expected;
+          void attach(expected);
+          return;
+        }
         setError(tr('无法打开共享窗口'));
       });
       if (!attached || stopped || closing.current) return;
@@ -442,8 +478,8 @@ export function ViewerApp() {
   const display = session?.display ?? false;
   const status = error ?? (session?.state === 'failed' ? tr('窗口连接已中断')
     : session?.state === 'closed' ? (display ? tr('扩展屏已结束') : tr('窗口共享已结束'))
-    : reconnecting ? tr('正在重新连接扩展屏…')
-    : !showing ? (display ? tr('正在连接扩展屏…') : tr('正在连接共享窗口…')) : null);
+    : !reconnecting && !showing && (epoch <= 1 || restoredEpoch !== epoch)
+      ? (display ? tr('正在连接扩展屏…') : tr('正在连接共享窗口…')) : null);
   const name = session ? (display ? tr('{0} 的扩展屏', session.source_window.app_name) : session.source_window.app_name) : 'Oink-H';
   const geometry = display && session && !ended && showing && shownRevision === session.geometry.revision
     ? session.geometry : null;
@@ -455,6 +491,7 @@ export function ViewerApp() {
         onWaiting={() => { if (mediaEpoch.current === epoch) setPlaying(false); }}
         onResize={publishBounds} onLoadedMetadata={publishBounds}
         onContextMenu={event => event.preventDefault()} />
+      {reconnecting && <RecoveryStatus waitingForPicture={!waiting && session?.state === 'ready'}/>}
       {status && <div className="window-viewer__status">
         <strong>Oink-H</strong>
         <div role={error || session?.state === 'failed' ? 'alert' : 'status'}>
@@ -615,7 +652,8 @@ function ViewerControls({ session, toolbarVisible, preview, name, title, geometr
           <path d={fullscreen ? 'M5 1v4H1m10-4v4h4M5 15v-4H1m10 4v-4h4' : 'M2 6V2h4m4 0h4v4M2 10v4h4m4 0h4v-4'}/>
         </svg><span className="window-viewer__label">{fullLabel}</span>
       </Button>}
-      <Button size="sm" className="window-viewer__stop" aria-label={stopLabel} title={stopLabel} onClick={stop}>
+      <Button size="sm" className="window-viewer__stop" data-reconnecting={reconnecting ? '' : undefined}
+        aria-label={stopLabel} title={stopLabel} onClick={stop}>
         <svg className="window-viewer__compact" viewBox="0 0 16 16" aria-hidden>
           {ended ? <path d="M3 3l10 10M3 13 13 3"/> : <rect x="3" y="3" width="10" height="10" rx="2"/>}
         </svg><span className="window-viewer__label">{stopLabel}</span>
@@ -633,7 +671,8 @@ export function ViewerPreview() {
   const [windows, setWindows] = useState(false);
   const [ended, setEnded] = useState(false);
   const params = new URLSearchParams(location.search);
-  const reconnecting = !ended && params.get('state') === 'reconnecting';
+  const waitingForPicture = params.get('state') === 'picture';
+  const reconnecting = !ended && (params.get('state') === 'reconnecting' || waitingForPicture);
   const capture = params.get('capture');
   const fast = adaptiveResolution(transport);
   const { toolbar, overlay, focusProps } = useToolbar(fullscreen, false, ended || reconnecting, setFullscreen);
@@ -644,7 +683,7 @@ export function ViewerPreview() {
   const rect = { x: 0, y: 0, width, height };
   const session: WindowSession = {
     id: 'viewer-preview', peer: 'preview-mac', direction: 'viewer', display: true,
-    state: ended ? 'closed' : reconnecting ? 'reconnecting' : 'ready', error: null, offer_sdp: null,
+    state: ended ? 'closed' : reconnecting && !waitingForPicture ? 'reconnecting' : 'ready', error: null, offer_sdp: null,
     source_window: { id: 1, pid: 1, app_name: 'MacBook Pro', title: name, rect },
     geometry: { revision: 1, width, height, rect, rtp_timestamp: 1 },
     workspace: { enhanced: true, transport_epoch: reconnecting ? 2 : 1, visible: !windows, resolution: transport, docked_to: null },
@@ -654,9 +693,7 @@ export function ViewerPreview() {
       <div className="window-viewer__stage">
         {windows && <div className="window-viewer__status"><Button onClick={() => setWindows(false)}>{tr('返回扩展屏')}</Button></div>}
         {ended && <div className="window-viewer__status">{tr('扩展屏已结束')}</div>}
-        {reconnecting && !windows && <div className="window-viewer__status">
-          <strong>Oink-H</strong><div role="status"><p>{tr('正在重新连接扩展屏…')}</p></div>
-        </div>}
+        {reconnecting && !windows && <RecoveryStatus waitingForPicture={waitingForPicture}/>}
       </div>
       <footer ref={toolbar} {...focusProps} className="window-viewer__toolbar" hidden={windows || (fullscreen && !overlay)}>
         <ViewerControls name={name} title={name} geometry={ended || reconnecting ? null : session.geometry} reconnecting={reconnecting}

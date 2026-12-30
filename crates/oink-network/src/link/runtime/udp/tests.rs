@@ -82,7 +82,7 @@ fn injected(wake: Arc<tokio::sync::Notify>) -> (Arc<Socket>, Arc<AtomicU8>) {
 
 async fn recovers(failure_kind: u8) {
     let credentials = Credentials::new(&Identity::generate()).unwrap();
-    let (server_config, client_config) = super::super::transport(&credentials).unwrap();
+    let (server_config, client_config, _) = super::super::transport(&credentials).unwrap();
     let wake = Arc::new(tokio::sync::Notify::new());
     let (socket, failure) = injected(wake.clone());
     let address = socket.local_addr().unwrap();

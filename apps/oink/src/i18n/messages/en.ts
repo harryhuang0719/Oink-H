@@ -36,7 +36,6 @@ export const en = {
   'Mac 捕获的新帧': "New frames captured on Mac",
   'Windows 呈现帧': "Frames shown by Windows",
   '匹配的样本': "Matched samples",
-  '正在重连，桌面最多保留 8 秒。': "Reconnecting. Keeping the desktop for up to 8 seconds.",
   '未能恢复连接，扩展屏已关闭。请检查网络后重新开启。': "The connection could not be restored. Check your network and open the extended display again.",
   '正在重新连接扩展屏…': "Reconnecting extended display…",
   '在扩展屏和 Mac 之间移动当前窗口': "Move the active window between displays",

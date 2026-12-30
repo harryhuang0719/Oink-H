@@ -1,7 +1,7 @@
 //! Source-clocked RTT history; no UI subscription owns measurement state.
 
 use crate::api::{ConnectionQuality, LinkKind, PeerQuality, QualitySample};
-use oink_foundation::DeviceId;
+use oink_foundation::{DeviceId, GroupId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -17,17 +17,26 @@ pub(crate) fn now_ms_at(now: Instant) -> u64 {
 
 #[derive(Debug, Default)]
 pub(crate) struct History {
+    roster: Option<(GroupId, [u8; 32])>,
     peers: HashMap<DeviceId, VecDeque<QualitySample>>,
+    /// Only online peers have a current name and route.
     metadata: HashMap<DeviceId, (String, LinkKind)>,
     sampled_at_ms: u64,
     revision: u64,
 }
 impl History {
+    pub(crate) fn bind_roster(&mut self, group: GroupId, digest: [u8; 32]) {
+        if self.roster != Some((group, digest)) {
+            self.peers.clear();
+            self.metadata.clear();
+            self.roster = Some((group, digest));
+        }
+    }
+
     pub fn record(&mut self, at_ms: u64, peers: impl IntoIterator<Item = (DeviceId, String, LinkKind, Option<f64>)>) {
-        let mut current = Vec::new();
+        self.metadata.clear();
         for (peer, name, path, rtt_ms) in peers {
             self.metadata.insert(peer, (name, path));
-            current.push(peer);
             let samples = self.peers.entry(peer).or_default();
             // Samples are appended in source-clock order. Only the expired
             // prefix can fall outside the window, even after a long sleep.
@@ -45,17 +54,25 @@ impl History {
                 rtt_ms: rtt_ms.filter(|v| v.is_finite() && *v >= 0.),
             });
         }
-        self.peers.retain(|peer, _| current.contains(peer));
-        self.metadata.retain(|peer, _| current.contains(peer));
+        // A radio gap is not a removal. Keep only per-device time/value samples
+        // for the same roster, without publishing an offline path or backfilling.
+        self.peers.retain(|peer, samples| {
+            self.metadata.contains_key(peer)
+                || self.roster.is_some()
+                    && samples
+                        .back()
+                        .is_some_and(|s| at_ms.saturating_sub(s.at_ms) < WINDOW_MS)
+        });
         self.sampled_at_ms = at_ms;
         self.revision += 1;
     }
     /// Status only needs the raw samples, not two sorted percentile windows
     /// and the full UI view for every peer.
     pub(crate) fn rtt_history_ms(&self, peer: DeviceId, at_ms: u64) -> Vec<f64> {
-        let Some(samples) = self.peers.get(&peer) else {
+        if !self.metadata.contains_key(&peer) {
             return Vec::new();
-        };
+        }
+        let samples = &self.peers[&peer];
         let mut result = Vec::with_capacity(samples.len());
         result.extend(
             samples
@@ -68,7 +85,8 @@ impl History {
 
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn slow_samples(&self, peer: DeviceId, at_ms: u64) -> Option<(usize, usize)> {
-        let history = self.peers.get(&peer)?;
+        self.metadata.get(&peer)?;
+        let history = &self.peers[&peer];
         let last = history.back()?;
         if last.rtt_ms.is_none() || at_ms.saturating_sub(last.at_ms) > 2_000 {
             return None;
@@ -89,10 +107,10 @@ impl History {
 
     pub fn view(&self, at_ms: u64) -> ConnectionQuality {
         let mut peers: Vec<_> = self
-            .peers
+            .metadata
             .iter()
-            .map(|(peer, history)| {
-                let samples: Vec<_> = history
+            .map(|(peer, (name, path))| {
+                let samples: Vec<_> = self.peers[peer]
                     .iter()
                     .filter(|s| at_ms.saturating_sub(s.at_ms) < WINDOW_MS)
                     .cloned()
@@ -117,9 +135,12 @@ impl History {
                 PeerQuality {
                     stats_5m: stats(WINDOW_MS),
                     device: (*peer).into(),
-                    name: self.metadata[peer].0.clone(),
-                    path: self.metadata[peer].1.clone(),
-                    current_ms: samples.last().and_then(|s| s.rtt_ms),
+                    name: name.clone(),
+                    path: path.clone(),
+                    current_ms: samples
+                        .last()
+                        .filter(|s| at_ms.saturating_sub(s.at_ms) < 2_000)
+                        .and_then(|s| s.rtt_ms),
                     p50_ms: minute.p50_ms,
                     p90_ms: minute.p90_ms,
                     p99_ms: minute.p99_ms,
@@ -267,6 +288,38 @@ mod tests {
         }
         assert_eq!(history.view(600_000).peers[0].samples.len(), 300);
         assert!(history.peers[&peer].len() <= SLOTS);
+    }
+
+    #[test]
+    fn reconnect_shows_a_gap_without_reviving_removed_members_or_old_routes() {
+        let peer = DeviceId([2; 32]);
+        let group = GroupId([3; 16]);
+        let mut history = History::default();
+        history.bind_roster(group, [1; 32]);
+        for at in 1..=6 {
+            history.record(at * 1000, [(peer, "Old".into(), LinkKind::Direct, Some(120.))]);
+        }
+        assert_eq!(history.view(8_000).peers[0].current_ms, None);
+        history.record(9_000, []);
+        assert!(history.view(9_000).peers.is_empty());
+        assert_eq!(history.slow_samples(peer, 9_000), None);
+        assert!(history.rtt_history_ms(peer, 9_000).is_empty());
+
+        history.bind_roster(group, [1; 32]);
+        history.record(12_000, [(peer, "Rejoined".into(), LinkKind::Direct, Some(5.))]);
+        let row = &history.view(12_000).peers[0];
+        assert_eq!(row.name, "Rejoined");
+        assert_eq!((row.current_ms, row.p90_ms), (Some(5.), Some(120.)));
+        assert_eq!(row.samples.len(), 7);
+        assert_eq!((row.samples[5].at_ms, row.samples[6].at_ms), (6_000, 12_000));
+        history.bind_roster(group, [2; 32]);
+        history.record(13_000, [(peer, "New membership".into(), LinkKind::Direct, Some(9.))]);
+        assert_eq!(history.rtt_history_ms(peer, 13_000), [9.]);
+        history.bind_roster(GroupId([4; 16]), [2; 32]);
+        history.record(14_000, [(peer, "Other group".into(), LinkKind::Direct, Some(11.))]);
+        assert_eq!(history.rtt_history_ms(peer, 14_000), [11.]);
+        history.record(14_000 + WINDOW_MS, []);
+        assert!(history.peers.is_empty());
     }
 
     #[test]

@@ -684,14 +684,39 @@ struct Owner {
     streams: WindowStreams,
     handle: Handle,
     session: Option<Session>,
-    retired: VecDeque<String>,
+    retired: VecDeque<(DeviceId, String)>,
     updates: Arc<Mutex<CaptureUpdate>>,
     update_wake: Arc<tokio::sync::Notify>,
     resize_deadline: Option<tokio::time::Instant>,
 }
+// A local Stop may have had no working lane for Close. Answer the original
+// peer's next recovery probe, never an unknown ID or another Close.
+fn retired_close(retired: &VecDeque<(DeviceId, String)>, peer: DeviceId, action: Action) -> Option<Action> {
+    let id = match action {
+        Action::Rejoin { id, .. }
+        | Action::RejoinAck { id, .. }
+        | Action::Reoffer { id, .. }
+        | Action::Reanswer { id, .. } => id,
+        _ => return None,
+    };
+    retired
+        .iter()
+        .any(|(device, old)| *device == peer && *old == id)
+        .then_some(Action::Close { id, reason: None })
+}
+
 impl Owner {
     async fn post_viewer_input(&mut self, peer: DeviceId, input: WindowInput) {
-        if self.streams.send(peer, &Action::Input { input }).is_err() {
+        // A drag tail and its edge share a batch. The first post may have
+        // retired the lane, or Stop may have withdrawn the current surface.
+        let posted = {
+            let snapshot = lock(&self.handle.snapshot);
+            if !snapshot.viewer_can_post(peer, &input) {
+                return;
+            }
+            self.streams.send(peer, &Action::Input { input })
+        };
+        if posted.is_err() {
             self.transport_lost().await;
         }
     }
@@ -702,6 +727,12 @@ impl Owner {
             return;
         };
         let held = session.recovery.pending();
+        // Local SDP completion is not proof of a restored desktop. Leave
+        // both UIs and the native input gate on the last connecting snapshot
+        // until the matching observation and (when visible) picture arrive.
+        if held && session.view.state == WindowState::Ready {
+            return;
+        }
         let session = lock(&self.handle.snapshot).publish(&session.view, session.viewer_initiated);
         self.arm_timing();
         if !held && let Some(dock) = workspace::dock(&session, self.node.id()) {
@@ -797,7 +828,8 @@ impl Owner {
         session.view.offer_sdp = None;
         let closed = lock(&self.handle.snapshot).publish(&session.view, session.viewer_initiated);
         self.node.emit(ApiEvent::WindowShare { session: closed });
-        self.retired.push_back(session.view.id.clone());
+        self.retired
+            .push_back((session.view.peer, std::mem::take(&mut session.view.id)));
         if self.retired.len() > 64 {
             self.retired.pop_front();
         }
@@ -1179,7 +1211,7 @@ impl Owner {
                     if self.session.as_ref().is_some_and(|s| {
                         s.view.direction == WindowDirection::Viewer && s.view.state == WindowState::Connecting
                     }) {
-                        self.continue_recovery().await;
+                        self.hold_desktop().await;
                     }
                     let _ = reply.send(Err(state_error("The viewer offer has expired")));
                     return;
@@ -1257,7 +1289,7 @@ impl Owner {
             if !self.node.inner.native_services
                 || !self.streams.source_peer(peer)
                 || window.id != screen::display_serial(self.node.id())
-                || self.retired.contains(&id)
+                || self.retired.iter().any(|(_, old)| old == &id)
             {
                 return;
             }
@@ -1313,6 +1345,9 @@ impl Owner {
                 && s.view.id == action.id()
                 && (!s.pending_offer() || matches!(action, Action::Close { .. }))
         }) {
+            if let Some(close) = retired_close(&self.retired, peer, action) {
+                let _ = self.streams.send(peer, &close);
+            }
             return;
         }
         // No new input, geometry or visibility reports from the retired
@@ -1333,7 +1368,7 @@ impl Owner {
             Action::RejoinAck { epoch, .. } => self.peer_receipt(peer, epoch),
             Action::Reoffer {
                 epoch, geometry, sdp, ..
-            } => self.accept_reoffer(epoch, geometry, sdp),
+            } => self.accept_reoffer(epoch, geometry, sdp).await,
             Action::Trace { id, revision, trace } => self.receive_trace(&id, revision, trace),
             Action::Control { id, command } => self.receive_control(id, command),
             Action::Encoder { .. } | Action::Playback { .. } => self.observe_performance(action),
@@ -1364,8 +1399,8 @@ impl Owner {
                     self.resize_deadline = Some(tokio::time::Instant::now() + RESIZE_SETTLE);
                 }
             }
-            Action::Answer { id, sdp } => self.accept_answer(id, None, sdp),
-            Action::Reanswer { id, epoch, sdp } => self.accept_answer(id, Some(epoch), sdp),
+            Action::Answer { id, sdp } => self.accept_answer(id, None, sdp).await,
+            Action::Reanswer { id, epoch, sdp } => self.accept_answer(id, Some(epoch), sdp).await,
             Action::Close { reason, .. } => self.close(reason, false).await,
             Action::Geometry {
                 geometry,
@@ -1380,12 +1415,16 @@ impl Owner {
                 else {
                     return;
                 };
-                if session.recovery.pending()
-                    && (session.view.state != WindowState::Ready
-                        || geometry.revision != session.view.geometry.revision
-                        || !can_confirm)
-                {
-                    return;
+                if session.recovery.pending() {
+                    if session.view.state != WindowState::Ready || geometry.revision != session.view.geometry.revision {
+                        return;
+                    }
+                    if !can_confirm {
+                        // The matching anchor is a one-shot record. If the
+                        // link proof lapsed, request a new one, not a replay.
+                        self.hold_desktop().await;
+                        return;
+                    }
                 }
                 let changed = geometry_newer(session.view.geometry, geometry);
                 if !changed && session.view.geometry != geometry {
@@ -1417,11 +1456,8 @@ impl Owner {
             Action::Offer { .. } | Action::RequestDisplay { .. } => {}
         }
     }
-    fn accept_answer(&mut self, id: String, replacement: Option<u32>, sdp: String) {
-        if !self.can_confirm() {
-            return;
-        }
-        let Some(session) = self.session.as_mut().filter(|s| {
+    async fn accept_answer(&mut self, id: String, replacement: Option<u32>, sdp: String) {
+        let Some(session) = self.session.as_ref().filter(|s| {
             s.view.id == id
                 && s.view.direction == WindowDirection::Source
                 && s.view.state == WindowState::Connecting
@@ -1434,9 +1470,13 @@ impl Owner {
         if !lock(&self.handle.snapshot).transport_current(&id, epoch) {
             return;
         }
+        if !self.can_confirm() {
+            self.hold_desktop().await;
+            return;
+        }
         let Some(sender) = session.sender.clone() else { return };
         let tx = self.handle.tx.clone();
-        session.preparing = Some(tokio::spawn(async move {
+        self.session.as_mut().expect("current offer").preparing = Some(tokio::spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(10), sender.answer(sdp))
                 .await
                 .map_err(|_| "Video answer timed out".to_string())
@@ -1571,11 +1611,9 @@ impl Owner {
     /// The video is still the same display, but the cursor and all absolute
     /// input need the new desktop origin. Never inject into unverified bounds.
     async fn sync_display_bounds(&mut self) -> bool {
-        let Some(session) = self
-            .session
-            .as_mut()
-            .filter(|s| s.view.direction == WindowDirection::Source && s.view.state == WindowState::Ready)
-        else {
+        let Some(session) = self.session.as_mut().filter(|s| {
+            s.view.direction == WindowDirection::Source && s.view.state == WindowState::Ready && !s.recovery.pending()
+        }) else {
             return false;
         };
         let Some(sender) = session.sender.as_ref() else {

@@ -2192,6 +2192,9 @@ impl Owner {
             // Also covers a durable membership update whose native application
             // was deferred when commit first attempted the reconciliation.
             self.reconcile_member_admission(peers.iter().copied());
+            // Only another admitted group member can relay. Count the roster,
+            // not online links: a third member may come back during the search.
+            let can_relay = peers.len() > 1;
             for peer in peers {
                 if self.sessions.values().any(|l| l.peer_boot.device_id == peer) {
                     continue;
@@ -2201,9 +2204,10 @@ impl Owner {
                 }
                 let addresses = self.member_candidates(peer);
                 let dial = self.dials.get_mut(&peer).expect("due dial");
-                // Don't serialize two full budgets on the first post-wake
-                // attempt when the last direct route may no longer exist.
-                let mode = if dial.last_relayed || self.resumed.is_some() {
+                let mode = if !can_relay {
+                    DialMode::DirectOnly
+                } else if dial.last_relayed || self.resumed.is_some() {
+                    // Do not serialize both budgets on the first post-wake dial.
                     DialMode::All
                 } else {
                     DialMode::PreferDirect

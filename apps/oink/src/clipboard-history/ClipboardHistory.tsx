@@ -1,12 +1,15 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Button, Dialog, Icon, Input } from 'oink-ui';
 import type { DialogProps } from 'oink-ui';
+import type { RefObject } from 'react';
 import { call } from '../api/client';
 import { agent } from '../api/store';
 import { inTauri } from '../api/transport';
-import { formatFixed, tr, useLanguage } from '../i18n';
+import { tr, useLanguage } from '../i18n';
 import type { MessageKey } from '../i18n';
-import type { HistoryAction, HistoryEntry, HistoryState } from './types';
+import { TransferList } from './TransferList';
+import { size } from './size';
+import type { HistoryAction, HistoryEntry, HistoryState, TransferRequest } from './types';
 import './history.css';
 
 const contained = { contained: true } as Partial<DialogProps>;
@@ -36,11 +39,13 @@ function failure(error: unknown): MessageKey {
   return '无法访问剪贴板历史，请重试。';
 }
 
-export function ClipboardHistory({ container, request = nativeRequest }: {
+export function ClipboardHistory({ container, request = nativeRequest, transferRequest }: {
   container: HTMLElement | null;
   request?: Request;
+  transferRequest?: TransferRequest;
 }) {
   const [visit, setVisit] = useState<Visit | null>(null);
+  const transferFlight = useRef<Promise<void> | null>(null);
   const generation = useRef(0);
   const pending = useRef(false);
   const lastActivation = useRef(0);
@@ -80,7 +85,9 @@ export function ClipboardHistory({ container, request = nativeRequest }: {
     if ((new URLSearchParams(location.search).get('view') ?? 'main') !== 'main' || (!inTauri && request === nativeRequest)) return;
     const open = () => {
       awaitingVisibility.current = null;
-      if (!document.hidden) void run({ kind: 'list' }, true);
+      const { overview, cards } = agent.get();
+      if (!document.hidden && !overview?.pause?.paused && overview?.service !== 'stopped' &&
+        !cards?.cards.some(card => card.isSelf && card.pause?.paused)) void run({ kind: 'list' }, true);
     };
     const activate = (at: number) => {
       const { input, overview } = agent.get();
@@ -100,7 +107,9 @@ export function ClipboardHistory({ container, request = nativeRequest }: {
         lastActivation.current = at;
         activate(at);
       } else if (event.type === 'emergency_stop' || event.type === 'clipboard_settings' ||
-        (event.type === 'pause' && event.data.paused) || (event.type === 'overview' && event.data.pause?.paused)) {
+        event.type === 'exit_for_update' || (event.type === 'pause' && event.data.paused) ||
+        (event.type === 'overview' && (event.data.pause?.paused || event.data.service === 'stopped')) ||
+        (event.type === 'group' && event.data.id !== (agent.get().cards?.group ?? agent.get().overview?.group?.id ?? null))) {
         close();
       }
     });
@@ -133,24 +142,22 @@ export function ClipboardHistory({ container, request = nativeRequest }: {
       const next = agent.get();
       const local = next.cards?.cards.find(card => card.isSelf);
       if (cards?.stream !== next.cards?.stream || cards?.group !== next.cards?.group ||
+        self?.device !== local?.device || overview?.group?.id !== next.overview?.group?.id ||
+        overview?.this_device?.id !== next.overview?.this_device?.id || next.overview?.service === 'stopped' ||
         self?.status?.clipboard?.configuredMode !== local?.status?.clipboard?.configuredMode ||
         self?.pause?.paused !== local?.pause?.paused || overview?.pause?.paused !== next.overview?.pause?.paused ||
         clipboard?.send !== next.clipboard?.send || clipboard?.receive !== next.clipboard?.receive) close();
     });
   }, [visit?.id]);
 
-  return visit && <Chooser key={visit.id} container={container} visit={visit} run={run} close={close}/>;
+  return visit && <Chooser key={visit.id} container={container} visit={visit} run={run} close={close}
+    transferRequest={transferRequest} transferFlight={transferFlight}/>;
 }
 
-function size(bytes: number) {
-  if (bytes < 1000) return `${bytes} B`;
-  if (bytes < 1_000_000) return `${formatFixed(bytes / 1000, 1)} KB`;
-  if (bytes < 1_000_000_000) return `${formatFixed(bytes / 1_000_000, 1)} MB`;
-  return `${formatFixed(bytes / 1_000_000_000, 1)} GB`;
-}
-
-function Chooser({ container, visit, run, close }: {
+function Chooser({ container, visit, run, close, transferRequest, transferFlight }: {
   container: HTMLElement | null;
+  transferRequest?: TransferRequest;
+  transferFlight: RefObject<Promise<void> | null>;
   visit: Visit;
   run: (action: HistoryAction) => void;
   close: () => void;
@@ -159,6 +166,7 @@ function Chooser({ container, visit, run, close }: {
   const [query, setQuery] = useState('');
   const [selected, select] = useState<string | null>(null);
   const [confirming, confirm] = useState(false);
+  const [transfers, showTransfers] = useState(false);
   const list = useId();
   const current = useRef<HTMLLIElement>(null);
   const tools = useRef<HTMLDivElement>(null);
@@ -172,12 +180,18 @@ function Chooser({ container, visit, run, close }: {
   }, [state, query, language]);
   const index = Math.max(0, rows.findIndex(row => row.id === selected));
   const item: HistoryEntry | undefined = rows[index];
-  useLayoutEffect(() => { current.current?.scrollIntoView?.({ block: 'nearest' }); }, [item?.id, confirming]);
+  useLayoutEffect(() => { current.current?.scrollIntoView?.({ block: 'nearest' }); }, [item?.id, confirming, transfers]);
   const focusSearch = () => tools.current?.querySelector('input')?.focus();
-  useLayoutEffect(() => { if (!pending && !confirming) focusSearch(); }, [pending, confirming]);
+  useLayoutEffect(() => { if (!pending && !confirming && !transfers) focusSearch(); }, [pending, confirming, transfers]);
   const restore = () => { if (item?.available && !pending) run({ kind: 'restore', id: item.id }); };
   const change = (text: string) => { setQuery(text); select(null); };
   const dismiss = (open: boolean) => { if (!open) close(); };
+  if (transfers) return <Dialog {...contained} open container={container} onOpenChange={dismiss} size={496}
+    title={tr('文件传输队列')} description={tr('查看从其他设备接收的文件。清除记录不会删除文件。')}
+    actions={<><Button onClick={() => showTransfers(false)}><Icon name="arrow-left"/>{tr('剪贴板历史')}</Button>
+      <Button onClick={close}>{tr('关闭')}</Button></>}>
+    <TransferList request={transferRequest} flight={transferFlight}/>
+  </Dialog>;
   if (confirming) return <Dialog {...contained} open container={container} onOpenChange={dismiss} size={400}
     title={tr('清空本机的剪贴板历史？')} description={tr('所有记录都将移除，当前剪贴板的内容不会改变。')}
     actions={<><Button onClick={() => confirm(false)}>{tr('取消')}</Button>
@@ -204,7 +218,9 @@ function Chooser({ container, visit, run, close }: {
             if (event.key === 'Enter') { if (!event.repeat) restore(); return; }
             select(rows[(index + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length].id);
           }}/>
-        <Button size="sm" variant="ghost" disabled={!!pending} onClick={() => run({ kind: 'list' })}>{tr('刷新')}</Button>
+        <Button size="sm" variant="ghost" iconOnly aria-label={tr('刷新')} title={tr('刷新')} disabled={!!pending}
+          onClick={() => run({ kind: 'list' })}><Icon name="refresh"/></Button>
+        <Button size="sm" disabled={!!pending} onClick={() => showTransfers(true)}><Icon name="download"/>{tr('文件传输队列')}</Button>
       </div>
       {error ? <p className="clip-history__message" role="alert">{tr(error)}</p> :
         !rows.length ? <p className="clip-history__message" role="status">{pending ? tr('正在读取…') : !state?.active

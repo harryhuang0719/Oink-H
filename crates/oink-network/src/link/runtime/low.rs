@@ -7,9 +7,42 @@ use super::*;
 use crate::link::control::{LowBinding, LowMsg, NextHopBinding};
 
 pub(super) struct Probe {
-    pub next: Instant,
-    pub nonce: u64,
-    pub pending: Option<(u64, Instant)>,
+    next: Instant,
+    pending: Option<(u64, Instant)>,
+}
+impl Probe {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            next: now,
+            pending: None,
+        }
+    }
+
+    pub(super) fn deadline(&self) -> Instant {
+        self.pending
+            .map_or(self.next, |(_, sent)| sent + crate::pace::PROBE_TIMEOUT)
+    }
+
+    fn issue(&mut self, now: Instant, sequence: &mut u64) -> Option<(u64, bool)> {
+        if now < self.deadline() {
+            return None;
+        }
+        // A short file write may finish, drop its probe, and start another
+        // on the very same connection before the old response arrives.
+        *sequence += 1;
+        let expired = self.pending.replace((*sequence, now)).is_some();
+        self.next = now + crate::pace::PERIOD;
+        Some((*sequence, expired))
+    }
+
+    fn answer(&mut self, nonce: u64, now: Instant) -> Option<Duration> {
+        let (expected, sent) = self.pending?;
+        if nonce != expected || now >= self.deadline() {
+            return None;
+        }
+        self.pending = None;
+        Some(now.saturating_duration_since(sent))
+    }
 }
 impl Network {
     pub(super) fn ensure_n1(&mut self, connection: ConnectionId) {
@@ -217,51 +250,74 @@ impl Network {
         }
     }
     pub(super) fn probe_tick(&mut self, now: Instant) {
-        let ids: Vec<_> = self.probes.keys().copied().collect();
-        for connection in ids {
-            let Some(&uid) = self.connections.get(&connection) else {
-                self.probes.remove(&connection);
-                continue;
-            };
-            let probe = self.probes.get_mut(&connection).expect("probe");
-            if probe
-                .pending
-                .is_some_and(|(_, sent)| now.saturating_duration_since(sent) >= Duration::from_millis(500))
-            {
-                probe.pending = None;
-                self.shared.hub.observed.rcu(|old| {
-                    let mut next = (**old).clone();
-                    next.insert(connection, None);
-                    next
-                });
-                self.shared.hub.changed.notify_waiters();
+        self.probes.retain(|&connection, probe| {
+            if !self.connections.contains_key(&connection) {
+                return false;
             }
-            if now >= probe.next && probe.pending.is_none() {
-                probe.nonce += 1;
-                let nonce = probe.nonce;
-                probe.pending = Some((nonce, now));
-                probe.next = now + crate::pace::PERIOD;
-                self.send_control(uid, 0, LinkMsg::HopProbe { nonce });
+            if let Some((nonce, expired)) = probe.issue(now, &mut self.probe_nonce) {
+                if expired {
+                    self.shared.hub.observed.rcu(|old| {
+                        let mut next = (**old).clone();
+                        next.insert(connection, None);
+                        next
+                    });
+                    self.shared.hub.changed.notify_waiters();
+                }
+                self.core.send(connection, 0, LinkMsg::HopProbe { nonce });
             }
-        }
+            true
+        });
     }
     pub(super) fn probe_pong(&mut self, connection: ConnectionId, nonce: u64) {
-        let Some(probe) = self.probes.get_mut(&connection) else {
+        let now = Instant::now();
+        let Some(rtt) = self
+            .probes
+            .get_mut(&connection)
+            .and_then(|probe| probe.answer(nonce, now))
+        else {
             return;
         };
-        let Some((pending, sent)) = probe.pending else {
-            return;
-        };
-        if pending != nonce {
-            return;
-        }
-        probe.pending = None;
-        let rtt = sent.elapsed();
         self.shared.hub.observed.rcu(|old| {
             let mut next = (**old).clone();
-            next.insert(connection, Some(rtt));
+            next.insert(connection, Some((rtt, now)));
             next
         });
         self.shared.hub.changed.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pace::{PERIOD, PROBE_TIMEOUT};
+
+    #[test]
+    fn late_probe_from_a_previous_file_cannot_prime_a_new_writer() {
+        let mut sequence = 0;
+        let start = Instant::now();
+        let (old, _) = Probe::new(start).issue(start, &mut sequence).unwrap();
+        let mut current = Probe::new(start + PERIOD);
+        let (nonce, _) = current.issue(start + PERIOD, &mut sequence).unwrap();
+        assert_eq!(current.answer(old, start + PERIOD), None);
+        assert_eq!(current.answer(nonce, start + PERIOD * 2), Some(PERIOD));
+        assert_eq!(current.answer(nonce, start + PERIOD * 2), None);
+    }
+
+    #[test]
+    fn overdue_probe_cannot_escape_timeout_by_racing_the_next_tick() {
+        let mut sequence = 0;
+        let start = Instant::now();
+        let mut probe = Probe::new(start);
+        let (nonce, _) = probe.issue(start, &mut sequence).unwrap();
+        assert!(probe.issue(start + PERIOD, &mut sequence).is_none());
+        let expiry = start + PROBE_TIMEOUT;
+        assert_eq!(probe.answer(nonce, expiry), None);
+        let (fresh, expired) = probe.issue(expiry, &mut sequence).unwrap();
+        assert!(expired);
+        assert_eq!(probe.answer(nonce, expiry), None);
+        let delay = Duration::from_millis(7);
+        assert_eq!(probe.answer(fresh, expiry + delay), Some(delay));
+        assert_eq!(probe.deadline(), expiry + PERIOD);
+        assert!(!probe.issue(expiry + PERIOD, &mut sequence).unwrap().1);
     }
 }

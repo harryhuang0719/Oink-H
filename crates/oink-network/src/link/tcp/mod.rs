@@ -379,11 +379,16 @@ impl Core {
             }
         }
         self.revoke_stale();
-        for (connection, rtt) in self.network.hub.observed.swap(Arc::new(HashMap::new())).iter() {
-            if let Some(pacer) = lock(&self.pacers).get(connection) {
-                match rtt {
-                    Some(rtt) => pacer.observe(*rtt),
-                    None => pacer.probe_timeout(),
+        let observed = &self.network.hub.observed;
+        if !observed.load().is_empty() {
+            let samples = observed.swap(Arc::new(HashMap::new()));
+            let pacers = lock(&self.pacers);
+            for (connection, sample) in samples.iter() {
+                if let Some(pacer) = pacers.get(connection) {
+                    match sample {
+                        Some((rtt, received)) => pacer.observe(*rtt, (*received).into()),
+                        None => pacer.probe_timeout(),
+                    }
                 }
             }
         }

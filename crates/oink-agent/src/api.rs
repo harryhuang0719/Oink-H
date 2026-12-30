@@ -2342,6 +2342,10 @@ pub trait AgentApi: Send + Sync {
         &self,
         action: crate::clip::history::HistoryAction,
     ) -> ApiResult<crate::clip::history::HistoryState>;
+    fn clipboard_transfers(
+        &self,
+        action: crate::clip::transfers::TransferAction,
+    ) -> ApiResult<crate::clip::transfers::TransferQueue>;
     fn clipboard_transfer(&self) -> ApiResult<Option<FileTransferStatus>>;
     fn fetch_clipboard_files(&self) -> ApiResult<()>;
     fn cancel_clipboard_files(&self) -> ApiResult<()>;
@@ -2773,6 +2777,9 @@ pub enum Request {
     ClipboardHistory {
         action: crate::clip::history::HistoryAction,
     },
+    ClipboardTransfers {
+        action: crate::clip::transfers::TransferAction,
+    },
     ClipboardTransfer,
     FetchClipboardFiles,
     CancelClipboardFiles,
@@ -2869,6 +2876,7 @@ pub enum Reply {
     ClipboardSettings(ClipboardSettings),
     ClipboardActivity(Vec<ClipActivity>),
     ClipboardHistory(crate::clip::history::HistoryState),
+    ClipboardTransfers(crate::clip::transfers::TransferQueue),
     FileTransfer(Option<FileTransferStatus>),
     FileProviderStatus(FileProviderStatus),
     Status(StatusView),
@@ -3128,6 +3136,7 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
         R::SetClipboardSettings { settings } => unit(api.set_clipboard_settings(settings)),
         R::ClipboardActivity => api.clipboard_activity().map(Reply::ClipboardActivity),
         R::ClipboardHistory { action } => api.clipboard_history(action).map(Reply::ClipboardHistory),
+        R::ClipboardTransfers { action } => api.clipboard_transfers(action).map(Reply::ClipboardTransfers),
         R::ClipboardTransfer => api.clipboard_transfer().map(Reply::FileTransfer),
         R::FetchClipboardFiles => unit(api.fetch_clipboard_files()),
         R::CancelClipboardFiles => unit(api.cancel_clipboard_files()),
@@ -3187,6 +3196,21 @@ mod tests {
             json!({"kind":"list","include_sensitive":true}),
         ] {
             let request = json!({"method":"clipboard_history","params":{"action":action}});
+            assert!(from_value::<Request>(request).is_err());
+        }
+    }
+    #[test]
+    fn clipboard_transfers_rejects_content_paths_and_untargeted_mutations() {
+        use serde_json::{from_value, json};
+        for action in [
+            json!({"kind":"fetch","path":"/tmp/other","id":"batch"}),
+            json!({"kind":"fetch","id":"batch","peer":"other"}),
+            json!({"kind":"cancel"}),
+            json!({"kind":"cancel","id":"batch","all":true}),
+            json!({"kind":"clear_finished","id":"batch"}),
+            json!({"kind":"list","include_sensitive":true}),
+        ] {
+            let request = json!({"method":"clipboard_transfers","params":{"action":action}});
             assert!(from_value::<Request>(request).is_err());
         }
     }

@@ -213,6 +213,39 @@ async fn fresh_video(
 }
 
 #[test]
+fn a_replacement_cannot_downgrade_authority_or_substitute_a_new_boot_or_relay() {
+    crate::test_watchdog::run(module_path!(), "display_rejoin_authority", Some(4), async {
+        for omitted in [REJOIN_ACK_CAPABILITY, DISPLAY_REQUEST_CAPABILITY] {
+            let pair = Fixture::<DiagnosticsStreams>::start_profile(2, Some(omitted)).await;
+            let (source, config) = pair.context(0);
+            let (viewer, _) = pair.context(1);
+            let mut entry = source.links().by_peer(viewer.id()).unwrap().clone();
+            let state = config.applied();
+            let mut binding = Binding {
+                identity: Identity {
+                    group: state.group,
+                    roster: state.roster_digest,
+                    boot: viewer.boot(),
+                },
+                link: LinkId(0),
+                explicit_ack: true,
+            };
+            assert_eq!(binding.check_replacement(&entry, true), Err(request::UNSUPPORTED));
+            // Without an original grant requirement or receipt extension
+            // this very same link is valid for the older symmetric join.
+            binding.explicit_ack = false;
+            assert_eq!(binding.check_replacement(&entry, false), Ok(()));
+            entry.peer_boot.nonce[0] ^= 1;
+            assert_eq!(binding.check_replacement(&entry, false), Err(request::INTERRUPTED));
+            entry.peer_boot = viewer.boot();
+            entry.path = LinkPath::Relayed { via: source.id() };
+            assert_eq!(binding.check_replacement(&entry, false), Err(request::INTERRUPTED));
+            pair.stop().await;
+        }
+    });
+}
+
+#[test]
 fn only_a_transport_reset_is_eligible_for_rejoin() {
     for code in [
         StreamCode::Invalid,

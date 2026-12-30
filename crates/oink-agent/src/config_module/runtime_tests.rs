@@ -2182,6 +2182,39 @@ async fn offline_layout_retains_cached_visibility_without_routing_authority() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_member_timeout_enters_backoff_without_an_empty_relay_round() {
+    let nodes = start_with_hints(same_group(2).into_iter().take(1).collect(), Some(&[])).await;
+    let peer = identities(2)[1].id();
+    let source = &nodes[0].group;
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    source
+        .set_member_address(peer, silent.local_addr().unwrap().to_string())
+        .unwrap();
+    let budget = oink_network::link::DIAL_BUDGET;
+    tokio::time::timeout(budget, silent.recv_from(&mut [0; 1500]))
+        .await
+        .unwrap()
+        .unwrap();
+    let started = Instant::now();
+    let failure = tokio::time::timeout(
+        budget + Duration::from_secs(2),
+        until(|| {
+            source
+                .call(move |owner| {
+                    let dial = &owner.dials[&peer];
+                    Ok(!dial.active && dial.unreachable && dial.after.is_some())
+                })
+                .unwrap()
+        }),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    stop(&nodes).await;
+    assert!(failure.unwrap(), "the first dial should release its reservation");
+    eprintln!("two-member direct timeout to backoff: {elapsed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn member_timeouts_keep_next_attempt_within_five_seconds() {
     let nodes = start(fresh(1)).await;
     nodes[0]

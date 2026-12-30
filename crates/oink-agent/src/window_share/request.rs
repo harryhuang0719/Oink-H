@@ -219,7 +219,7 @@ impl Owner {
         }
         let reason = if !cfg!(target_os = "macos") || !self.streams.display_request(peer) {
             UNSUPPORTED
-        } else if self.retired.contains(&id) {
+        } else if self.retired.iter().any(|(_, old)| old == &id) {
             INTERRUPTED
         } else if source_paused(&self.node) {
             PAUSED

@@ -54,6 +54,7 @@ struct State {
     base_cur: Option<(Duration, Instant)>,
     observed: Option<(Duration, Instant)>,
     timed_out: bool,
+    recovering: bool,
     busy: bool,
     limited: bool,
     closed: bool,
@@ -115,6 +116,7 @@ impl Pacer {
                 base_cur: None,
                 observed: None,
                 timed_out: false,
+                recovering: false,
                 busy: false,
                 limited: false,
                 closed: false,
@@ -206,10 +208,17 @@ impl Pacer {
             target: target(),
         }
     }
-    pub(crate) fn observe(&self, rtt: Duration) {
+    pub(crate) fn observe(&self, rtt: Duration, received: Instant) {
         let mut st = self.state();
-        let now = Instant::now();
         if st.closed {
+            return;
+        }
+        let now = Instant::now();
+        // A delayed pool worker must not turn an old fast reply into permission
+        // to burst after a stall.
+        if now.duration_since(received) >= PROBE_TIMEOUT {
+            drop(st);
+            self.probe_timeout();
             return;
         }
         self.refresh_activity(&mut st, now);
@@ -217,7 +226,7 @@ impl Pacer {
             || st
                 .observed
                 .is_some_and(|(_, at)| now.duration_since(at) >= PROBE_TIMEOUT);
-        st.observed = Some((rtt, now));
+        st.observed = Some((rtt, received));
         st.timed_out = false;
         if st.last_adjust.is_none_or(|at| now.duration_since(at) >= PERIOD) {
             st.fill(now);
@@ -241,8 +250,14 @@ impl Pacer {
             if st.limited && queued > target() {
                 let over = (queued.as_secs_f64() / target().as_secs_f64()).min(4.0);
                 st.rate = (st.rate * (1.0 - 0.125 * over)).max(MIN_RATE);
-            } else if st.limited && st.busy && !restarting {
-                st.rate = (st.rate * 1.1 + 64.0 * 1024.0).min(MAX_RATE);
+                st.recovering = true;
+            } else if st.limited && queued <= target() / 2 {
+                // Hold the rate near the queue target. After congestion the
+                // first low-delay sample only confirms that the queue drained.
+                if st.busy && !restarting && !st.recovering {
+                    st.rate = (st.rate * 1.1 + 64.0 * 1024.0).min(MAX_RATE);
+                }
+                st.recovering = false;
             }
             st.trim_credit();
             st.busy = false;
@@ -256,6 +271,7 @@ impl Pacer {
         self.refresh_activity(&mut st, now);
         st.fill(now);
         st.timed_out = true;
+        st.recovering = true;
         if st.limited {
             st.rate = (st.rate * 0.5).clamp(MIN_RATE, START_RATE);
             st.trim_credit();
@@ -537,7 +553,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn telemetry_is_read_only_and_coalesces_material_rates_and_samples() {
         let p = active_pacer();
-        p.observe(Duration::from_millis(2));
+        p.observe(Duration::from_millis(2), Instant::now());
         let before = {
             let st = p.state();
             (st.rate, st.tokens, st.last_adjust)
@@ -636,7 +652,7 @@ mod tests {
     }
     fn ready() -> Arc<Pacer> {
         let p = active_pacer();
-        p.observe(Duration::from_millis(2));
+        p.observe(Duration::from_millis(2), Instant::now());
         let mut st = p.state();
         st.tokens = (2 * st.quantum()) as f64;
         drop(st);
@@ -665,7 +681,7 @@ mod tests {
         assert!(status.limited && status.local_activity && !status.group_activity && !status.audio_activity);
         assert_eq!(status.rate_bytes_per_second, START_RATE as u64);
         assert_eq!(p.state().tokens, 0.0);
-        p.observe(Duration::from_millis(40));
+        p.observe(Duration::from_millis(40), Instant::now());
         let mut turn = Turn::new(p.clone());
         assert!(
             turn.poll_grant(&mut Context::from_waker(Waker::noop()), QUANTUM)
@@ -718,13 +734,13 @@ mod tests {
         assert_eq!(writer.pending_len, Some(QUANTUM));
         p.activity.note(crate::activity::Kind::Local);
         p.state().rate = MIN_RATE;
-        p.observe(Duration::from_millis(2));
+        p.observe(Duration::from_millis(2), Instant::now());
         writer.block_write = false;
         assert!(turn.poll_write(&mut cx, &mut writer, &data).is_pending());
         // This old 16 KiB retry needs 62.5 ms. An intervening probe must
         // not trim its accrued credit to the much smaller current burst.
         tokio::time::advance(PERIOD).await;
-        p.observe(Duration::from_millis(2));
+        p.observe(Duration::from_millis(2), Instant::now());
         assert!(turn.poll_write(&mut cx, &mut writer, &data).is_pending());
         tokio::time::advance(Duration::from_millis(13)).await;
         assert!(matches!(
@@ -756,17 +772,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn first_active_feedback_catches_idle_backlog_but_forgets_expired_baselines() {
         let p = Arc::new(Pacer::new(Arc::default()));
-        p.observe(Duration::from_millis(2));
+        p.observe(Duration::from_millis(2), Instant::now());
         p.activity.note(crate::activity::Kind::Local);
         p.activity_changed();
         tokio::time::advance(PERIOD / 2).await;
-        p.observe(Duration::from_millis(22));
+        p.observe(Duration::from_millis(22), Instant::now());
         let reduced = p.snapshot().rate_bytes_per_second;
         assert!(reduced < START_RATE as u64);
         assert!(burst_bytes(&p) as f64 <= reduced as f64 * TARGET.as_secs_f64());
         tokio::time::advance(2 * BASE_WINDOW).await;
         p.activity.note(crate::activity::Kind::Local);
-        p.observe(Duration::from_millis(22));
+        p.observe(Duration::from_millis(22), Instant::now());
         assert_eq!(
             p.snapshot().rate_bytes_per_second,
             reduced,
@@ -777,11 +793,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn queued_feedback_resizes_stall_credit_before_the_next_grant() {
         let p = active_pacer();
-        p.observe(Duration::from_millis(2));
+        p.observe(Duration::from_millis(2), Instant::now());
         // 200 ms of transport blockage used to bank the entire 256 KiB
         // bucket: 250 ms of serialization on this 1 MiB/s FIFO.
         tokio::time::advance(Duration::from_millis(200)).await;
-        p.observe(Duration::from_millis(102));
+        p.observe(Duration::from_millis(102), Instant::now());
         let link = 1024 * 1024;
         assert_eq!(p.snapshot().rate_bytes_per_second, link);
         let bytes = burst_bytes(&p);
@@ -791,13 +807,77 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn delayed_pool_observation_does_not_release_a_fast_burst() {
+        let p = ready();
+        let measured = Instant::now();
+        p.state().rate = 32.0 * 1024.0 * 1024.0;
+        tokio::time::advance(PROBE_TIMEOUT).await;
+        p.observe(Duration::from_millis(2), measured);
+        assert!(p.snapshot().observation_stale);
+        assert!(burst_bytes(&p) as f64 <= START_RATE * TARGET.as_secs_f64());
+        p.observe(Duration::from_millis(3), Instant::now());
+        assert!(!p.snapshot().observation_stale);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_file_sender_keeps_a_jittery_fifo_near_the_interactive_target() {
+        // Model a backlogged sender and a 4 MiB/s bottleneck for six virtual
+        // seconds. Measure queueing separately from the underlying Wi-Fi jitter.
+        let p = ready();
+        let capacity = 4.0 * 1024.0 * 1024.0;
+        let jitter = [0, 2, 0, 6, 2, 1, 4, 3, 7, 2, 1, 0];
+        let mut queue = 0.0;
+        let mut delivered = 0.0;
+        let mut delays = [Duration::ZERO; 120];
+        for (i, delay) in delays.iter_mut().enumerate() {
+            p.activity.note(crate::activity::Kind::Local);
+            queue += p.snapshot().rate_bytes_per_second as f64 * PERIOD.as_secs_f64();
+            let sent = queue.min(capacity * PERIOD.as_secs_f64());
+            delivered += sent;
+            queue -= sent;
+            *delay = Duration::from_secs_f64(queue / capacity);
+            tokio::time::advance(PERIOD).await;
+            assert!(burst_bytes(&p) > 0);
+            let rtt = Duration::from_millis(2 + jitter[i % jitter.len()]) + *delay;
+            p.observe(rtt, Instant::now());
+        }
+        delays.sort_unstable();
+        let p90 = delays[(delays.len() * 9).div_ceil(10) - 1];
+        let utilization = delivered / (capacity * PERIOD.as_secs_f64() * delays.len() as f64);
+        eprintln!("simulated 4 MiB/s FIFO: p90 {p90:?}, utilization {utilization:.3}");
+        assert!(
+            p90 <= TARGET && utilization > 0.90,
+            "p90 {p90:?}, utilization {utilization:.3}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_files_leave_headroom_and_wait_for_queue_drain_before_growing() {
+        let p = ready();
+        let rate = || p.snapshot().rate_bytes_per_second;
+        let before = rate();
+        for (index, ms) in [10, 34, 2, 2].into_iter().enumerate() {
+            tokio::time::advance(PERIOD).await;
+            assert!(burst_bytes(&p) > 0);
+            let previous = rate();
+            p.observe(Duration::from_millis(ms), Instant::now());
+            match index {
+                0 => assert_eq!(rate(), before, "do not accelerate near the interactive target"),
+                1 => assert!(rate() < before, "back off while the queue grows"),
+                2 => assert_eq!(rate(), previous, "one clean sample is not stable capacity"),
+                _ => assert!(rate() > previous, "a busy writer must recover on a clear link"),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn fresh_probes_cannot_bank_a_fast_rate_across_a_transport_stall() {
         let p = ready();
         p.state().rate = 32.0 * 1024.0 * 1024.0;
         assert!(burst_bytes(&p) > 0);
         for _ in 0..10 {
             tokio::time::advance(PERIOD).await;
-            p.observe(Duration::from_millis(2));
+            p.observe(Duration::from_millis(2), Instant::now());
         }
         assert!(p.snapshot().rate_bytes_per_second <= START_RATE as u64);
         assert_eq!(burst_bytes(&p), 0);
@@ -809,7 +889,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn timeout_limits_catch_up_and_still_sustains_the_rate_floor() {
         let p = active_pacer();
-        p.observe(Duration::from_millis(2));
+        p.observe(Duration::from_millis(2), Instant::now());
         p.state().rate = 32.0 * 1024.0 * 1024.0;
         tokio::time::advance(PROBE_TIMEOUT).await;
         assert_eq!(burst_bytes(&p), 0, "stale until explicit timeout");
@@ -983,17 +1063,17 @@ mod tests {
         let mut turn = Turn::new(p.clone());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(turn.poll_grant(&mut cx, QUANTUM).is_pending());
-        p.observe(Duration::from_millis(2));
+        p.observe(Duration::from_millis(2), Instant::now());
         let rate = p.snapshot().rate_bytes_per_second;
         tokio::time::advance(PERIOD).await;
-        p.observe(Duration::from_millis(2));
+        p.observe(Duration::from_millis(2), Instant::now());
         assert_eq!(p.snapshot().rate_bytes_per_second, rate);
         p.state().busy = true;
         tokio::time::advance(PERIOD).await;
-        p.observe(Duration::from_millis(2));
+        p.observe(Duration::from_millis(2), Instant::now());
         assert!(p.snapshot().rate_bytes_per_second > rate);
         tokio::time::advance(PERIOD).await;
-        p.observe(Duration::from_millis(202));
+        p.observe(Duration::from_millis(202), Instant::now());
         assert!(p.snapshot().rate_bytes_per_second < rate);
         tokio::time::advance(PROBE_TIMEOUT).await;
         assert!(p.snapshot().observation_stale);

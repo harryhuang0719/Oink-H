@@ -1917,6 +1917,17 @@ impl AgentApi for Node {
             .history(action)
     }
 
+    fn clipboard_transfers(
+        &self,
+        action: crate::clip::transfers::TransferAction,
+    ) -> ApiResult<crate::clip::transfers::TransferQueue> {
+        self.clipboard()
+            .ok_or_else(|| ApiError::Unavailable {
+                message: "clipboard_transfers_unavailable".into(),
+            })?
+            .transfers(action)
+    }
+
     fn file_provider_status(&self) -> ApiResult<FileProviderStatus> {
         #[cfg(target_os = "macos")]
         {

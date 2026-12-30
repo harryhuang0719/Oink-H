@@ -22,6 +22,8 @@ pub(super) enum Effect {
         connection: ConnectionId,
         tag: u64,
         message: Box<LinkMsg>,
+        /// Only scheduled pulses may carry the periodic input/audio snapshots.
+        heartbeat: Option<(LinkId, u64)>,
     },
     CloseConnection(ConnectionId),
     Connected(LinkId),
@@ -64,6 +66,7 @@ struct Candidate {
 struct Heartbeat {
     next: Instant,
     nonce: u64,
+    scheduled: u64,
     pending: VecDeque<(u64, Instant)>,
     progress: Instant,
     rtt: Option<Duration>,
@@ -74,6 +77,7 @@ impl Heartbeat {
         Self {
             next: now,
             nonce: 0,
+            scheduled: 0,
             pending: VecDeque::new(),
             progress: now,
             rtt: None,
@@ -133,6 +137,22 @@ impl Link {
     }
     pub fn rtt_measured_at(&self) -> Option<Instant> {
         self.heartbeat.rtt.map(|_| self.heartbeat.progress)
+    }
+
+    /// After several unanswered pulses, cover the last half-interval of a
+    /// previously healthy direct path. No deadline extension, no extra idle
+    /// traffic, and no second attempt once the pending tail reaches this slot.
+    fn next_pulse(&self) -> Instant {
+        let h = &self.heartbeat;
+        if h.pending.len() >= 2 && h.rtt.is_some() && self.state == LinkState::Ready && self.path() == LinkPath::Direct
+        {
+            let check = h.progress + HEARTBEAT_TIMEOUT - HEARTBEAT_INTERVAL / 2;
+            let spacing = HEARTBEAT_INTERVAL / 4;
+            if check + spacing <= h.next && h.pending.back().is_some_and(|&(_, sent)| sent + spacing <= check) {
+                return check;
+            }
+        }
+        h.next
     }
 }
 #[derive(Debug)]
@@ -257,11 +277,12 @@ impl Core {
             })
             .map(|l| l.hop.connection_id)
     }
-    fn send(&mut self, connection: ConnectionId, tag: u64, message: LinkMsg) {
+    pub(super) fn send(&mut self, connection: ConnectionId, tag: u64, message: LinkMsg) {
         self.effects.push_back(Effect::Control {
             connection,
             tag,
             message: Box::new(message),
+            heartbeat: None,
         });
     }
     fn path_send(&mut self, id: LinkId, message: LinkMsg) {
@@ -1565,7 +1586,7 @@ impl Core {
             }
             if l.installed {
                 include(l.heartbeat.progress + HEARTBEAT_TIMEOUT);
-                include(l.heartbeat.next);
+                include(l.next_pulse());
             }
             if l.installed
                 && l.wire.reservation.is_some()
@@ -1627,20 +1648,29 @@ impl Core {
                 lost.push((id, reason));
                 continue;
             }
-            if link.installed && now >= link.heartbeat.next {
-                link.heartbeat.nonce += 1;
-                let nonce = link.heartbeat.nonce;
-                link.heartbeat.pending.push_back((nonce, now));
-                link.heartbeat.next = now + HEARTBEAT_INTERVAL;
+            if link.installed && now >= link.next_pulse() {
+                let h = &mut link.heartbeat;
+                let heartbeat = if now >= h.next {
+                    h.next = now + HEARTBEAT_INTERVAL;
+                    h.scheduled += 1;
+                    Some((id, h.scheduled))
+                } else {
+                    tracing::info!(target: "oink_link_diagnostics", kind = "heartbeat_recheck", link_id = id.0,
+                        "Checking a stalled direct path before expiry");
+                    None
+                };
+                h.nonce += 1;
+                h.pending.push_back((h.nonce, now));
                 let pulse = Pulse {
                     path_id: link.wire.path_id,
                     route_revision: link.wire.route_revision,
-                    nonce,
+                    nonce: h.nonce,
                 };
                 self.effects.push_back(Effect::Control {
                     connection: link.hop.connection_id,
                     tag: link.hop.route_tag,
                     message: Box::new(LinkMsg::Pulse(pulse)),
+                    heartbeat,
                 });
             }
         }

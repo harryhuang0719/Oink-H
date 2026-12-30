@@ -62,6 +62,10 @@ html[data-view="viewer"], html[data-view="viewer"] body, html[data-view="viewer"
   .window-viewer__compact { display: block; }
   .window-viewer__label { display: none; }
 }
+@media (min-width: 620px) {
+  .window-viewer__stop[data-reconnecting] .window-viewer__label { display: inline; }
+  .window-viewer__stop[data-reconnecting] .window-viewer__compact { display: none; }
+}
 @media (max-width: 760px) {
   .window-viewer__source bdi, .window-viewer__actions kbd { display: none; }
 }

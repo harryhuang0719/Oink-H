@@ -48,20 +48,27 @@ jobs:
             windows::files:: windows::cloud::tests::hdrop_only_object \
             lazy_real_directory_publication_does_not_enumerate_children \
             placeholders_are_lazy_hydration_uses_whole_verified_stream_and_consumed_cleanup \
-            empty_placeholders_verify_eof_before_publication history
+            empty_placeholders_verify_eof_before_publication history content::remote::queue:: \
+            repeated_hydration_of_the_same_version cancelled_queued_fetch \
+            version_changed_at_eof persistent_reader_reconnect
       - name: Check input pacing, menu actions, jitter and wake recovery
         shell: bash
         run: |
           cargo test --locked -p oink-agent -p oink-network --lib -- \
-            pace::tests:: qos::priority::tests:: threads::input::rate_budget:: \
+            pace::tests:: link::core::tests:: link::runtime::low::tests:: \
+            lan_dial_retries_a_lost_initial local_candidate_does_not_shorten \
+            qos::priority::tests:: threads::input::rate_budget:: \
             threads::input::driver::tests::motion:: coalesced_motion cursor_reconciliation target_cursor_ \
             pointer_shortcut_command_reaches_hidden_target_over_the_input_wire \
             inbound_replacement_does_not_replace_outbound_and_late_close_is_ignored \
             source_press_discard_cannot_advance_virtual_motion_even_if_readback_times_out \
             native_controls:: connection_quality:: wake_ member_candidates_merge \
             tile_shortcuts_upgrade window_actions_only_claim window_scene_ipc \
-            member_retry_clock_picks_up_reachability local_network_grant local_network_recheck \
-            clipboard_history clip::history:: config::tests::fresh_defaults_have_one_owner_source_and_native_preferences
+            member_retry_clock_picks_up_reachability two_member_timeout relayed_members_upgrade \
+            local_network_grant local_network_recheck \
+            clipboard_history clipboard_transfers clip::history:: clip::transfer_tests:: \
+            clip::fetch_tests:: clip::pause_tests:: clipboard_consumer_blocked_beyond_heartbeat \
+            config::tests::fresh_defaults_have_one_owner_source_and_native_preferences
           cargo test --locked -p oink-agent --test remote_api -- \
             unrelated_input_preferences_preserve_saved_hotkeys clipboard_history_reserves_only_saved_shortcuts
           cargo test --locked -p oink-input --lib -- jitter:: cursor_reconciliation::
@@ -79,7 +86,7 @@ jobs:
             queued_viewer_positions_reach_native_edges_in_order_with_only_their_own_timing_marks \
             streams::lifecycle_tests::window_share
           cargo test --locked -p oink-video -p oink-present --lib
-          cargo test --locked -p oink-ui --lib -- viewer native_controls shell_policy:: --test-threads=1
+          cargo test --locked -p oink-ui --lib -- viewer native_controls shell_policy:: update_window:: --test-threads=1
       - name: Copy a file and a folder via Shell from a private Cloud Files root
         shell: pwsh
         env:

@@ -3,7 +3,10 @@
 //! challenge. While waiting we repeat tiny control records, never input or SDP.
 use super::{Deadline, Duration, LinkId, WindowDirection};
 
-const RETRY: Duration = Duration::from_millis(350);
+// The first writer often beats the other owner's LinkReady by one turn.
+// Repair that race quickly, then bound traffic if the peer stays unavailable.
+const FIRST_RETRY: Duration = Duration::from_millis(80);
+const MAX_RETRY: Duration = Duration::from_millis(640);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Signal {
@@ -23,6 +26,8 @@ pub(super) struct Join {
     link: Option<LinkId>,
     sent: bool,
     received: bool,
+    peer_opened: bool,
+    delay: Duration,
     pub(super) retry_at: Option<Deadline>,
 }
 
@@ -38,6 +43,8 @@ impl Join {
             link: None,
             sent: false,
             received: false,
+            peer_opened: false,
+            delay: FIRST_RETRY,
             retry_at: None,
         }
     }
@@ -53,6 +60,8 @@ impl Join {
         if self.link != Some(link) {
             self.reset_lane();
             self.link = Some(link);
+            self.peer_opened = false;
+            self.delay = FIRST_RETRY;
             self.retry_at = None;
         }
     }
@@ -64,11 +73,20 @@ impl Join {
             (Role::Source, Signal::Ack) if self.link == Some(link) && self.sent => {
                 self.received = true;
             }
-            (Role::Viewer | Role::Legacy, Signal::Rejoin) => {
+            (_, Signal::Rejoin) => {
                 self.select(link);
-                if !self.received {
+                // A viewer can answer its first challenge immediately. A late
+                // viewer notice also wakes a backed-off source, but is NOT a
+                // receipt. Duplicates or a lane reset cannot defeat pacing.
+                if !self.peer_opened {
+                    self.peer_opened = true;
+                    if self.role != Role::Source || self.delay > FIRST_RETRY * 2 {
+                        self.delay = FIRST_RETRY;
+                        self.retry_at = None;
+                    }
+                }
+                if self.role != Role::Source {
                     self.received = true;
-                    self.retry_at = None;
                 }
             }
             _ => {}
@@ -82,7 +100,8 @@ impl Join {
         if self.retry_at.is_some_and(|at| at > now) {
             return None;
         }
-        self.retry_at = Some(now + RETRY);
+        self.retry_at = Some(now + self.delay);
+        self.delay = (self.delay * 2).min(MAX_RETRY);
         Some(if self.role == Role::Viewer && self.received {
             Signal::Ack
         } else {
@@ -97,6 +116,10 @@ impl Join {
     }
 
     pub(super) fn agreed(&self, link: LinkId) -> bool {
-        self.link == Some(link) && self.sent && self.received
+        self.link == Some(link) && self.exchanged()
+    }
+
+    pub(super) fn exchanged(&self) -> bool {
+        self.sent && self.received
     }
 }

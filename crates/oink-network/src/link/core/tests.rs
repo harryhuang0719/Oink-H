@@ -55,6 +55,7 @@ impl Rig {
                         connection,
                         tag,
                         message,
+                        ..
                     } = &effect
                     {
                         let &(a, b) = self.connections.get(connection).expect("connection");
@@ -187,6 +188,66 @@ fn only_matching_pong_advances_heartbeat() {
             ..
         }
     )));
+}
+
+#[test]
+fn stalled_direct_heartbeat_rechecks_once_without_extending_authority_or_replaying_input() {
+    for replies in [false, true] {
+        let mut r = Rig::new(2);
+        let c = r.connect(0, 1);
+        r.pump();
+        r.ready(0, 1);
+        let link = r.link(0, 1);
+        let start = r.now;
+        r.nodes[0].tick(start);
+        r.pump();
+        let mut lost = Vec::new();
+        for n in 1..=3 {
+            r.now = start + HEARTBEAT_INTERVAL * n;
+            assert_eq!(r.nodes[0].next_deadline(), Some(r.now));
+            r.nodes[0].tick(r.now);
+            r.pump_holding(&mut lost, |_, e| {
+                matches!(e,
+                Effect::Control { message, .. } if matches!(message.as_ref(), LinkMsg::Pong(_)))
+            });
+        }
+        assert_eq!(lost.len(), 3);
+        let check = r.nodes[0].next_deadline().unwrap();
+        let expiry = start + HEARTBEAT_TIMEOUT;
+        assert!(r.now < check && check < expiry);
+        r.nodes[0].tick(check);
+        r.nodes[0].tick(check);
+        assert_eq!(r.nodes[0].effects.len(), 1);
+        let Effect::Control {
+            message,
+            tag,
+            heartbeat: None,
+            ..
+        } = r.nodes[0].effects.pop_front().unwrap()
+        else {
+            panic!("recheck must not request a periodic input/audio snapshot")
+        };
+        let LinkMsg::Pulse(pulse) = *message else {
+            panic!("expected a new challenge")
+        };
+        assert_eq!(r.nodes[0].next_deadline(), Some(expiry));
+        let received = check + Duration::from_millis(12);
+        // Seeing a valid incoming request is not proof that our own path works.
+        r.nodes[0].receive(c, tag, LinkMsg::Pulse(pulse), received);
+        if replies {
+            r.nodes[0].receive(c, tag, LinkMsg::Pong(pulse), received);
+        }
+        r.nodes[0].tick(expiry);
+        if replies {
+            assert_eq!(r.nodes[0].links[&link].rtt(), Some(received - check));
+            assert!(r.nodes[0].effects.iter().any(|e| matches!(e,
+                Effect::Control { heartbeat: Some((id, 5)), .. } if *id == link)));
+            assert_eq!(r.nodes[0].next_deadline(), Some(expiry + HEARTBEAT_INTERVAL));
+        } else {
+            assert!(r.nodes[0].effects.iter().any(|e| matches!(e,
+                Effect::Lost { link: id, reason: LinkLost::HeartbeatTimeout, .. } if *id == link)));
+        }
+    }
 }
 
 #[test]
@@ -1294,6 +1355,7 @@ fn exhausted_candidates_during_path_install_can_still_connect() {
             connection,
             tag,
             message,
+            ..
         } = effect
         else {
             unreachable!()
@@ -1342,6 +1404,7 @@ fn dial_queued_during_inbound_path_install_receives_a_result() {
                     connection,
                     tag,
                     message,
+                    ..
                 } = effect
                 else {
                     unreachable!()

@@ -578,24 +578,41 @@ impl Node {
             }
             let now = crate::connection_quality::now_ms_at(sampled_at);
             let requested = lock(&self.inner.sinks).iter().any(|s| s.views.group_quality);
+            let roster = self.inner.group.get().map(|group| group.applied());
             let quality = {
                 let mut history = lock(&self.inner.quality);
+                if let Some(state) = &roster {
+                    history.bind_roster(state.group, state.roster_digest);
+                }
                 history.record(
                     now,
-                    table.links.iter().filter(|l| table.ready(l.peer)).map(|link| {
-                        (
-                            link.peer,
-                            self.device_name(link.peer),
-                            match link.path {
-                                oink_network::link::LinkPath::Direct => crate::api::LinkKind::Direct,
-                                oink_network::link::LinkPath::Relayed { via } => crate::api::LinkKind::Relay {
-                                    via: via.into(),
-                                    via_name: self.device_name(via),
+                    table
+                        .links
+                        .iter()
+                        .filter(|l| {
+                            l.state == oink_network::link::LinkState::Ready
+                                && roster.as_ref().is_some_and(|state| state.members.contains(&l.peer))
+                        })
+                        .map(|link| {
+                            (
+                                link.peer,
+                                self.device_name(link.peer),
+                                match link.path {
+                                    oink_network::link::LinkPath::Direct => crate::api::LinkKind::Direct,
+                                    oink_network::link::LinkPath::Relayed { via } => crate::api::LinkKind::Relay {
+                                        via: via.into(),
+                                        via_name: self.device_name(via),
+                                    },
                                 },
-                            },
-                            link.rtt.map(|rtt| rtt.as_secs_f64() * 1000.),
-                        )
-                    }),
+                                link.rtt
+                                    .filter(|_| {
+                                        link.rtt_measured_at.is_some_and(|stamp| {
+                                            sampled_at.saturating_duration_since(stamp) < Duration::from_secs(1)
+                                        })
+                                    })
+                                    .map(|rtt| rtt.as_secs_f64() * 1000.),
+                            )
+                        }),
                 );
                 requested.then(|| history.view(now))
             };

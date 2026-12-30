@@ -27,3 +27,30 @@
 .clip-history__message { display: grid; place-items: center; min-height: 104px; text-align: center; margin: 0; color: var(--ok-text-2); font: 450 13px/1.5 var(--ok-font); }
 .clip-history__message[role="alert"] { color: var(--ok-danger-text); }
 .clip-history__manage { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+
+.clip-transfers .clip-history__items { height: 316px; padding: 0 12px; }
+.clip-transfers ol { margin: 0; padding: 0; list-style: none; }
+.clip-transfers .clip-history__message { min-height: 100%; padding-inline: 12px; }
+.clip-transfers .clip-history__manage { flex-wrap: wrap; }
+.clip-transfers__row { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 12px; padding: 11px 0; }
+.clip-transfers__row + .clip-transfers__row { border-top: 1px solid var(--ok-line); }
+.clip-transfers__info { flex: 1 1 210px; min-width: 0; }
+.clip-transfers__title, .clip-transfers__stats {
+  display: flex; gap: 2px 12px; align-items: baseline;
+  color: var(--ok-text-2); font: 450 12px/1.4 var(--ok-font);
+}
+.clip-transfers__title bdi {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--ok-text); font: 550 14px/1.4 var(--ok-font);
+}
+.clip-transfers__title span { flex: none; font-weight: 500; }
+.clip-transfers__row[data-phase="downloading"] .clip-transfers__title span { color: var(--ok-accent-text); }
+.clip-transfers__row[data-phase="failed"] .clip-transfers__title span, .clip-transfers__error { color: var(--ok-danger-text); }
+.clip-transfers__stats { flex-wrap: wrap; margin-top: 3px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.clip-transfers__controls { display: flex; gap: 4px; margin-inline-start: auto; }
+.clip-transfers__error { margin: 0; font: 450 13px/1.4 var(--ok-font); }
+.clip-transfers__bar {
+  flex: none; width: 100%; height: 4px; overflow: hidden; background: var(--ok-line);
+  border-radius: calc(2px * var(--ok-rk)); corner-shape: var(--ok-corner); --ok-shape: var(--ok-corner);
+}
+.clip-transfers__bar span { display: block; height: 100%; background: var(--ok-accent); }

@@ -8,7 +8,7 @@ use tokio::time::{sleep, timeout};
 #[tokio::test]
 async fn freezing_config_delivers_accepted_prefix_before_fin() {
     let credentials = crate::tls::Credentials::new(&Identity::generate()).unwrap();
-    let (server, client) = transport(&credentials).unwrap();
+    let (server, client, _) = transport(&credentials).unwrap();
     let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
     let mut sender = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     sender.set_default_client_config(client);
@@ -447,7 +447,23 @@ async fn candidate_slots_are_shared_between_peer_dials() {
             .expect("remaining addresses get their own round")
             .unwrap();
     }
-    assert_eq!(connection_counts(&a).await.1, 4);
+    // The first peer can free its four slots while the second peer's
+    // original candidates still have time left. Observe those independent
+    // deadlines without assuming all eight handshakes started in one turn.
+    let remaining = holes.len() - MAX_DIALS;
+    let active = timeout(DIAL_BUDGET / 2, async {
+        loop {
+            let active = connection_counts(&a).await.1;
+            assert!(active <= MAX_DIALS, "new candidates exceeded the shared cap");
+            if active <= remaining {
+                break active;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the second peer's original candidates must relinquish their slots");
+    assert_eq!(active, remaining);
     a.stop().await;
 }
 #[tokio::test]
@@ -616,6 +632,58 @@ fn address_probe_failures_keep_local_network_causes() {
     assert_eq!(
         AddressProbeError::from_connection(quinn::ConnectionError::TimedOut),
         AddressProbeError::Timeout
+    );
+}
+
+#[test]
+fn local_candidate_does_not_shorten_public_or_carrier_network_handshakes() {
+    for ip in ["127.0.0.1", "10.2.3.4", "172.16.0.1", "192.168.0.2", "169.254.1.1"] {
+        assert!(local_candidate(SocketAddr::new(ip.parse().unwrap(), 47470)), "{ip}");
+    }
+    for ip in ["192.0.2.9", "172.32.0.1", "100.64.0.1", "2001:db8::1", "ff02::1"] {
+        assert!(!local_candidate(SocketAddr::new(ip.parse().unwrap(), 47470)), "{ip}");
+    }
+}
+
+#[tokio::test]
+async fn lan_dial_retries_a_lost_initial_and_authenticates_the_original_peer() {
+    let (a, mut ac, _) = node().await;
+    let (b, mut bc, _) = node().await;
+    let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = proxy.local_addr().unwrap();
+    let target = b.local_addr();
+    let (retry, elapsed) = oneshot::channel();
+    let relay = tokio::spawn(async move {
+        let mut packet = [0; 65536];
+        let (_, source) = proxy.recv_from(&mut packet).await.unwrap();
+        let start = Instant::now();
+        let mut first = Some(retry);
+        loop {
+            let (len, from) = proxy.recv_from(&mut packet).await.unwrap();
+            let to = if from == target {
+                source
+            } else {
+                assert_eq!(from, source);
+                if let Some(tx) = first.take() {
+                    let _ = tx.send(start.elapsed());
+                }
+                target
+            };
+            proxy.send_to(&packet[..len], to).await.unwrap();
+        }
+    });
+    a.dial(b.id(), vec![address], DialMode::PreferDirect, DialOrigin::Initial)
+        .unwrap();
+    let (al, bl) = tokio::join!(connected(&mut ac), connected(&mut bc));
+    let retry = elapsed.await.unwrap();
+    relay.abort();
+    tokio::join!(a.stop(), b.stop());
+    assert_eq!((al.peer, bl.peer), (b.id(), a.id()));
+    assert_eq!(al.remote_address, Some(address));
+    eprintln!("LAN retry after a dropped first client datagram: {retry:?}");
+    assert!(
+        retry < DIAL_BUDGET / 4,
+        "lost Initial used too much of the handshake budget: {retry:?}"
     );
 }
 

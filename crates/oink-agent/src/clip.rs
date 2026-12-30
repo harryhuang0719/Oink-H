@@ -40,6 +40,7 @@ mod promise_tests;
 mod runtime;
 #[cfg(all(test, debug_assertions))]
 mod transfer_tests;
+pub mod transfers;
 pub(crate) use runtime::start_link_runtime;
 const ACTIVITY_MAX: usize = 50;
 pub fn default_settings() -> ClipboardSettings {
@@ -136,7 +137,8 @@ enum Input {
         remote: bool,
     },
     FetchFiles,
-    CancelFiles,
+    FetchTransfer(transfers::Fetch),
+    CancelFiles(oink_clipboard::store::BatchId),
     #[cfg(target_os = "macos")]
     FileProviderAvailable,
     Barrier(oneshot::Sender<()>),
@@ -184,6 +186,7 @@ struct Shared {
     generation: AtomicU64,
     activity: Mutex<VecDeque<ClipActivity>>,
     history: history::Store,
+    transfers: transfers::Transfers,
     transfer: Mutex<Option<FileTransferStatus>>,
     dnd_files: Mutex<Option<Arc<crate::dnd::DndFiles>>>,
 }
@@ -219,7 +222,7 @@ impl ClipHandle {
         *current = settings;
         drop(current);
         if !dedupe_only {
-            self.reconfigure();
+            self.reconfigure(_change);
         }
     }
     /// The caller durably commits owner option3 before applying it here.
@@ -228,7 +231,7 @@ impl ClipHandle {
         if self.shared.enabled.load(Ordering::Acquire) != enabled {
             self.shared.generation.fetch_add(1, Ordering::AcqRel);
             self.shared.enabled.store(enabled, Ordering::Release);
-            self.reconfigure();
+            self.reconfigure(_change);
         }
     }
     pub fn set_paused(&self, paused: bool) {
@@ -236,7 +239,7 @@ impl ClipHandle {
         if self.shared.paused.load(Ordering::Acquire) != paused {
             self.shared.generation.fetch_add(1, Ordering::AcqRel);
             self.shared.paused.store(paused, Ordering::Release);
-            self.reconfigure();
+            self.reconfigure(_change);
         }
     }
     /// A group-state change (layout, members, this device's pause publication).
@@ -248,31 +251,36 @@ impl ClipHandle {
     pub(crate) fn config_state_changed(&self, node: &crate::node::Node) {
         self.set_paused(node.fully_paused());
         self.shared.history.epoch();
+        self.shared.transfers.queue();
     }
-    fn reconfigure(&self) {
+    fn reconfigure(&self, change: std::sync::MutexGuard<'_, ()>) {
         self.shared.history.clear();
         let active = self.shared.enabled.load(Ordering::Acquire) && !self.shared.paused.load(Ordering::Acquire);
         let settings = self.settings();
         self.shared.policy.update(active && settings.send);
         self.shared.receive_policy.update(active && settings.receive);
+        let retired = self.shared.transfers.replace();
+        let target = self.shared.native_target.lock().unwrap().take();
         self.shared.native.cancel_all();
-        if let Some((_, remote)) = self.shared.native_target.lock().unwrap().take() {
-            remote.cancel();
-        }
         self.shared.links.cancel_all();
         self.shared.links.pause_changed(!active);
-        let _ = self
-            .tx
-            .send(Input::Reconfigure(self.shared.generation.load(Ordering::Acquire)));
+        let generation = self.shared.generation.load(Ordering::Acquire);
+        drop(change);
+        retired.reset();
+        if let Some((_, remote)) = target {
+            remote.cancel();
+        }
+        let _ = self.tx.send(Input::Reconfigure(generation));
     }
     pub fn fetch_files(&self) {
         let _ = self.tx.send(Input::FetchFiles);
     }
     pub fn cancel_files(&self) {
-        if let Some((_, remote)) = self.shared.native_target.lock().unwrap().as_ref() {
+        let target = self.shared.native_target.lock().unwrap().clone();
+        if let Some((_, remote)) = target {
             remote.cancel();
+            let _ = self.tx.send(Input::CancelFiles(remote.batch_id()));
         }
-        let _ = self.tx.send(Input::CancelFiles);
     }
     #[cfg(target_os = "macos")]
     pub(crate) fn file_provider_available(&self) {
@@ -315,6 +323,7 @@ struct Task {
     tx: UnboundedSender<Input>,
     shared: Arc<Shared>,
     observed: u64,
+    configured: u64,
     copy_report: Option<crate::telemetry::Stamp>,
     apply_report: Option<(ClipId, crate::telemetry::Stamp)>,
     last_write: Option<u64>,
@@ -491,6 +500,7 @@ impl Task {
         self.provider_retry = None;
         self.remote_scope = None;
         self.cancelled = None;
+        self.retire_offer();
         self.copy_report = crate::telemetry::producer().and_then(|p| p.stamp());
         self.apply_report = None;
         copy_event(None, oink_clipboard::copy_diagnostics::Stage::Observed, count);
@@ -513,6 +523,11 @@ impl Task {
         self.streams.set_offer(None);
         self.set_transfer(None);
     }
+    fn retire_offer(&self) {
+        self.shared.transfers.queue().retire_offer();
+        let target = self.shared.native_target.lock().unwrap().take();
+        drop(target);
+    }
     fn persist(&mut self) -> bool {
         if self.clock.save(self.ordering.clock()).is_ok() {
             return true;
@@ -521,8 +536,10 @@ impl Task {
         self.shared.policy.update(false);
         self.shared.history.clear();
         self.shared.receive_policy.update(false);
+        self.shared.transfers.replace().reset();
         self.shared.native.cancel_all();
-        if let Some((_, remote)) = self.shared.native_target.lock().unwrap().take() {
+        let target = self.shared.native_target.lock().unwrap().take();
+        if let Some((_, remote)) = target {
             remote.cancel();
         }
         self.shared.links.cancel_all();
@@ -652,6 +669,7 @@ impl Task {
                 self.shared.policy.update(false);
                 self.shared.history.clear();
                 self.shared.receive_policy.update(false);
+                self.shared.transfers.replace().reset();
                 self.shared.native.cancel_all();
                 self.streams.set_offer(None);
                 return;
@@ -855,6 +873,7 @@ impl Task {
         self.observe(self.backend.change_count());
         self.restoring.is_none()
             && self.receiving()
+            && self.configured == self.shared.generation.load(Ordering::Acquire)
             && self.cancelled != Some(id)
             && self.current_id() == Some(id)
             && self.remote_scope.is_some_and(|(current, peer, stream)| {
@@ -875,13 +894,20 @@ impl Task {
         } else {
             oink_foundation::clipboard::ClipPlatform::Windows
         };
+        let queue = self.shared.transfers.queue();
+        if self.configured != self.shared.generation.load(Ordering::Acquire)
+            || !self.receiving()
+            || !self.shared.transfers.member(id.clip.origin)
+        {
+            return Err(E::Unsupported);
+        }
         let existing = self
             .shared
             .native_target
             .lock()
             .unwrap()
             .as_ref()
-            .filter(|(clip, _)| *clip == id.clip)
+            .filter(|(clip, _)| *clip == id.clip && self.provider_retry != Some(id.clip))
             .filter(|(_, r)| {
                 !matches!(
                     r.progress().borrow().phase,
@@ -904,14 +930,21 @@ impl Task {
             .map_err(|_| E::Unsupported)?;
             remote.set_receiver(self.me);
             self.set_transfer(None);
-            *self.shared.native_target.lock().unwrap() = Some((id.clip, remote.clone()));
+            let mut current = self.shared.native_target.lock().unwrap();
+            if self.configured != self.shared.generation.load(Ordering::Acquire) {
+                return Err(E::Unsupported);
+            }
+            let previous = current.replace((id.clip, remote.clone()));
+            drop(current);
+            drop(previous);
             (remote, true)
         };
         let provider = self.shared.receive_policy.provider(Arc::new(remote.clone()));
         let inventory = provider.inventory();
         let sensitivity = oink_clipboard::wire::local_sensitivity(offer.sensitivity().map_err(|_| E::Unsupported)?)
             .map_err(|_| E::Unsupported)?;
-        if !inventory.roots.is_empty() && history::allowed(&inventory, sensitivity) {
+        let public_files = !inventory.roots.is_empty() && history::allowed(&inventory, sensitivity);
+        if public_files {
             remote.enable_file_history();
         }
         if inventory.wanted(target).next().is_none() && inventory.namespace_roots_for(target).is_empty() {
@@ -934,9 +967,15 @@ impl Task {
         // not a file delivery. Admit file diagnostics only after reconstruction
         // has produced a nonempty, policy-approved native file namespace.
         if created && !files.is_empty() {
+            let from_name = (self.name_of)(id.clip.origin);
+            queue.offer(
+                &remote,
+                files.len(),
+                public_files.then(|| history::plain(&from_name, 80)),
+            );
             self.set_transfer(Some(FileTransferStatus {
                 id: format!("{}:{}", id.clip.origin, id.clip.seq),
-                from_name: (self.name_of)(id.clip.origin),
+                from_name,
                 done: 0,
                 total: 0,
                 files_done: 0,
@@ -1123,6 +1162,12 @@ impl Task {
         }
         self.observe(self.backend.change_count());
         if ticket.valid.load(Ordering::Acquire) && self.may_write(id) {
+            if let Some(batch) = self.current_batch(id) {
+                self.shared
+                    .transfers
+                    .queue()
+                    .publication(batch, publication.files && publication.result.is_ok());
+            }
             match publication.result {
                 Ok(count) => {
                     self.written(id, count);
@@ -1197,6 +1242,11 @@ impl Task {
             return;
         }
         self.cancelled = None;
+        if self.provider_retry == Some(id) {
+            self.fetch_requested = None;
+            self.set_transfer(self.status(id, FileTransferPhase::Failed, Some("File provider unavailable".into())));
+            return;
+        }
         let Some(offer) = self.ordering.current().cloned() else {
             return;
         };
@@ -1218,10 +1268,6 @@ impl Task {
             return;
         };
         self.fetch_requested = None;
-        if self.provider_retry == Some(id) {
-            self.set_transfer(self.status(id, FileTransferPhase::Failed, Some("File provider unavailable".into())));
-            return;
-        }
         remote.start_delivery();
     }
 

@@ -4,7 +4,7 @@
 
 **One keyboard and mouse for your Mac and PC.** Move across the edge of the screen to work in native Windows apps. When you need more room on the Mac, use the same PC as an extra Mac display. Switch back to Windows without disconnecting the display.
 
-**Unofficial modification** of [Oink v0.3.8](https://github.com/oinkvm/oink/tree/28899575d79074fdd14900156616517710142b63), with extended display support adapted from [Meldow v0.4.9](https://github.com/musterkill007/meldow/tree/d520b1fd828c580e6f79855b675b00ff0a2fccbc). Neither upstream project endorses this fork. This guide covers **`0.9.6-inhouse.2`**.
+**Unofficial modification** of [Oink v0.3.8](https://github.com/oinkvm/oink/tree/28899575d79074fdd14900156616517710142b63), with extended display support adapted from [Meldow v0.4.9](https://github.com/musterkill007/meldow/tree/d520b1fd828c580e6f79855b675b00ff0a2fccbc). Neither upstream project endorses this fork. This guide covers **`0.9.7-inhouse.1`**.
 
 [Feature guide](#feature-guide) · [Install or upgrade](#install-or-upgrade) · [Pair devices](#pair-devices) · [Shortcuts](#shortcuts) · [Performance and troubleshooting](#performance-and-troubleshooting)
 
@@ -19,13 +19,14 @@
 | Work across computers | [Arrange screens](#input-and-screen-layouts), move the pointer across an edge, and type | Either computer can control the other |
 | Copy a folder from Finder to File Explorer | [Copy and paste or drag and drop](#clipboard-and-files) | Both directions; text, links and images too |
 | Find something you copied earlier | Open [Clipboard history](#clipboard-history) in the title bar | Recent shared items on this device; no automatic pasting |
+| Manage incoming file batches | [Clipboard history → File transfers](#file-transfers) | Download an eligible offer, follow progress or cancel one batch |
 | Listen to multiple computers on one headset | [Choose an audio output](#audio-and-microphone) or share a microphone | Independent of video |
 | Use the PC as a second Mac screen | On the Mac, choose [Open extended display](#use-windows-as-a-mac-display) | Mac sends a new desktop; Windows displays it and returns input |
 | Arrange several Mac windows | [Work scenes → Arrange windows](#arrange-windows) | Pick two to four windows on the Mac for the extension |
 | Restore a working arrangement | [Save a work scene](#windows-and-work-scenes) and select it again later | Start from the Mac; moves only the original open windows |
 | Find out why scrolling feels slow | Check [Display performance](#performance-and-troubleshooting) during motion | Readings depend on both versions |
 
-Oink provides LAN input sharing, screen layouts, clipboard, drag and drop, and audio routing. Oink-H adds menu bar and tray controls, pointer and network pacing improvements, an extended Mac desktop, diagnostics on both ends, and Mac window management. **New in 0.9.6:** searchable clipboard history, explicit app matching after a restart, multi-window arrangement, and a local network check for offline paired devices after Mac login.
+Oink provides LAN input sharing, screen layouts, clipboard, drag and drop, and audio routing. Oink-H adds menu bar and tray controls, pointer and network pacing improvements, an extended Mac desktop, diagnostics on both ends, and Mac window management. **New in 0.9.7:** an incoming file queue, faster LAN retries, and a longer recovery window for an interrupted extended desktop.
 
 ## Install or upgrade
 
@@ -36,15 +37,9 @@ This build uses manual updates. **Finish transfers and upgrade in place to keep 
 | Mac | Apple silicon, macOS 14.2 or later. Intel Macs are untested | Use a trusted local Oink-H build. The current Mac build is Apple Development signed, not notarized. The Windows run below does not publish a general-purpose Mac installer |
 | Windows | x64, Windows 11 or Windows 10 1809 (17763) or later. Windows 10 before 22H2 is untested. Some LTSC systems need the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) | Sign in to GitHub, download the [Windows x64 build](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml), extract it and verify the MSI. Double-click it normally, not as administrator. Let Setup request elevation. Keep the login option if desired. The Start menu entry may still say `Oink` |
 
-**Windows build 906002** · [Installer ZIP](https://github.com/harryhuang0719/Oink-H/actions/runs/52664225971/artifacts/18205293226) · [App and WiX sources](https://github.com/harryhuang0719/Oink-H/actions/runs/52664225971/artifacts/18205203282) · [Build summary](https://github.com/harryhuang0719/Oink-H/actions/runs/52664225971) · [Source `4f2f267`](https://github.com/harryhuang0719/Oink-H/tree/4f2f26747ee7b0e0e9c3d1022f88553d7d7d95a9)
+**Windows build 907001.** Choose a successful [Oink-H Windows x64 run](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml) for `0.9.7-inhouse.1`. Download the installer and the matching `sources` artifact from the same run.
 
-These GitHub Actions artifacts are scheduled to expire on 2027-03-30. If unavailable, use a successful [Oink-H Windows x64 run](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml) with its own matching checksums and `sources` artifact. Do not substitute an upstream release.
-
-`Oink-0.9.6-inhouse.2-windows-x64.msi` is unsigned. Compare the SHA-256 of the **extracted MSI** (not the ZIP) with the build summary, `SHA256SUMS` and `release.json`. Check `source_commit` against the selected run. Setup must identify itself as `Oink-H: modified build of Oink`. Stop if the source or digest differs.
-
-```text
-c8d5dd8e69d2538e7e3c4bd9a4262574beb404e0fde6786e095757bc4b35ba76
-```
+`Oink-0.9.7-inhouse.1-windows-x64.msi` is unsigned. Compare the SHA-256 of the **extracted MSI** (not the ZIP) with the build summary, `SHA256SUMS` and `release.json`. Check `source_commit` against the selected run. Setup must identify itself as `Oink-H: modified build of Oink`. Stop if the source or digest differs.
 
 ## Pair devices
 
@@ -65,10 +60,18 @@ c8d5dd8e69d2538e7e3c4bd9a4262574beb404e0fde6786e095757bc4b35ba76
 
 **Mac → Windows:** Select one or more files or folders in Finder and press `⌘C`. Open the destination in File Explorer and press `Ctrl+V` or right-click **Paste**. Reverse the steps to send files back. You can also drag text, images and files into apps that accept them.
 
-- **Paste** transfers the original files. Data is read on demand: keep both computers online and the source readable until the transfer finishes. Do not move the originals or replace the clipboard mid-transfer. Windows uses the OS Cloud Files interface, not a cloud storage account. Receiving files on Mac requires File Provider.
+- **Paste** transfers the original files. Data is read on demand: keep both computers online and the source readable until the transfer finishes. Keep the originals in place. Replacing a pending offer with a new copy is different from cancelling an active download. Windows uses the OS Cloud Files interface, not a cloud storage account. Receiving files on Mac requires File Provider.
 - **Paste as File** creates a new file from clipboard text or an image. Enable its context menu entry in **Settings → Tools**. You do not need it to paste existing files.
 - **Automatic sharing:** When device sharing, sending and receiving are enabled, copies sync automatically. There is no separate Manual or Private work mode. Upgrading from the old three-mode builds removes the one-shot send shortcut and may resume automatic copying. Optional deduplication avoids repeated transfers; Mac can omit `.DS_Store` from outgoing folders. Files are transferred on demand, not kept in sync as a folder.
 - **Settings → Clipboard** manages received files and the transfer cache. Choose cleanup after 7 days, 30 days or never. Save files you want to keep elsewhere first: if the original is gone, a cleaned-up file may not be recoverable.
+
+### File transfers
+
+On the receiving computer, open **Clipboard history → File transfers**. The list shows the sending device and progress, not file names or paths. Opening the list does not download anything.
+
+- **Waiting for paste** is the current offer. Paste as usual, or choose **Download** if available to receive the entire batch into Oink-H’s received files. This does not paste it into the foreground app.
+- **Queued** means a batch has already been requested. Each receiver runs up to two batches and holds up to eight more in order. Separate file reads by the OS and drag-and-drop operations are not batch jobs.
+- **Cancel** targets only the selected job. Keep the source online. Unknown folder totals are not estimated. **Clear finished** removes completed, failed and cancelled rows, never the files. The most recent 20 finished records are kept in memory.
 
 ### Clipboard history
 
@@ -110,7 +113,7 @@ Either side can adjust a live session. Windows remembers the preference per Mac,
 
 Encrypted WebRTC carries H.264 video directly between the devices. Oink-H does not save a recording or embed audio in this stream. Static content sends fewer frames; supported clients send the cursor separately. Under sustained congestion, bitrate falls before frame rate. As the link recovers, frame rate returns first, without resizing the desktop.
 
-A brief loss of connectivity suspends video and remote input. Oink-H keeps the desktop for **up to 8 seconds**. Recovery requires the same running apps, pairing, display, permissions and a restored direct link. Stopping, pausing, revoking permission or timing out ends the session rather than reopening it later.
+With 0.9.7 on both devices, a brief network loss suspends video and remote input but keeps the original desktop for **up to 30 seconds**. A second drop during recovery does not restart that clock. The viewer distinguishes reconnecting from waiting for a fresh picture. Only the same running apps, pairing, display, permissions and a restored direct link can resume. No keyboard or pointer events are replayed. Stop, pause, revoke access or let the time expire to end the session.
 
 **Switching to Windows is not the same as stopping sharing.** Minimizing pauses new encoding, but the Mac still captures the virtual desktop. To stop, choose **Stop extended display**, close the Windows viewer, pause sharing or quit Oink-H. The virtual display uses private macOS interfaces; system updates can affect compatibility.
 
@@ -162,6 +165,8 @@ Desktop switching, window movement and the three tiling actions take no global s
 
 ## Performance and troubleshooting
 
+In **Settings**, the latency chart keeps up to five minutes of measurements from the same group through a brief disconnect. Missing readings are gaps, not zero latency. Changing group membership clears the previous window. If a direct connection stops answering, Oink-H checks once more within the two-second timeout. A two-computer group does not wait for a nonexistent third device to relay the connection. Groups with three or more members keep relay support. Active keyboard, pointer and audio traffic take priority over background file transfers.
+
 ### Windows is visible but offline after a Mac restart
 
 1. **Keep the existing pairing.** Check that both apps are running, sharing is not paused and the computers can reach each other on the LAN. Seeing the PC or making a TCP connection does not prove that the Mac backend can send UDP.
@@ -196,6 +201,7 @@ Use matching builds when possible. Older peers may hide controls or measurements
 | 0.9.2 / 0.9.3 | 0.9.2 adds timing details and reconnect confirmation. 0.9.3 adds Mac capture metrics. At a 60 fps target, the virtual panel tries 180, 120 then 60 Hz; video remains capped at 60 fps |
 | 0.9.4 / 0.9.5 | 0.9.4 adds Windows receive details, viewer pinning and the higher-rate 2560×1600 option. 0.9.5 adds Mac tiling and work scenes |
 | 0.9.6 | Install on each device where you want local history. Mac login recovery, app matching and smart arrangement do not require an update to a working 0.9.5 viewer |
+| 0.9.7 | Install on the receiver for its file queue. Update both ends for the full 30-second desktop recovery window; an older peer may still time out at 8 seconds |
 
 Report problems in [this fork’s Issues](https://github.com/harryhuang0719/Oink-H/issues) with both versions, OS versions, connection type, resolution and steps to reproduce. **Settings → Diagnostics → Save diagnostics** exports local records. Check for sensitive information before posting. Crash and performance reporting is off by default; see [Privacy](PRIVACY.md).
 

@@ -966,6 +966,12 @@ impl AgentApi for RemoteApi {
     ) -> ApiResult<crate::clip::history::HistoryState> {
         self.call(Request::ClipboardHistory { action })
     }
+    fn clipboard_transfers(
+        &self,
+        action: crate::clip::transfers::TransferAction,
+    ) -> ApiResult<crate::clip::transfers::TransferQueue> {
+        self.call(Request::ClipboardTransfers { action })
+    }
     fn clipboard_transfer(&self) -> ApiResult<Option<FileTransferStatus>> {
         self.call(Request::ClipboardTransfer)
     }

@@ -162,8 +162,15 @@ impl Publication {
         if !state.native.iter().any(|existing| existing.ptr_eq(&native)) {
             state.native.push(native);
         }
+        drop(state);
         self.changed.notify_waiters();
         Ok(())
+    }
+    /// A listing must never wait for a native catalog commit or pin an owner.
+    pub(crate) fn has_native(&self) -> bool {
+        self.state
+            .try_lock()
+            .is_ok_and(|state| !state.cancelled && state.native.iter().any(|owner| owner.strong_count() > 0))
     }
     pub fn native(&self) -> io::Result<Arc<dyn NativeFiles>> {
         self.state
@@ -193,9 +200,13 @@ impl Publication {
     pub fn cancel(&self) {
         let mut state = self.state.lock().unwrap();
         state.cancelled = true;
-        if let Some(linked) = &state.linked
-            && linked.descriptor().provisional
-        {
+        let provisional = state
+            .linked
+            .as_ref()
+            .filter(|link| link.descriptor().provisional)
+            .cloned();
+        drop(state);
+        if let Some(linked) = provisional {
             linked.cancel();
         }
         self.changed.notify_waiters();
@@ -204,7 +215,8 @@ impl Publication {
     /// A failed five-second cache read owns no persistent linked received item.
     /// Unlike ordinary clipboard replacement, stop its live network readers.
     pub fn cancel_receiving(&self) {
-        if let Some(linked) = self.state.lock().unwrap().linked.as_ref() {
+        let linked = self.state.lock().unwrap().linked.clone();
+        if let Some(linked) = linked {
             linked.cancel();
         }
         self.cancel();

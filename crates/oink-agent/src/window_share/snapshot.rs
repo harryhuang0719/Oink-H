@@ -129,6 +129,18 @@ impl Snapshot {
     pub(super) fn revoked(&self) -> bool {
         self.revoked
     }
+    pub(super) fn viewer_can_post(&self, peer: DeviceId, input: &WindowInput) -> bool {
+        !self.input_blocked(&input.session_id)
+            && self.latest.as_ref().is_some_and(|s| {
+                s.direction == WindowDirection::Viewer
+                    && s.state == WindowState::Ready
+                    && s.peer == peer
+                    && s.geometry.revision == input.geometry_revision
+                    && s.geometry.rtp_timestamp.is_some()
+                    && s.workspace.as_ref().is_none_or(|w| w.visible)
+            })
+    }
+
     pub(super) fn viewer_at(&self, id: &str, epoch: u32) -> bool {
         epoch > 0
             && self
