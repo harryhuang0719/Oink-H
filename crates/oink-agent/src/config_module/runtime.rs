@@ -164,6 +164,9 @@ struct Dial {
     after: Option<Instant>,
     failures: usize,
     active: bool,
+    // A permission change can shorten network backoff, never identity or admission backoff.
+    #[cfg(any(target_os = "macos", test))]
+    unreachable: bool,
     last_relayed: bool,
     started: bool,
     // A manual address makes the next attempt a request, not a background retry.
@@ -192,6 +195,10 @@ impl Dial {
         }
         self.active = false;
         self.started = true;
+        #[cfg(any(target_os = "macos", test))]
+        {
+            self.unreachable = reason == DialFailure::Unreachable;
+        }
         self.failures = self.failures.saturating_add(1);
         // Only a different authenticated identity needs the slow retry. Refusal,
         // stopped networking and pre-Ready loss can all recover with the same peer.
@@ -216,6 +223,10 @@ impl Dial {
     }
     fn reset(&mut self, now: Instant) {
         self.failures = 0;
+        #[cfg(any(target_os = "macos", test))]
+        {
+            self.unreachable = false;
+        }
         self.after = Some(now);
         self.active = false;
         // The larger-ID delay only applies to the initial round, never to an
@@ -320,6 +331,54 @@ pub(super) struct Owner {
     router_compilation: Option<crate::diagnostics::layout::RouterCompilation>,
     diagnostic_emitted: Option<crate::diagnostics::layout::Inputs>,
 }
+#[cfg(target_os = "macos")]
+impl ConfigModule {
+    pub(crate) fn check_local_access(&self, user_requested: bool) {
+        self.send(move |owner| {
+            if owner.sleeping {
+                return;
+            }
+            // Use only retained, paired addresses. An untrusted discovery
+            // announcement cannot choose the endpoint of a privacy check.
+            let hosts = owner
+                .state
+                .roster()
+                .members()
+                .filter(|m| m.device != owner.identity.id() && !owner.incompatible.contains(&m.device))
+                .filter(|m| {
+                    !owner
+                        .sessions
+                        .values()
+                        .any(|s| s.peer_boot.device_id == m.device && s.ready)
+                })
+                .flat_map(|m| {
+                    owner
+                        .address_book
+                        .candidates(m.device)
+                        .into_iter()
+                        .take(oink_network::link::MAX_DIALS)
+                })
+                .filter_map(|address| match address {
+                    SocketAddr::V4(a) if !a.ip().is_loopback() && !a.ip().is_multicast() => Some(u32::from(*a.ip())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            crate::local_access::probe(&hosts);
+            if user_requested {
+                owner.resume_unreachable(Instant::now());
+            }
+        });
+    }
+
+    pub(crate) fn local_access_restored(&self) {
+        self.send(|owner| owner.resume_unreachable(Instant::now()));
+    }
+
+    pub(crate) fn cancel_local_check(&self) {
+        self.send(|_| crate::local_access::probe(&[]));
+    }
+}
+
 impl ConfigModule {
     /// Serialize with previously queued observations. After a temporary
     /// mode, the last transition may change only the native dimensions.
@@ -1922,6 +1981,10 @@ impl Owner {
         self.links.set_ready(id);
         let dial = self.dials.entry(peer.device_id).or_default();
         dial.failures = 0;
+        #[cfg(any(target_os = "macos", test))]
+        {
+            dial.unreachable = false;
+        }
         dial.ready_link = Some(id);
         self.presence
             .observe(self.state.roster().anchor().group, peer.device_id, now_ms())
@@ -1967,6 +2030,29 @@ impl Owner {
         }
         periodic
     }
+    #[cfg(any(target_os = "macos", test))]
+    fn resume_unreachable(&mut self, now: Instant) {
+        if self.sleeping {
+            return;
+        }
+        for (peer, dial) in &mut self.dials {
+            if (dial.active || dial.unreachable)
+                && self.state.roster().contains(*peer)
+                && !self
+                    .sessions
+                    .values()
+                    .any(|session| session.peer_boot.device_id == *peer)
+            {
+                // The ordinary owner deadline wakes immediately. In-flight
+                // dials consume the signal only if the pending result is a timeout.
+                dial.refresh(now);
+            }
+        }
+        if let Some(discovery) = &self.discovery {
+            discovery.refresh();
+        }
+    }
+
     fn refresh_network(&mut self, now: Instant, wake: bool) {
         let follow_up = now < self.network_checked + NETWORK_INTERVAL;
         self.network_checked = now;

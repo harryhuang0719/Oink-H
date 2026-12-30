@@ -30,6 +30,18 @@ impl View {
     }
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
+pub(crate) fn allows_request(label: &str, request: &oink_agent::api::Request) -> bool {
+    use oink_agent::api::Request;
+    match View::from_label(label) {
+        Some(View::Main) => true,
+        Some(View::About | View::Quit) => {
+            !matches!(request, Request::ClipboardHistory { .. } | Request::WindowScenes { .. })
+        }
+        None => false,
+    }
+}
+
 /// Only an explicit local user action requests activation. Backend events do
 /// not prove that the sender owns Windows foreground permission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +75,10 @@ impl OpenTrigger {
 pub struct WindowReadyGate {
     next_generation: u32,
     windows: std::collections::HashMap<String, WindowReadiness>,
+    #[cfg(any(target_os = "macos", windows, test))]
+    history: Option<u64>,
+    #[cfg(any(target_os = "macos", windows, test))]
+    last_history: u64,
     #[cfg(any(windows, test))]
     foreground: std::collections::HashSet<&'static str>,
 }
@@ -125,7 +141,35 @@ impl WindowReadyGate {
         }
     }
 
+    // The backend may replay a launch request at subscription readiness.
+    // A duplicate must not reopen the chooser after the user dismissed it.
+    #[cfg(any(target_os = "macos", windows, test))]
+    pub(crate) fn request_history(&mut self, at_ms: u64, now_ms: u64) -> bool {
+        if !oink_agent::backend::foreground::history_hotkey_is_fresh(at_ms, now_ms)
+            || (at_ms <= self.last_history && self.last_history <= now_ms)
+        {
+            return false;
+        }
+        self.last_history = at_ms;
+        self.history = Some(at_ms);
+        true
+    }
+
+    #[cfg(any(target_os = "macos", windows, test))]
+    pub(crate) fn finish_history(&mut self, label: &str, shown: bool, now_ms: u64) -> Option<u64> {
+        if label != View::Main.label() {
+            return None;
+        }
+        self.history.take().filter(|at_ms| {
+            shown && self.can_show(label) && oink_agent::backend::foreground::history_hotkey_is_fresh(*at_ms, now_ms)
+        })
+    }
+
     pub fn forget(&mut self, label: &str) {
+        #[cfg(any(target_os = "macos", windows, test))]
+        if label == View::Main.label() {
+            self.history = None;
+        }
         #[cfg(any(windows, test))]
         self.foreground.remove(label);
         self.windows.remove(label);
@@ -194,6 +238,33 @@ mod window_ready_tests {
         assert_eq!(gate.take_activation("main"), Activation::Background);
     }
     #[test]
+    fn history_activation_is_main_only_one_shot_and_bound_to_a_successful_fresh_reveal() {
+        let mut gate = WindowReadyGate::default();
+        assert!(gate.request_history(100, 101));
+        let generation = gate.begin_creation("main");
+        assert!(!gate.created("main"));
+        assert_eq!(gate.finish_history("about", true, 102), None);
+        assert!(gate.ready("main", generation));
+        assert_eq!(gate.finish_history("main", true, 103), Some(100));
+        assert_eq!(gate.finish_history("main", true, 104), None);
+        assert!(!gate.request_history(100, 105));
+        assert!(gate.request_history(110, 110));
+        assert_eq!(gate.finish_history("main", false, 110), None);
+        assert_eq!(gate.finish_history("main", true, 111), None);
+        assert!(gate.request_history(120, 120));
+        assert_eq!(gate.finish_history("main", true, 10_120), None);
+        assert!(!gate.request_history(121, 10_121));
+        assert!(gate.request_history(11_000, 11_001));
+        gate.forget("main");
+        let next = gate.begin_creation("main");
+        assert!(!gate.created("main"));
+        assert!(gate.ready("main", next));
+        assert_eq!(gate.finish_history("main", true, 11_002), None);
+        assert!(gate.request_history(11_003, 11_003));
+        assert_eq!(gate.finish_history("main", true, 11_004), Some(11_003));
+    }
+
+    #[test]
     fn destroyed_failed_and_recreated_views_reject_old_acknowledgements() {
         let mut gate = WindowReadyGate::default();
         let old = gate.begin_creation("main");
@@ -231,6 +302,21 @@ mod tests {
             assert_eq!(View::from_label(view.label()), Some(view));
         }
         assert_eq!(View::from_label("untrusted"), None);
+    }
+
+    #[test]
+    fn private_requests_are_not_available_to_auxiliary_webviews() {
+        for json in [
+            serde_json::json!({"method":"clipboard_history","params":{"action":{"kind":"list"}}}),
+            serde_json::json!({"method":"window_scenes","params":{"session_id":"local","action":{"kind":"candidates"}}}),
+        ] {
+            let request = serde_json::from_value(json).unwrap();
+            assert!(allows_request("main", &request));
+            for label in ["about", "quit", "viewer-1", "unknown"] {
+                assert!(!allows_request(label, &request));
+            }
+        }
+        assert!(allows_request("about", &oink_agent::api::Request::Overview));
     }
 
     #[test]

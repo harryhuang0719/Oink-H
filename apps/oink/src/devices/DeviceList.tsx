@@ -281,6 +281,7 @@ function AccessibilityIndicator({ local, onGrant, tabbable }: { local: boolean; 
 export interface DeviceListProps {
     devices: Device[];
     display?: DisplayControls;
+    offlineHelp?: ReactNode;
     selectedId: string | null;
     onSelect: (id: string) => void;
     onToggle?: (id: string, kind: ShareKind, mode: 'single' | 'double') => void;
@@ -374,7 +375,7 @@ function useReorder(online: Device[], enabled: boolean, onReorder: DeviceListPro
     };
     return { shown, list, rowProps, reordering: !!drag };
 }
-export function DeviceList({ devices, display, selectedId, onSelect, onToggle, onSpeaker, onMicrophone, onPause, onGrantAccessibility, onGrantPermission, growIds, hiddenScreens, collapsed, now = Date.now(), onReorder }: DeviceListProps) {
+export function DeviceList({ devices, display, offlineHelp, selectedId, onSelect, onToggle, onSpeaker, onMicrophone, onPause, onGrantAccessibility, onGrantPermission, growIds, hiddenScreens, collapsed, now = Date.now(), onReorder }: DeviceListProps) {
     const exit = devices.find(d => d.group !== 'offline' && d.speaker.mode === 'exit');
     const reorderable = !!onReorder && !collapsed;
     const reorder = useReorder(devices.filter(d => d.group === 'online'), reorderable, onReorder);
@@ -394,6 +395,7 @@ export function DeviceList({ devices, display, selectedId, onSelect, onToggle, o
                   <DeviceItem display={display} onGrantPermission={onGrantPermission ? kind => onGrantPermission(d.id, kind) : undefined} onGrantAccessibility={onGrantAccessibility} d={d} now={now} selected={!collapsed && d.id === selectedId} collapsed={collapsed} exitName={exit?.name ?? null} onSelect={() => onSelect(d.id)} onToggle={onToggle ? (kind, mode) => onToggle(d.id, kind, mode) : undefined} onSpeaker={onSpeaker ? (a) => onSpeaker(d.id, a) : undefined} onPause={onPause ? (p) => onPause(d.id, p) : undefined} onMicrophone={onMicrophone ? a=>onMicrophone(d.id,a) : undefined} grow={collapsed && !!growIds?.has(d.id)} hiddenScreens={hiddenScreens?.get(d.id) ?? 0} reorderable={online && reorderable && list.length > 1}/>
                 </li>))}
             </ul>
+            {g.id === 'offline' && !collapsed && list.some(d => d.offlineReason !== 'protocol_incompatible') && offlineHelp}
           </section>);
         })}
     </div>);

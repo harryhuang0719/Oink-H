@@ -95,6 +95,14 @@ impl FileUrlSource for FileProviderSource {
             registration.cancel();
             return Err(ClipboardError::Unsupported);
         }
+        if let Some(history) = spec
+            .file_contents
+            .as_ref()
+            .and_then(|files| files.namespace())
+            .and_then(|namespace| namespace.history_files())
+        {
+            registration.remember_urls(history, request.shared.exposed.clone());
+        }
         Ok(FileUrlPublication {
             urls: spec
                 .inventory
@@ -112,7 +120,7 @@ struct Shared {
     ready: Condvar,
     cancelled: AtomicBool,
     demanded: AtomicBool,
-    exposed: AtomicBool,
+    exposed: Arc<AtomicBool>,
     read_failed: AtomicBool,
     current: content::ReaderGuard,
 }
@@ -147,7 +155,7 @@ impl FileUrls {
             ready: Condvar::new(),
             cancelled: AtomicBool::new(false),
             demanded: AtomicBool::new(false),
-            exposed: AtomicBool::new(false),
+            exposed: Arc::new(AtomicBool::new(false)),
             read_failed: AtomicBool::new(false),
             current,
         });

@@ -48,7 +48,7 @@ jobs:
             windows::files:: windows::cloud::tests::hdrop_only_object \
             lazy_real_directory_publication_does_not_enumerate_children \
             placeholders_are_lazy_hydration_uses_whole_verified_stream_and_consumed_cleanup \
-            empty_placeholders_verify_eof_before_publication
+            empty_placeholders_verify_eof_before_publication history
       - name: Check input pacing, menu actions, jitter and wake recovery
         shell: bash
         run: |
@@ -59,7 +59,9 @@ jobs:
             inbound_replacement_does_not_replace_outbound_and_late_close_is_ignored \
             source_press_discard_cannot_advance_virtual_motion_even_if_readback_times_out \
             native_controls:: connection_quality:: wake_ member_candidates_merge \
-            tile_shortcuts_upgrade window_actions_only_claim window_scene_ipc
+            tile_shortcuts_upgrade window_actions_only_claim window_scene_ipc \
+            local_network_grant local_network_recheck clipboard_history clip::history:: \
+            config::tests::fresh_defaults_have_one_owner_source_and_native_preferences
           cargo test --locked -p oink-input --lib -- jitter:: cursor_reconciliation::
           cargo test --locked -p oink-network --test link_transport simultaneous_dials_and_all_direct_modes_have_complementary_roles
       - name: Check display negotiation, WebRTC receiver, native viewer and input withdrawal
@@ -75,7 +77,7 @@ jobs:
             queued_viewer_positions_reach_native_edges_in_order_with_only_their_own_timing_marks \
             streams::lifecycle_tests::window_share
           cargo test --locked -p oink-video -p oink-present --lib
-          cargo test --locked -p oink-ui --lib -- viewer native_controls --test-threads=1
+          cargo test --locked -p oink-ui --lib -- viewer native_controls shell_policy:: --test-threads=1
       - name: Copy a file and a folder via Shell from a private Cloud Files root
         shell: pwsh
         env:

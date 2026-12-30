@@ -4,6 +4,14 @@ Sharing follows the individual controls on each device. When clipboard sharing a
 
 Closing the window leaves the host running. Pausing sharing does not unpair devices or delete previously received files or caches. Audio and microphone routing still depend on the chosen devices and operating-system permissions.
 
+## Clipboard history and reconnect checks
+
+Starting in 0.9.6, the local backend keeps up to 20 recent ordinary shared clipboard items in memory, with a combined 32 MiB limit for retained text and image data. The history is local to each device, not a remotely browsable or synchronized database. Sensitive, transient, automatically generated and excluded clipboard formats are not retained. **Unmarked text can still contain sensitive information.** Opening history displays bounded previews, source device names and times on that computer. The shortcut is opt-in. No previews or search queries are sent to other devices or reporting services.
+
+Restoring an item copies it to the local clipboard without simulating a paste. Local-origin items can be shared again under your usual settings. Received items are not re-announced. File selections reference the existing originals or received copies and require renewed identity checks, not a second download or a new access grant. Clearing history does not erase the OS clipboard, received files, or the ordinary transfer cache. History clears on pause, disabling sharing, a membership change or backend exit.
+
+On macOS 15 and later, after unlock the backend may check local access for an offline paired computer using an on-link address already retained for that member. The check connects a UDP socket without sending a payload. macOS owns the consent prompt; the app does not edit the privacy database or change firewall rules.
+
 ## Extended displays
 
 Screen Recording access on macOS is optional. The display feature captures the new virtual desktop, not a physical monitor, and does not capture audio. Anything shown on that desktop can be seen on the receiving PC. The paired connection carries session setup; encrypted WebRTC video travels directly between devices. Oink-H does not save a recording or upload the stream. The viewer sends keyboard and pointer input back to the Mac. Audio routing and clipboard sharing have separate controls.
@@ -23,6 +31,8 @@ With 0.9.4 on both ends, the native Windows viewer can report monitor refresh, a
 Only the person at the Mac can move a foreground window with the local button, menu or shortcut. For Mac-initiated sessions, Oink-H keeps a small local history of window numbers, process identities and positions, not titles or documents. A later local start to the same paired device may move eligible open windows back onto the shared display automatically. To prevent this, move those windows back to the Mac before stopping. A Windows-initiated request does not read or replace that history.
 
 In 0.9.5, **Work scenes** are separate from automatic window return. Only an explicit local save or update records a scene name, window numbers, process IDs and launch times, display identifiers and window geometry on this Mac. No titles, paths, screenshots or document contents are saved. Scenes are scoped to the original pairing, never sent to the viewer and never applied automatically. You can delete them from the scene menu. Undo keeps the last switch in memory for the current session. Moving a window onto a live extension makes it visible on the paired PC.
+
+Starting in 0.9.6, saving or updating a scene can also store the local bundle identifier of an eligible single-window application. Only **Match by app** uses that identifier, after confirmation. It may put a different document from a restarted application on the shared display. Automatic return and ordinary scene selection never guess a replacement. The local arrangement picker exposes app names, ordinals and short-lived selection tokens to the Mac interface, not document titles or paths. The tokens are scoped to that display session, used once and expire after two minutes.
 
 ## Original Oink reporting and services notice
 

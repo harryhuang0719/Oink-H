@@ -21,6 +21,22 @@ pub fn user_event(event: &crate::api::ApiEvent) -> bool {
     matches!(event, crate::api::ApiEvent::EmergencyStop(stop) if stop.local)
 }
 
+/// A stalled helper, failed launch or delayed subscription must not reveal
+/// private content on the next ordinary open, nor after a clock rollback.
+pub fn history_hotkey_is_fresh(at_ms: u64, now_ms: u64) -> bool {
+    at_ms != 0 && now_ms.checked_sub(at_ms).is_some_and(|age| age < 10_000)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_from_hotkey() -> std::io::Result<()> {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::PostMessageW,
+    };
+    // SAFETY: only scalar values are sent to the discovered foreground owner.
+    with_hotkey_grant(|hwnd| unsafe { PostMessageW(Some(hwnd), OPEN_MESSAGE, WPARAM(0), LPARAM(0)) })
+}
+
 /// A hook callback alone owns no foreground permission. Our installed backend
 /// has a real UIAccess token, for which Windows documents foreground control.
 /// Delegate only for an explicit local open shortcut, never for background IPC.
@@ -28,12 +44,11 @@ pub fn user_event(event: &crate::api::ApiEvent) -> bool {
 /// manifest, injection, or receipt of a hook event. Windows 10/11 documented
 /// mechanism; interactive verification is pending.
 #[cfg(windows)]
-pub(crate) fn open_from_hotkey() -> std::io::Result<()> {
+pub(crate) fn with_hotkey_grant(
+    signal: impl FnMut(windows::Win32::Foundation::HWND) -> windows::core::Result<()>,
+) -> std::io::Result<()> {
     use windows::{
-        Win32::{
-            Foundation::{LPARAM, WPARAM},
-            UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW},
-        },
+        Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId},
         core::HSTRING,
     };
     if !oink_winsvc::backend::uiaccess()? {
@@ -52,10 +67,8 @@ pub(crate) fn open_from_hotkey() -> std::io::Result<()> {
         if pid == 0 {
             return Err(std::io::Error::other("UI foreground owner unavailable"));
         }
-        handoff(
-            || AllowSetForegroundWindow(pid),
-            || PostMessageW(Some(hwnd), OPEN_MESSAGE, WPARAM(0), LPARAM(0)),
-        )?;
+        let mut signal = signal;
+        handoff(|| AllowSetForegroundWindow(pid), || signal(hwnd))?;
     }
     Ok(())
 }

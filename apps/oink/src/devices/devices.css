@@ -48,7 +48,7 @@
 .dev__display [role="status"] { align-self: center; color: var(--ok-text-2); font: 450 12px/1.35 var(--ok-font); }
 .dev__display > button {
   display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 5px 8px;
-  max-width: 100%; border: none; border-radius: calc(7px * var(--ok-rk)); corner-shape: var(--ok-corner);
+  max-width: 100%; border: none; border-radius: calc(7px * var(--ok-rk)); corner-shape: var(--ok-corner); --ok-shape: var(--ok-corner);
   color: var(--ok-accent-text); background: var(--ok-accent-soft); cursor: pointer; pointer-events: auto;
   font: 550 12px/1.35 var(--ok-font); text-align: start; text-wrap: balance; overflow-wrap: anywhere;
 }

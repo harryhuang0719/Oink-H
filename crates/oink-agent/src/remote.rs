@@ -960,6 +960,12 @@ impl AgentApi for RemoteApi {
     fn clipboard_activity(&self) -> ApiResult<Vec<ClipActivity>> {
         self.call(Request::ClipboardActivity)
     }
+    fn clipboard_history(
+        &self,
+        action: crate::clip::history::HistoryAction,
+    ) -> ApiResult<crate::clip::history::HistoryState> {
+        self.call(Request::ClipboardHistory { action })
+    }
     fn clipboard_transfer(&self) -> ApiResult<Option<FileTransferStatus>> {
         self.call(Request::ClipboardTransfer)
     }

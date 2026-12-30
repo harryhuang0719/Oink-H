@@ -1688,6 +1688,77 @@ async fn wake_rechecks_delayed_interfaces_only_while_recovering() {
     stop(&nodes).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_network_grant_advances_only_paired_unreachable_dials() {
+    let nodes = start(same_group(2).into_iter().take(1).collect()).await;
+    let peer = identities(2)[1].id();
+    nodes[0]
+        .group
+        .call(move |owner| {
+            let stranger = DeviceId([99; 32]);
+            let now = Instant::now();
+            let mut pending = Dial::default();
+            pending.failed(DialFailure::Unreachable, now);
+            owner.dials.insert(stranger, pending);
+            let retry = now + Duration::from_millis(1);
+            for cause in [
+                DialFailure::Refused,
+                DialFailure::IdentityChanged,
+                DialFailure::Unreachable,
+            ] {
+                let dial = owner.dials.entry(peer).or_default();
+                dial.failed(cause, now);
+                let original = dial.after;
+                owner.resume_unreachable(retry);
+                if cause == DialFailure::Unreachable {
+                    assert_eq!(owner.dials[&peer].after, Some(retry));
+                } else {
+                    assert_eq!(owner.dials[&peer].after, original);
+                }
+            }
+            assert!(owner.dials[&stranger].after.unwrap() > retry);
+
+            let dial = owner.dials.get_mut(&peer).unwrap();
+            dial.active = true;
+            dial.after = None;
+            owner.resume_unreachable(retry);
+            let dial = owner.dials.get_mut(&peer).unwrap();
+            assert!(dial.active);
+            dial.failed(DialFailure::Unreachable, retry);
+            assert_eq!(dial.after, Some(retry));
+            dial.failed(DialFailure::Unreachable, retry);
+            assert!(dial.after.unwrap() > retry);
+            owner.sleep();
+            let backoff = owner.dials[&peer].after;
+            owner.resume_unreachable(retry);
+            assert_eq!(owner.dials[&peer].after, backoff);
+            Ok(())
+        })
+        .unwrap();
+    stop(&nodes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_network_recheck_preserves_live_sessions_and_pairing() {
+    let nodes = start(same_group(2)).await;
+    assert!(until(|| ready(&nodes)).await);
+    let peer = nodes[1].identity.id();
+    let link = nodes[0].links.links().by_peer(peer).unwrap().link;
+    let group = nodes[0].group.applied().group;
+    nodes[0]
+        .group
+        .call(move |owner| {
+            owner.resume_unreachable(Instant::now());
+            assert_eq!(owner.dials[&peer].ready_link, Some(link));
+            assert!(owner.sessions[&link].ready);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(nodes[0].group.applied().group, group);
+    assert!(ready(&nodes));
+    stop(&nodes).await;
+}
+
 #[test]
 fn wake_during_an_active_dial_retries_a_stale_timeout_once_but_not_a_rejection() {
     let now = Instant::now();

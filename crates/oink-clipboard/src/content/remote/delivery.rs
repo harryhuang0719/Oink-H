@@ -172,6 +172,9 @@ impl Remote {
         }
         self.record_delivery(crate::timing::Outcome::Failed(failure));
         self.0.cancelled.store(true, Ordering::Release);
+        if let Some(history) = self.0.history_files.get() {
+            history.revoke();
+        }
         self.0.changed.notify_waiters();
         if let Some(files) = &self.0.files {
             files.cancel();

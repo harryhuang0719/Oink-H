@@ -21,6 +21,7 @@ pub(crate) fn show(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()>
             application.activate();
             window.set_focus()?;
         }
+        crate::shell::finish_history(app, window.label(), true);
         return Ok(());
     }
     let Some(ticket) = app
@@ -79,6 +80,7 @@ pub(crate) fn show(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()>
             let mtm = MainThreadMarker::new().expect("WebKit snapshot completion on AppKit thread");
             if !error.is_null() || image.is_null() {
                 tracing::error!(view = owner.label(), ticket, "WebKit window drawing barrier failed");
+                crate::shell::finish_history(&handle, owner.label(), false);
                 let webview: &tauri::Webview = owner.as_ref();
                 let _ = webview.hide();
                 crate::live_views::refresh(&handle);
@@ -90,12 +92,14 @@ pub(crate) fn show(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()>
             if NSApplication::sharedApplication(mtm).isHidden()
                 || (!restoring_minimized && owner.is_minimized().unwrap_or(true))
             {
+                crate::shell::finish_history(&handle, owner.label(), false);
                 let webview: &tauri::Webview = owner.as_ref();
                 let _ = webview.hide();
                 crate::live_views::refresh(&handle);
                 return;
             }
             if let Err(error) = reveal(&handle, &owner) {
+                crate::shell::finish_history(&handle, owner.label(), false);
                 tracing::error!(view = owner.label(), %error, "could not reveal drawn product window");
             }
         });
@@ -125,6 +129,7 @@ fn reveal(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()> {
     window.set_focus()?;
     tracing::info!(view = window.label(), "ready product window shown");
     crate::live_views::refresh(app);
+    crate::shell::finish_history(app, window.label(), true);
     Ok(())
 }
 

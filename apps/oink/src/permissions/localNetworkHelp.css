@@ -1,0 +1,9 @@
+.lan-help {
+  display: grid; min-width: 0; justify-items: start; gap: 6px; margin: 2px 10px 6px;
+  font: 450 12.5px/1.45 var(--ok-font); color: var(--ok-text-2); text-wrap: pretty;
+}
+.lan-help strong { color: var(--ok-text); font-weight: 600; }
+.lan-help [role="status"]:empty { display: none; }
+.lan-help [role="alert"] { color: var(--ok-danger-text); }
+.lan-help .ok-btn { margin-inline-start: -6px; }
+.lan-help strong ~ .ok-btn { margin-inline-start: 0; }

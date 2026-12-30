@@ -434,6 +434,15 @@ impl super::clipboard_files::FileUrlSource for Source {
                 .collect::<io::Result<HashMap<_, _>>>()
         })
         .map_err(|error| crate::ClipboardError::ContentUnavailable(content::reason(&error)))?;
+        // Keep identities only, not the receiver, its cache lock or a grant.
+        // Cache cleanup and policy revocation still win over a later restore.
+        if let Some(history) = self.0.files.history_files()
+            && let State::Ready(paths) = &*self.0.state.lock().unwrap()
+        {
+            let paths: Vec<_> = self.0.roots.iter().map(|root| paths[&root.id].clone()).collect();
+            let first = paths[0].clone();
+            let _ = history.received(paths, Arc::new(move || reader_lease(&first).map(drop)));
+        }
         Ok(super::clipboard_files::FileUrlPublication {
             urls,
             lease: Box::new(self.0.clone()),

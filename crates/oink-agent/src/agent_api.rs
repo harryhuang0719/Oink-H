@@ -770,6 +770,7 @@ pub(crate) fn default_hotkeys() -> Vec<Hotkey> {
         enabled: !matches!(
             a,
             HotkeyAction::OpenWindow
+                | HotkeyAction::OpenClipboardHistory
                 | HotkeyAction::ToggleMicrophoneMute
                 | HotkeyAction::MovePointerNext
                 | HotkeyAction::ToggleDisplayDesktop
@@ -787,6 +788,7 @@ pub(crate) fn default_hotkeys() -> Vec<Hotkey> {
         k(HotkeyAction::ToggleSharing, &["Ctrl", "Alt", "P"]),
         k(HotkeyAction::PauseAll, &["Ctrl", "Alt", "Shift", "P"]),
         k(HotkeyAction::OpenWindow, &["Ctrl", "Alt", "A"]),
+        k(HotkeyAction::OpenClipboardHistory, &["Ctrl", "Alt", "V"]),
         k(HotkeyAction::ToggleGameMode, &["Ctrl", "Alt", "G"]),
         k(HotkeyAction::ToggleMicrophoneMute, &["Ctrl", "Alt", "M"]),
         k(HotkeyAction::ToggleDisplayDesktop, &[]),
@@ -1891,6 +1893,17 @@ impl AgentApi for Node {
         Ok(self.clipboard().map(|c| c.activity()).unwrap_or_default())
     }
 
+    fn clipboard_history(
+        &self,
+        action: crate::clip::history::HistoryAction,
+    ) -> ApiResult<crate::clip::history::HistoryState> {
+        self.clipboard()
+            .ok_or_else(|| ApiError::Unavailable {
+                message: "clipboard_history_unavailable".into(),
+            })?
+            .history(action)
+    }
+
     fn file_provider_status(&self) -> ApiResult<FileProviderStatus> {
         #[cfg(target_os = "macos")]
         {
@@ -2159,6 +2172,11 @@ impl AgentApi for Node {
                         }
                         PermissionKind::LocalNetwork => {
                             mac_permissions::request_local_network();
+                            if !self.fully_paused()
+                                && let Ok(group) = self.link_config()
+                            {
+                                group.check_local_access(true);
+                            }
                             mac_permissions::local_network_state() == PermissionState::Granted
                         }
                         _ => return Unavailable,
@@ -2358,12 +2376,7 @@ mod mac_permissions {
         unsafe { oink_request_local_network() }
     }
     pub(super) fn local_network_state() -> oink_foundation::input::PermissionState {
-        use oink_foundation::input::PermissionState;
-        match oink_network::local_network_access() {
-            oink_network::LocalNetworkAccess::Granted => PermissionState::Granted,
-            oink_network::LocalNetworkAccess::Denied => PermissionState::Denied,
-            oink_network::LocalNetworkAccess::NotDetermined => PermissionState::NotDetermined,
-        }
+        crate::local_access::permission()
     }
 
     // Both the Grant browser and ordinary DNS-SD use the same live observation.

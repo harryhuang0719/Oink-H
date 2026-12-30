@@ -265,7 +265,7 @@ fn windows_link(path: &Path) -> io::Result<bool> {
     Ok(matches!(info.ReparseTag, 0xa0000003 | 0xa000000c))
 }
 
-fn readable(_path: &Path, _fingerprint: &Fingerprint) -> io::Result<()> {
+pub(super) fn readable(_path: &Path, _fingerprint: &Fingerprint) -> io::Result<()> {
     // Readability is a preflight only, not authority: identity and scope are
     // rechecked when the file is opened/read. access does not hydrate bytes.
     #[cfg(target_os = "macos")]

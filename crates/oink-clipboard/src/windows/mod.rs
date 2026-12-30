@@ -134,6 +134,19 @@ impl ClipboardBackend for WinClipboard {
         self.worker.run(move |hwnd| write_on_worker(hwnd, &payload))?
     }
 
+    fn write_history(&self, item: &ClipData, guard: crate::content::ReaderGuard) -> Result<u64, ClipboardError> {
+        let payload = prepare_items(std::slice::from_ref(item));
+        if payload.is_empty() {
+            return Err(ClipboardError::Unsupported);
+        }
+        self.worker
+            .run(move |hwnd| write_guarded_on_worker(hwnd, &payload, guard.as_ref()))?
+    }
+
+    fn decode_history(&self, rep: &crate::model::Representation, bytes: &[u8]) -> std::io::Result<Vec<ClipData>> {
+        crate::content::Translator::standard(&content::WindowsTranslator, rep, bytes)
+    }
+
     fn set_watch_paused(&self, paused: bool) -> Result<(), ClipboardError> {
         self.worker.set_watch_paused(paused)
     }
@@ -544,10 +557,19 @@ fn prepare_items(items: &[ClipData]) -> Vec<(u32, Vec<u8>)> {
 }
 
 fn write_on_worker(hwnd: HWND, payload: &[(u32, Vec<u8>)]) -> Result<u64, ClipboardError> {
-    // 剪贴板马上被清空，OLE 会释放之前的虚拟文件数据对象
-    vfile::forget();
+    write_guarded_on_worker(hwnd, payload, &|| Ok(()))
+}
+
+fn write_guarded_on_worker(
+    hwnd: HWND,
+    payload: &[(u32, Vec<u8>)],
+    guard: &dyn Fn() -> std::io::Result<()>,
+) -> Result<u64, ClipboardError> {
     {
         let _open = OpenGuard::open(hwnd)?;
+        guard().map_err(|_| ClipboardError::Busy)?;
+        // Do not retire the current OLE owner if the recopy was superseded.
+        vfile::forget();
         // SAFETY: 剪贴板已打开；清空后所有者为我们的窗口。
         unsafe { EmptyClipboard() }.map_err(|e| ClipboardError::Platform(format!("EmptyClipboard: {e}")))?;
         for (format, bytes) in payload {

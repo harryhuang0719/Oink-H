@@ -213,7 +213,7 @@ async fn execute_api_call(
     state: State<'_, Backend>,
     request: Request,
 ) -> Result<Reply, ApiError> {
-    if crate::shell_policy::View::from_label(window.label()).is_none() {
+    if !crate::shell_policy::allows_request(window.label(), &request) {
         return Err(ApiError::InvalidState {
             message: "unknown product window".into(),
         });
@@ -821,6 +821,12 @@ fn forward_events(app: &AppHandle) {
     #[cfg(windows)]
     let data_dir = oink_foundation::paths::data_dir();
     api.subscribe(Arc::new(move |ev: &ApiEvent| {
+        // Never broadcast this activation to auxiliary windows. The main
+        // WebView may not exist yet; its reveal gate delivers the intent once.
+        if let ApiEvent::OpenClipboardHistory { at_ms } = ev {
+            crate::shell::open_history(&handle, *at_ms);
+            return;
+        }
         if let ApiEvent::WindowDisplayControl { session_id, command } = ev {
             crate::viewer::control(&handle, session_id, command);
             return;

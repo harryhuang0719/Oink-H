@@ -37,8 +37,19 @@ impl Job {
 fn checked_scene(mut action: WindowSceneAction) -> ApiResult<WindowSceneAction> {
     use WindowSceneAction::*;
     match &action {
-        Update { id } | Rename { id, .. } | Delete { id } | Apply { id } if !valid_session_id(id) => {
+        Update { id } | Rename { id, .. } | Delete { id } | Apply { id } | ApplyByApp { id }
+            if !valid_session_id(id) =>
+        {
             return Err(invalid("window_scene_missing"));
+        }
+        Arrange { layout, tokens }
+            if !layout.accepts(tokens.len())
+                || tokens
+                    .iter()
+                    .enumerate()
+                    .any(|(i, token)| !valid_session_id(token) || tokens[..i].contains(token)) =>
+        {
+            return Err(invalid("window_scene_selection"));
         }
         _ => {}
     }
@@ -218,6 +229,9 @@ impl Owner {
                 WindowSceneAction::Save { .. }
                     | WindowSceneAction::Update { .. }
                     | WindowSceneAction::Apply { .. }
+                    | WindowSceneAction::ApplyByApp { .. }
+                    | WindowSceneAction::Candidates {}
+                    | WindowSceneAction::Arrange { .. }
                     | WindowSceneAction::Undo,
                 _
             )
@@ -254,7 +268,7 @@ impl Owner {
                     let _ = reply.send(tools.snap(rect, tile, active));
                 }
                 Job::Scenes(action, reply) => {
-                    let _ = reply.send(tools.scenes(rect, action, active));
+                    let _ = reply.send(tools.scenes(rect, ticket.generation, action, active));
                 }
             }
         }));
@@ -319,6 +333,7 @@ mod tests {
                 name: "a\u{202e}b".into(),
             },
             Apply { id: "../state".into() },
+            ApplyByApp { id: "../state".into() },
             Delete { id: "A".repeat(32) },
             Rename {
                 id: "7".repeat(31),
@@ -326,6 +341,33 @@ mod tests {
             },
             Update { id: "".into() },
         ] {
+            assert!(matches!(checked_scene(action), Err(ApiError::InvalidArgument { .. })));
+        }
+    }
+
+    #[test]
+    fn arrangement_rejects_invalid_shapes_duplicate_or_malformed_tokens_before_admission() {
+        use WindowSceneLayout::*;
+        let token = |n| format!("{n:032x}");
+        for layout in [Halves, Grid, Primary] {
+            for n in 0..=5 {
+                let accepted = match layout {
+                    Halves => n == 2,
+                    Grid => n == 4,
+                    Primary => (2..=4).contains(&n),
+                };
+                let action = WindowSceneAction::Arrange {
+                    layout,
+                    tokens: (0..n).map(token).collect(),
+                };
+                assert_eq!(checked_scene(action).is_ok(), accepted);
+            }
+        }
+        for other in [token(1), "A".repeat(32), "a".repeat(33), "1".into(), "42:1".into()] {
+            let action = WindowSceneAction::Arrange {
+                layout: Halves,
+                tokens: vec![token(1), other],
+            };
             assert!(matches!(checked_scene(action), Err(ApiError::InvalidArgument { .. })));
         }
     }

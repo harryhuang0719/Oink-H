@@ -18,6 +18,9 @@ impl Remote {
     }
 }
 impl Namespace for Remote {
+    fn history_files(&self) -> Option<namespace::HistoryFiles> {
+        self.0.history_files.get().cloned()
+    }
     fn start_native_delivery(&self) {
         self.start_delivery();
     }

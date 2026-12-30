@@ -68,7 +68,7 @@ fn names_ids_and_updates_are_scoped_and_the_cache_is_not_the_scene_file() {
     let old = store.placements(&id).unwrap().len();
     error(
         store.update(&id, || {
-            capture(&layout(), std::iter::empty(), || true, |_| Ok(())).map(|r| r.0)
+            capture(&layout(), std::iter::empty(), || true, |_| Ok(None)).map(|r| r.0)
         }),
         "window_scene_empty:",
     );
@@ -76,7 +76,7 @@ fn names_ids_and_updates_are_scoped_and_the_cache_is_not_the_scene_file() {
     store.update(&id, || Ok(snapshot(&[home(4)]))).unwrap();
     store.commit(|| true).unwrap();
     let owner = owner(Some(a));
-    let run = |action| owner.scenes(desktop().extension.bounds, action, || true);
+    let run = |action| owner.scenes(desktop().extension.bounds, (1, 1), action, || true);
     let updated = run(Action::List).unwrap();
     assert!(updated.available);
     assert_eq!(updated.scenes[0].id, id);
@@ -93,6 +93,98 @@ fn names_ids_and_updates_are_scoped_and_the_cache_is_not_the_scene_file() {
     assert!(run(Action::Delete { id }).unwrap().scenes.is_empty());
     assert!(run(Action::List).unwrap().scenes.is_empty());
     assert_eq!(Store::open(&b).unwrap().list()[0].id, other_id);
+}
+
+#[test]
+fn legacy_scene_keys_remain_exact_until_an_explicit_update_saves_the_application() {
+    // An actual v1 row, not a round trip through the current serializer.
+    let dir = tempfile::tempdir().unwrap();
+    let memory = pair(dir.path(), 1);
+    let path = dir.path().join("window-scenes-v1.json");
+    let id = "a".repeat(32);
+    let legacy = serde_json::json!([{"scope": memory.scope,"scenes":[{
+        "id":id, "name":"Desk", "windows":[{
+            "key":{"number":1,"pid":42,"launched":12345}, "on":"extension",
+            "visible":{"x":-1600,"y":-176,"width":1600,"height":976},
+            "frame":{"x":-1600,"y":-176,"width":800,"height":976}
+        }]
+    }]}]);
+    atomic_write(&path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let mut store = Store::open(&memory).unwrap();
+    let entries = store.placements(&id).unwrap();
+    let report = replay(
+        &mut State::default(),
+        &layout(),
+        Plan::ByApp(entries, &|_| panic!("no identity in v1")),
+        [home(1)].into_iter(),
+        || true,
+        |window, target| {
+            assert_eq!((window, target), (home(1), sent(1).frame));
+            Ok(target)
+        },
+    )
+    .unwrap();
+    assert_eq!((report.applied, report.matched_by_app), (1, Some(0)));
+    assert!(
+        restarted(entries, 0, &[], &|_| panic!("legacy fallback"))
+            .unwrap()
+            .is_none()
+    );
+
+    store
+        .update(&id, || {
+            capture(
+                &layout(),
+                [home(9)].into_iter(),
+                || true,
+                |_| Ok(Some("org.example.Editor".into())),
+            )
+            .map(|r| r.0)
+        })
+        .unwrap();
+    store.commit(|| true).unwrap();
+    let updated = Store::open(&memory).unwrap();
+    let entry = &updated.placements(&id).unwrap()[0];
+    assert_eq!(entry.key, home(9).key);
+    assert_eq!(entry.app.as_deref(), Some("org.example.Editor"));
+    for bad in [
+        "",
+        "editor",
+        "org..editor",
+        "org.editor/path",
+        "org.editor\n",
+        &"a.".repeat(128),
+    ] {
+        let mut corrupt = legacy.clone();
+        corrupt[0]["scenes"][0]["windows"][0]["app"] = bad.into();
+        atomic_write(&path, &serde_json::to_vec(&corrupt).unwrap()).unwrap();
+        error(Store::open(&memory), "window_scene_storage:");
+    }
+}
+
+#[test]
+fn rejected_arrangement_consumes_the_snapshot_without_touching_native_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let windows = owner(Some(pair(dir.path(), 1)));
+    let (selection, options) = Selection::capture(
+        layout(),
+        (1, 1),
+        (1..=2).map(home),
+        || true,
+        |_, _| Ok(Some("Editor".into())),
+    )
+    .unwrap();
+    lock(&windows.state).selection = Some(selection);
+    let action = Action::Arrange {
+        layout: oink_foundation::window_share::WindowSceneLayout::Halves,
+        tokens: options.into_iter().map(|choice| choice.token).collect(),
+    };
+    for generation in [(2, 1), (1, 1)] {
+        error(
+            windows.scenes(desktop().extension.bounds, generation, action.clone(), || true),
+            "window_scene_selection:",
+        );
+    }
 }
 
 #[test]
@@ -142,16 +234,23 @@ fn revoked_leases_viewer_starts_and_stale_writes_cannot_change_the_catalog() {
 
     let rect = desktop().extension.bounds;
     let viewer = owner(Memory::for_session(dir.path(), a.scope.clone(), false));
-    assert!(!viewer.scenes(rect, Action::List, || true).unwrap().available);
-    error(
-        viewer.scenes(rect, Action::Delete { id: id.clone() }, || true),
-        "window_scene_local_only:",
-    );
+    assert!(!viewer.scenes(rect, (1, 1), Action::List, || true).unwrap().available);
+    for action in [
+        Action::Delete { id: id.clone() },
+        Action::ApplyByApp { id: id.clone() },
+        Action::Candidates {},
+        Action::Arrange {
+            layout: oink_foundation::window_share::WindowSceneLayout::Halves,
+            tokens: vec!["0".repeat(32), "1".repeat(32)],
+        },
+    ] {
+        error(viewer.scenes(rect, (1, 1), action, || true), "window_scene_local_only:");
+    }
     let retired = owner(Some(a));
     lock(&retired.state).finished = true;
     assert!(
         retired
-            .scenes(rect, Action::Apply { id }, || panic!("retired lease"))
+            .scenes(rect, (1, 1), Action::Apply { id }, || panic!("retired lease"))
             .is_err()
     );
     assert_eq!(Store::open(retired.memory.as_ref().unwrap()).unwrap().list().len(), 1);
@@ -208,7 +307,7 @@ fn refuses_links_exposed_files_oversize_and_corruption_without_replacing_them() 
         atomic_write(&path, &bytes).unwrap();
         let save = Action::Save { name: "never".into() };
         error(
-            windows.scenes(desktop().extension.bounds, save, || true),
+            windows.scenes(desktop().extension.bounds, (1, 1), save, || true),
             "window_scene_storage:",
         );
         assert_eq!(fs::read(&path).unwrap(), bytes);

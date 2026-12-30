@@ -39,6 +39,85 @@ fn button(r: &mut Router, button: MouseButton, pressed: bool) -> Disposition {
     event(r, InputEvent::Button { button, pressed })
 }
 #[test]
+fn clipboard_history_rejects_peer_and_injected_chords_but_accepts_local_hardware() {
+    let key = KeyCode::keyboard(0x19);
+    let action = "open_clipboard_history";
+    let mut r = router(false);
+    r.set_hotkeys(vec![
+        HotkeyBinding {
+            chord: crate::Chord::parse(&["Ctrl", "Alt", "V"]).unwrap(),
+            action: action.into(),
+        },
+        HotkeyBinding {
+            chord: crate::Chord::parse(&["Mouse4"]).unwrap(),
+            action: action.into(),
+        },
+    ]);
+    let triggered = |r: &mut Router| {
+        r.drain_outputs()
+            .into_iter()
+            .any(|output| matches!(output, Output::Status(StatusEvent::Hotkey { action: name }) if name == action))
+    };
+    let peer = DeviceId([2; 32]);
+    r.test_connect(peer, 0);
+    for code in [KeyCode::LEFT_CTRL, KeyCode::LEFT_ALT, key] {
+        r.target_key(peer, code, true);
+    }
+    for code in [key, KeyCode::LEFT_ALT, KeyCode::LEFT_CTRL] {
+        r.target_key(peer, code, false);
+    }
+    assert!(!triggered(&mut r));
+    for code in [KeyCode::LEFT_CTRL, KeyCode::LEFT_ALT] {
+        event(&mut r, InputEvent::Key { code, pressed: true });
+    }
+    for pressed in [true, false] {
+        r.on_local_event(
+            &CapturedEvent {
+                event: InputEvent::Key { code: key, pressed },
+                physical: false,
+                source: SourceKind::Keyboard,
+                time_us: 1,
+                cursor: None,
+            },
+            1,
+        );
+    }
+    assert!(!triggered(&mut r));
+    assert_eq!(
+        event(
+            &mut r,
+            InputEvent::Key {
+                code: key,
+                pressed: true
+            }
+        ),
+        Disposition::Swallow
+    );
+    assert!(triggered(&mut r));
+    for code in [key, KeyCode::LEFT_ALT, KeyCode::LEFT_CTRL] {
+        event(&mut r, InputEvent::Key { code, pressed: false });
+    }
+    for pressed in [true, false] {
+        r.on_local_event(
+            &CapturedEvent {
+                event: InputEvent::Button {
+                    button: MouseButton::Back,
+                    pressed,
+                },
+                physical: false,
+                source: SourceKind::Mouse,
+                time_us: 1,
+                cursor: None,
+            },
+            1,
+        );
+    }
+    assert!(!triggered(&mut r));
+    assert_eq!(button(&mut r, MouseButton::Back, true), Disposition::Swallow);
+    assert!(triggered(&mut r));
+}
+
+#[test]
 fn mouse_hotkeys_swallow_both_edges_across_modifiers_focus_and_binding_changes() {
     for remote in [false, true] {
         for (name, b) in [

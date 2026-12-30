@@ -220,6 +220,12 @@ struct FilteredFiles {
     policy: SharingPolicy,
 }
 impl Namespace for FilteredFiles {
+    fn history_files(&self) -> Option<content::namespace::HistoryFiles> {
+        self.policy.check().ok()?;
+        self.inner
+            .history_files()
+            .map(|files| files.guarded(self.policy.files_guard()))
+    }
     fn start_native_delivery(&self) {
         if self.policy.check().is_ok() {
             self.inner.start_native_delivery();

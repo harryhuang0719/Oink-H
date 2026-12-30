@@ -478,6 +478,50 @@ pub(super) fn bind(delivery: &Arc<Delivery>) -> io::Result<()> {
     if let Some(namespace) = delivery.contents().namespace() {
         let native: Arc<dyn NativeFiles> = delivery.clone();
         namespace.bind_native(Arc::downgrade(&native))?;
+        if let Some(history) = namespace.history_files() {
+            let owner = Arc::downgrade(delivery);
+            history.bind(move || {
+                let delivery = owner.upgrade().ok_or(io::ErrorKind::NotFound)?;
+                let service = delivery.service.upgrade().ok_or(io::ErrorKind::NotFound)?;
+                let _pin = delivery.lease()?;
+                let roots = {
+                    let journal = service.received.lock().unwrap();
+                    let source = journal.sources.get(&delivery.id).ok_or(io::ErrorKind::NotFound)?;
+                    if journal.retired.contains(&delivery.id)
+                        || !source.failed.is_empty()
+                        || source
+                            .descriptor
+                            .as_ref()
+                            .is_some_and(|descriptor| descriptor.provisional)
+                    {
+                        return Err(io::ErrorKind::NotFound.into());
+                    }
+                    source
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, node)| node.parent.is_none())
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>()
+                };
+                if roots.len() != delivery.roots.len() {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                roots
+                    .into_iter()
+                    .zip(&delivery.roots)
+                    .map(|(index, path)| {
+                        // Cloud Files attribute-only identity, never a hydration.
+                        if !service.native_identity_matches(path, delivery.id, index) {
+                            return Err(io::ErrorKind::NotFound.into());
+                        }
+                        let mut entry = delivery.file(index).entry.clone();
+                        entry.local_path = Some(path.clone());
+                        Ok(entry)
+                    })
+                    .collect()
+            });
+        }
     }
     Ok(())
 }

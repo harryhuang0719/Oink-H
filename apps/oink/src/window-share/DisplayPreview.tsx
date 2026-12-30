@@ -37,10 +37,14 @@ const extension: Screen = { id: 'mac:extra', device: mac.id, name: mac.name, vir
 
 const followSize = { width: 2880, height: 1800, scale: 2 };
 
-// ?fixture=display&active&dock&scenes=sample|long|missing|viewer|busy|slow
+// ?fixture=display&active&dock&scenes=sample|long|missing|viewer|busy|slow|no-windows|denied|expired
 // No IPC or storage. Example scenes only exist when explicitly requested.
 function demoTools(mode: string | null): WindowToolApi & { stop(): void } {
-  let next = 0, undo = 0, sent = false, first = true;
+  let next = 0, snapshot = 0, undo = 0, sent = false, first = true;
+  function fail(message: string): never {
+    throw new ApiFailure({ code: 'unavailable', message,
+      problem: { code: 'local_service_unavailable', unknownCode: null, nativeCode: null, retryAfterMs: null } });
+  }
   const example = (name: string, windows: number, screens: number): WindowScene =>
     ({ id: (++next).toString(16).padStart(32, '0'), name, windows, screens });
   let scenes = mode === 'long' ? [example('QuarterlyResearchConferenceNotes', 32, 4)]
@@ -53,8 +57,7 @@ function demoTools(mode: string | null): WindowToolApi & { stop(): void } {
       if (mode === 'slow') await new Promise(resolve => setTimeout(resolve, 1200));
       if (mode === 'busy' && first) {
         first = false;
-        throw new ApiFailure({ code: 'unavailable', message: 'window_scene_busy',
-          problem: { code: 'local_service_unavailable', unknownCode: null, nativeCode: null, retryAfterMs: null } });
+        fail('window_scene_busy');
       }
       const result: WindowSceneReport = { available: mode !== 'viewer', scenes, can_undo: !!undo, applied: 0, adjusted: 0, skipped: 0 };
       if (!result.available) return result;
@@ -63,9 +66,34 @@ function demoTools(mode: string | null): WindowToolApi & { stop(): void } {
         case 'rename': scenes = scenes.map(s => s.id === action.id ? { ...s, name: action.name } : s); break;
         case 'update': scenes = scenes.map(s => s.id === action.id ? { ...s, windows: 5, screens: 4 } : s); break;
         case 'delete': scenes = scenes.filter(s => s.id !== action.id); break;
-        case 'apply': {
+        case 'candidates': {
+          if (mode === 'denied' && first) { first = false; fail('accessibility_permission_required'); }
+          snapshot++;
+          const apps = mode === 'no-windows' ? [] : mode === 'long'
+            ? Array<string>(15).fill('Quarterly Research Conference Notes')
+            : ['Safari', 'Finder', 'Safari', 'Notes', 'Calendar'];
+          const ordinals = new Map<string, number>();
+          result.candidates = apps.map((app, i) => {
+            const ordinal = (ordinals.get(app) ?? 0) + 1;
+            ordinals.set(app, ordinal);
+            return { token: `preview-${snapshot}-${i}`, app, ordinal };
+          });
+          break;
+        }
+        case 'arrange': {
+          if (mode === 'expired' && first) { first = false; fail('window_scene_selection'); }
+          result.skipped = mode === 'missing' ? action.tokens.length : 0;
+          result.applied = action.tokens.length - result.skipped;
+          if (result.applied) undo = result.applied;
+          break;
+        }
+        case 'apply': case 'apply_by_app': {
           const count = scenes.find(s => s.id === action.id)!.windows;
           result.skipped = mode === 'missing' ? count : count === 7 ? 2 : 0;
+          if (action.kind === 'apply_by_app' && mode !== 'missing' && result.skipped) {
+            result.matched_by_app = 1;
+            result.skipped--;
+          }
           result.applied = count - result.skipped;
           result.adjusted = result.applied && result.skipped ? 1 : 0;
           if (result.applied) undo = result.applied;

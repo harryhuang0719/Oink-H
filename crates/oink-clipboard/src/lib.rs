@@ -273,6 +273,17 @@ pub trait ClipboardBackend: Send + Sync {
     /// 一次性写入多种表示形式，透传原始隐私标记（无显式标记时用旧 `sensitivity`），返回写入后的变化计数
     /// （同步逻辑用它识别「这次变化是自己写的」，防止回环）。
     fn write(&self, items: &[ClipData], sensitivity: Sensitivity) -> Result<u64, ClipboardError>;
+    /// Recopy a previously validated standard item. Native implementations
+    /// check the guard *after* conversion at the clipboard replacement boundary.
+    fn write_history(&self, item: &ClipData, guard: content::ReaderGuard) -> Result<u64, ClipboardError> {
+        guard().map_err(|_| ClipboardError::Busy)?;
+        self.write(std::slice::from_ref(item), Sensitivity::Normal)
+    }
+    /// Native same-platform bytes need the same decoder as local capture.
+    /// Normalized backends and portable wire representations are already UTF-8/PNG.
+    fn decode_history(&self, rep: &model::Representation, bytes: &[u8]) -> std::io::Result<Vec<ClipData>> {
+        content::decode_standard(rep, bytes)
+    }
     /// 注册变化回调（macOS 没有通知，由实现轮询 `changeCount`，间隔 ≤ 250 ms）。
     fn watch(&self, on_change: ChangeHandler) -> Result<(), ClipboardError>;
     /// Suspend platform observation, preserving registrations for explicit resume.

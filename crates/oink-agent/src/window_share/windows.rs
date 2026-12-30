@@ -39,6 +39,7 @@ struct State {
     homes: Vec<(WindowKey, Home)>,
     // Never persisted or shared with another display session.
     undo: Vec<scenes::Undo>,
+    selection: Option<scenes::Selection>,
 }
 
 impl State {

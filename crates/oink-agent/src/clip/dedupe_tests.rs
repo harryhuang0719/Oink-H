@@ -126,7 +126,7 @@ fn known_marker_reads_only_the_marker_and_never_leaves_the_device() {
         (oink_clipboard::dedupe::MARKER_MAC, None, &marker),
     ]);
     let mut result = captured(source.clone());
-    let identity = captured_identity(&mut result, &[clip(2).clip], true).unwrap();
+    let identity = captured_identity(&mut result, &[clip(2).clip], true, None).unwrap();
     assert_eq!(identity.marker, Some(clip(2).clip));
     assert!(identity.fingerprint.is_none(), "a known clip is not compared");
     assert_eq!(*source.reads.lock().unwrap(), [oink_clipboard::dedupe::MARKER_MAC]);
@@ -145,7 +145,7 @@ fn unknown_marker_is_no_marker_and_content_is_fingerprinted() {
         (oink_clipboard::dedupe::MARKER_MAC, None, &marker),
     ]);
     let mut result = captured(source.clone());
-    let identity = captured_identity(&mut result, &[clip(2).clip], true).unwrap();
+    let identity = captured_identity(&mut result, &[clip(2).clip], true, None).unwrap();
     assert_eq!(identity.marker, None);
     let fingerprint = identity.fingerprint.unwrap();
     assert_eq!(
@@ -159,7 +159,7 @@ fn unknown_marker_is_no_marker_and_content_is_fingerprinted() {
 fn deduplication_off_reads_no_content() {
     let source = board(&[(TEXT, Some(StandardFormat::Text), b"not read")]);
     let mut result = captured(source.clone());
-    let identity = captured_identity(&mut result, &[], false).unwrap();
+    let identity = captured_identity(&mut result, &[], false, None).unwrap();
     assert!(identity.fingerprint.is_none());
     assert!(source.reads.lock().unwrap().is_empty());
 }
@@ -171,7 +171,7 @@ fn universal_clipboard_content_is_never_read() {
         (oink_clipboard::dedupe::UNIVERSAL_CLIPBOARD, None, b""),
     ]);
     let mut result = captured(source.clone());
-    let identity = captured_identity(&mut result, &[], true).unwrap();
+    let identity = captured_identity(&mut result, &[], true, Some(0)).unwrap();
     assert!(identity.external);
     let fingerprint = identity.fingerprint.unwrap();
     assert!(fingerprint.entries.iter().all(|entry| entry.digest.is_none()));

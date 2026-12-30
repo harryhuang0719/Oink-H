@@ -615,17 +615,158 @@ it('reports busy and partial results, applies by ID, and offers undo only on con
   await send(sceneToggle);
   expect(screen.getByRole('alert').textContent).toMatch(/请稍后重试/);
   await send('重试');
-  expect(screen.queryByText('撤销上次切换')).toBeNull();
+  expect(screen.queryByText('撤销上次排列')).toBeNull();
   expect(screen.getByText('7 个窗口 · 4 块屏幕')).toBeTruthy();
   await send('应用场景「Office」');
   expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'apply', id: scene.id });
   expect(screen.getByText('已排列 5，其中调整 1，跳过 2。')).toBeTruthy();
-  await send('撤销上次切换');
+  await send('撤销上次排列');
   expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'undo' });
   expect(screen.getByText('没有匹配的窗口。已跳过 5 个。')).toBeTruthy();
-  expect(screen.queryByText('撤销上次切换')).toBeNull();
+  expect(screen.queryByText('撤销上次排列')).toBeNull();
   expect(windowShare.control).not.toHaveBeenCalled();
   expect(windowShare.setAccess).not.toHaveBeenCalled();
+});
+
+it('requires a per-scene confirmation before matching by app, and never changes the regular apply action', async () => {
+  vi.mocked(windowShare.sessions).mockResolvedValue([{ ...session, workspace: capable }]);
+  const scenes = vi.spyOn(windowShare, 'scenes').mockResolvedValueOnce(saved)
+    .mockResolvedValueOnce({ ...saved, applied: 6, adjusted: 1, skipped: 1, matched_by_app: 2, can_undo: true })
+    .mockResolvedValueOnce({ ...saved, applied: 6 }).mockResolvedValueOnce({ ...saved, applied: 5, skipped: 2 });
+  render(<Cards/>);
+  await screen.findByRole('button', { name: sceneToggle });
+  await send(sceneToggle);
+  const manage = '管理场景「Office」';
+  await send(manage);
+  await send('按应用匹配…');
+  expect(screen.getByText(/其他可见窗口移到已配对的 Windows 电脑/)).toBeTruthy();
+  expect(document.activeElement).toBe(button('取消'));
+  fireEvent.keyDown(button('取消'), { key: 'Escape' });
+  expect(document.activeElement).toBe(button(manage));
+  await send(manage);
+  await send('按应用匹配…');
+  expect(scenes).toHaveBeenCalledExactlyOnceWith(session.id, { kind: 'list' });
+  await send('按应用匹配并应用');
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'apply_by_app', id: scene.id });
+  expect(screen.getByText(/已排列 6，其中调整 1，跳过 1。 按应用匹配：2。/)).toBeTruthy();
+  await send('撤销上次排列');
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'undo' });
+  expect(screen.getByText(/已撤销上次排列/)).toBeTruthy();
+  await send('应用场景「Office」');
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'apply', id: scene.id });
+  expect(screen.getByText('已排列 5，其中调整 0，跳过 2。')).toBeTruthy();
+});
+
+const choices = [
+  { app: 'Safari', ordinal: 1, token: 's1' }, { app: 'Finder', ordinal: 1, token: 'f1' },
+  { app: 'Safari', ordinal: 2, token: 's2' }, { app: 'Notes', ordinal: 1, token: 'n1' },
+  { app: 'Calendar', ordinal: 1, token: 'c1' },
+];
+const arrange = '排列到扩展屏';
+
+it('selects in click order, enforces layout counts, submits only opaque tokens and undoes a partial placement', async () => {
+  vi.mocked(windowShare.sessions).mockResolvedValue([{ ...session, workspace: capable }]);
+  const scenes = vi.spyOn(windowShare, 'scenes').mockResolvedValueOnce(saved).mockResolvedValueOnce({ ...saved, candidates: choices })
+    .mockResolvedValueOnce({ ...saved, applied: 3, adjusted: 1, skipped: 1, can_undo: true })
+    .mockResolvedValueOnce({ ...saved, applied: 3 });
+  render(<Cards/>);
+  await screen.findByRole('button', { name: sceneToggle });
+  await send(sceneToggle);
+  expect(scenes).toHaveBeenCalledTimes(1);
+  await send('智能排列');
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'candidates' });
+  await send('左右平分');
+  await send('Safari #2');
+  expect(button(arrange).disabled).toBe(true);
+  await send('Finder #1');
+  expect(button(arrange).disabled).toBe(false);
+  expect(button('Safari #1').disabled).toBe(true);
+  await send('四宫格');
+  await send('Notes #1');
+  expect(button(arrange).disabled).toBe(true);
+  await send('Safari #1');
+  expect(button('Calendar #1').disabled).toBe(true);
+  await send('Finder #1');
+  await send('Finder #1');
+  const order = within(screen.getByRole('list', { name: '排列顺序' })).getAllByRole('listitem');
+  expect(order.map(item => item.textContent)).toEqual(['1. Safari #2', '2. Notes #1', '3. Safari #1', '4. Finder #1']);
+  expect(scenes).toHaveBeenCalledTimes(2);
+  await send(arrange);
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'arrange', layout: 'grid', tokens: ['s2', 'n1', 's1', 'f1'] });
+  expect(screen.getByText('已排列 3，其中调整 1，跳过 1。')).toBeTruthy();
+  expect(screen.queryByRole('group', { name: '可见窗口' })).toBeNull();
+  await send('撤销上次排列');
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'undo' });
+  expect(screen.queryByText('撤销上次排列')).toBeNull();
+  expect(windowShare.control).not.toHaveBeenCalled();
+});
+
+it('discards an expired selection and retries only on demand, including after a permission error and an empty list', async () => {
+  vi.mocked(windowShare.sessions).mockResolvedValue([{ ...session, workspace: capable }]);
+  const failure = (message: string) => new ApiFailure({ code: 'unavailable', message,
+    problem: { code: 'local_service_unavailable', unknownCode: null, nativeCode: null, retryAfterMs: null } });
+  const scenes = vi.spyOn(windowShare, 'scenes').mockResolvedValueOnce(saved).mockResolvedValueOnce({ ...saved, candidates: choices })
+    .mockRejectedValueOnce(failure('window_scene_selection: private native detail'))
+    .mockRejectedValueOnce(failure('accessibility_permission_required: private native detail'))
+    .mockResolvedValueOnce({ ...saved, candidates: [] })
+    .mockResolvedValueOnce({ ...saved, candidates: choices.slice(0, 2).map(c => ({ ...c, token: `new-${c.token}` })) })
+    .mockResolvedValueOnce({ ...saved, skipped: 2 });
+  render(<Cards/>);
+  await screen.findByRole('button', { name: sceneToggle });
+  await send(sceneToggle);
+  await send('智能排列');
+  await send('Safari #2');
+  await send('Finder #1');
+  await send(arrange);
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'arrange', layout: 'primary', tokens: ['s2', 'f1'] });
+  expect(screen.getByRole('alert').textContent).toBe('窗口列表已失效。请刷新后重新选择。');
+  expect(screen.queryByText('Safari')).toBeNull();
+  expect(screen.queryByText(arrange)).toBeNull();
+  await send('刷新');
+  expect(screen.getByRole('alert').textContent).toMatch(/缺少辅助功能权限/);
+  expect(screen.queryByText(/private native detail/)).toBeNull();
+  expect(api.requestPermission).not.toHaveBeenCalled();
+  await send('刷新');
+  expect(screen.getByText(/打开至少两个可移动的普通窗口/)).toBeTruthy();
+  await send('刷新');
+  expect(button(arrange).disabled).toBe(true);
+  expect(button('四宫格').disabled).toBe(true);
+  await send('左右平分');
+  await send('Finder #1');
+  await send('Safari #1');
+  await send(arrange);
+  expect(scenes).toHaveBeenLastCalledWith(session.id, { kind: 'arrange', layout: 'halves', tokens: ['new-f1', 'new-s1'] });
+  expect(screen.getByText('未能排列窗口。已跳过 2 个。')).toBeTruthy();
+  expect(screen.queryByText('撤销上次排列')).toBeNull();
+});
+
+it('drops the picker and late snapshots across a new transport and revocation without leaving the tools busy', async () => {
+  const current = { ...session, workspace: capable };
+  vi.mocked(windowShare.sessions).mockResolvedValue([current]);
+  const scenes = vi.spyOn(windowShare, 'scenes').mockResolvedValueOnce(saved).mockResolvedValueOnce({ ...saved, candidates: choices })
+    .mockResolvedValueOnce({ ...saved, candidates: choices }).mockResolvedValueOnce(saved);
+  render(<Cards/>);
+  await screen.findByRole('button', { name: sceneToggle });
+  await send(sceneToggle);
+  await send('智能排列');
+  await send('Safari #2');
+  // Replace the transport before the outstanding refresh can resolve in the next microtask.
+  fireEvent.click(button('刷新'));
+  expect(button(left).disabled).toBe(true);
+  expect(screen.queryByText('Safari')).toBeNull();
+  fireEvent.click(button('刷新'));
+  expect(scenes).toHaveBeenCalledTimes(3);
+  act(() => agent.receive({ type: 'window_share', data: { session: { ...current, workspace: { ...capable, transport_epoch: 2 } } } }));
+  expect(button(sceneToggle).getAttribute('aria-expanded')).toBe('false');
+  expect(button(left).disabled).toBe(false);
+  await send(sceneToggle);
+  expect(screen.queryByText('Safari')).toBeNull();
+  expect(screen.queryByText('正在处理…')).toBeNull();
+  await send('管理场景「Office」');
+  await send('按应用匹配…');
+  act(() => agent.receive({ type: 'window_share', data: { session: { ...current, workspace: null } } }));
+  expect(screen.queryByText('按应用匹配并应用')).toBeNull();
+  expect(scenes).toHaveBeenCalledTimes(4);
 });
 
 it('preserves failed drafts, checks names by Unicode scalar, and requires explicit replacement and deletion', async () => {
@@ -690,6 +831,16 @@ it('exercises isolated scene and tile fixtures without touching local IPC', asyn
   await send(sceneToggle);
   await send('应用场景「Office」');
   expect(screen.getByText('已排列 5，其中调整 1，跳过 2。')).toBeTruthy();
+  await send('管理场景「Office」');
+  await send('按应用匹配…');
+  await send('按应用匹配并应用');
+  expect(screen.getByText(/按应用匹配：1。/)).toBeTruthy();
+  await send('智能排列');
+  await send('Safari #1');
+  await send('Safari #2');
+  await send(arrange);
+  await send('撤销上次排列');
+  expect(screen.getByText(/已撤销上次排列。 已排列 2/)).toBeTruthy();
   expect(scenes).not.toHaveBeenCalled();
   expect(snap).not.toHaveBeenCalled();
 });

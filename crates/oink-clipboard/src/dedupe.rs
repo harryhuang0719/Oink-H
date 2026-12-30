@@ -272,10 +272,53 @@ pub fn png_digest(png: &[u8]) -> Option<PngDigest> {
 /// Read failures leave the entry without a digest, which is never a subset.
 pub fn fingerprint(provider: &dyn Provider, external: bool) -> Fingerprint {
     let inventory = provider.inventory();
-    let mut fingerprint = from_inventory(&inventory);
-    if external {
-        return fingerprint;
+    capture(provider, &inventory, external, true, false).0.unwrap()
+}
+
+/// Share the capture worker's bounded standard reads between comparison and
+/// history. Do not retain a provider (its slot expires at the next copy), and
+/// never read an external clipboard or file contents to populate history.
+pub fn capture(
+    provider: &dyn Provider,
+    inventory: &Inventory,
+    external: bool,
+    compare: bool,
+    history: bool,
+) -> (Option<Fingerprint>, Option<ClipData>) {
+    if !compare {
+        // With comparison off, do not build a fingerprint or render all
+        // equivalent representations from a multi-item selection.
+        if history && !external {
+            for (class, names, limit) in [
+                (DigestClass::Image, ["public.png", "PNG"], HISTORY_BYTES),
+                (
+                    DigestClass::Text,
+                    ["public.utf8-plain-text", "CF_UNICODETEXT"],
+                    rules::TEXT_DIGEST_BYTES,
+                ),
+            ] {
+                let reps = inventory
+                    .items
+                    .iter()
+                    .filter(|item| item.file.is_none())
+                    .flat_map(|item| &item.representations)
+                    .filter(|rep| self::class(rep) == Some(class));
+                if let Some(rep) = preferred(reps, &names)
+                    && let Some(bytes) = read_limited(provider, rep, limit)
+                    && let Some(item @ (ClipData::Text(_) | ClipData::Png(_))) =
+                        standard(provider, rep, &bytes).into_iter().next()
+                {
+                    return (None, Some(item));
+                }
+            }
+        }
+        return (None, None);
     }
+    let mut fingerprint = from_inventory(inventory);
+    if external {
+        return (Some(fingerprint), None);
+    }
+    let mut sample = None;
     for entry in &mut fingerprint.entries {
         let Some(item) = inventory
             .items
@@ -301,6 +344,9 @@ pub fn fingerprint(provider: &dyn Provider, external: bool) -> Fingerprint {
                     let (digest, size) = rules::text_digest(&text);
                     entry.digest = Some(digest);
                     entry.size = Some(size);
+                    if history && sample.is_none() {
+                        sample = Some(ClipData::Text(text));
+                    }
                 }
             }
             DigestClass::Image => {
@@ -318,12 +364,18 @@ pub fn fingerprint(provider: &dyn Provider, external: bool) -> Fingerprint {
                     entry.digest = digest;
                     entry.dimensions = Some(dimensions);
                 }
+                if history && png.len() <= HISTORY_BYTES && !matches!(sample, Some(ClipData::Png(_))) {
+                    sample = Some(ClipData::Png(png));
+                }
             }
             _ => {}
         }
     }
-    fingerprint
+    (Some(fingerprint), sample)
 }
+
+/// Maximum encoded standard bytes retained across all history entries.
+pub const HISTORY_BYTES: usize = 32 * 1024 * 1024;
 
 #[cfg(all(test, debug_assertions))]
 mod tests {

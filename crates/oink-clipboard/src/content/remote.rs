@@ -9,6 +9,8 @@ use std::sync::{
 use std::time::Duration;
 
 pub(super) mod delivery;
+mod history;
+pub use history::Received;
 mod memory;
 mod network;
 mod tree;
@@ -29,6 +31,8 @@ struct Inner {
     changed: tokio::sync::Notify,
     parallel: Arc<tokio::sync::Semaphore>,
     files: Option<super::linked::Publication>,
+    history_files: std::sync::OnceLock<namespace::HistoryFiles>,
+    history: Mutex<Option<history::Observer>>,
     progress: tokio::sync::watch::Sender<super::TransferProgress>,
     last_progress: Mutex<tokio::time::Instant>,
     delivery_started: AtomicBool,
@@ -193,6 +197,8 @@ impl Remote {
             changed: tokio::sync::Notify::new(),
             parallel: Arc::new(tokio::sync::Semaphore::new(4)),
             files,
+            history_files: Default::default(),
+            history: Mutex::default(),
             progress: tokio::sync::watch::channel(super::TransferProgress::new()).0,
             last_progress: Mutex::new(tokio::time::Instant::now()),
             delivery_started: AtomicBool::new(false),
@@ -275,6 +281,9 @@ impl Remote {
         }
         self.record_delivery(crate::timing::Outcome::Cancelled);
         self.0.cancelled.store(true, Ordering::Release);
+        if let Some(history) = self.0.history_files.get() {
+            history.revoke();
+        }
         self.0.changed.notify_waiters();
         for slot in self.0.slots.lock().unwrap().values() {
             let mut result = slot.result.lock().unwrap();
@@ -371,7 +380,9 @@ impl Remote {
                 }
                 if done.is_none() {
                     *done = Some(result.map(|bytes| {
-                        content.0.representations.lock().unwrap().insert(id, Arc::new(bytes));
+                        let bytes = Arc::new(bytes);
+                        content.0.representations.lock().unwrap().insert(id, bytes.clone());
+                        content.history_ready(id, bytes);
                     }));
                 }
                 ready.ready.notify_all();

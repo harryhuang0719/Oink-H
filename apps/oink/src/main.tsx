@@ -21,6 +21,8 @@ if (new URLSearchParams(location.search).get('view') === 'viewer') {
 } else if (import.meta.env.DEV && !inTauri && new URLSearchParams(location.search).get('fixture') === 'viewer') {
  setLanguage(new URLSearchParams(location.search).get('lang') ?? 'en');
  void import('./window-share/ViewerApp').then(({ ViewerPreview }) => createRoot(document.getElementById('root')!).render(<ViewerPreview/>));
+} else if (import.meta.env.DEV && !inTauri && new URLSearchParams(location.search).get('fixture') === 'sharing') {
+ void import('./SharingPreview').then(({ SharingPreview }) => createRoot(document.getElementById('root')!).render(<StrictMode><SharingPreview/></StrictMode>));
 } else if (import.meta.env.DEV && new URLSearchParams(location.search).get('fixture') === 'display') {
  void import('./window-share/DisplayPreview').then(({ DisplayPreview }) => createRoot(document.getElementById('root')!).render(<StrictMode><DisplayPreview/></StrictMode>));
 } else if(hotkeyPreview) {

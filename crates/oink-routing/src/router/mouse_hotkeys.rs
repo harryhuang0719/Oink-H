@@ -92,6 +92,11 @@ impl Router {
                     .map(|b| b.action.as_str())
             })?
             .to_owned();
+        if action == "open_clipboard_history"
+            && (!event.physical || Mods::held(self.physical_keys.iter().copied()) != held)
+        {
+            return None;
+        }
         if placement(&action) && (!event.physical || self.paused) {
             return None;
         }

@@ -2377,6 +2377,11 @@ impl Router {
                 .matching(code, self.window_local_hotkey_mods())
                 .filter(|action| *action != "pause_all")
                 .filter(|action| {
+                    *action != "open_clipboard_history"
+                        || (self.physical_keys.contains(&code)
+                            && Mods::held(self.physical_keys.iter().copied()) == self.window_local_hotkey_mods())
+                })
+                .filter(|action| {
                     *action != "lock_remote_windows"
                         || code != KeyCode::keyboard(0x0f)
                         || self.window_local_hotkey_mods() != Mods::META

@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, act } from '@testing-library/react';
 import { ShortcutRecorder, spokenKeys } from './Shortcuts';
+import { profileHotkeyConflict } from '../arrange/profileHotkeys';
 import { setLanguage } from '../i18n';
 import { readFileSync } from 'node:fs';
 const appCss = readFileSync('src/app.css', 'utf8');
@@ -10,6 +11,14 @@ vi.mock('../api/client', () => ({call: backend.call, onAgentEvent: async (handle
 vi.mock('oink-ui', () => ({animate: vi.fn(), VisuallyHidden: ({children}: any) => <span>{children}</span>}));
 afterEach(cleanup);
 beforeEach(() => { setLanguage('zh-Hans'); backend.call.mockClear(); });
+it('identifies custom history keys by their translated action in a layout shortcut conflict', () => {
+  const assignment = { action: 'open_clipboard_history' as const, keys: ['Ctrl', 'Shift', 'F8'], enabled: true };
+  setLanguage('en');
+  expect(profileHotkeyConflict('work', 'Shift+Control+F8', [assignment], [], [])).toBe('Open clipboard history');
+  setLanguage('zh-Hans');
+  expect(profileHotkeyConflict('work', 'Shift+Control+F8', [assignment], [], [])).toBe('打开剪贴板历史');
+  expect(profileHotkeyConflict('work', 'Control+Alt+V', [assignment], [], [])).toBeNull();
+});
 describe('mouse shortcut recorder', () => {
   it.each(['Mouse3', 'Mouse4', 'Mouse5'].flatMap(key => [false,true].map(ctrl=>({key,ctrl}))))('records $key with Control=$ctrl from native capture', async ({key,ctrl}) => {
     const change = vi.fn();

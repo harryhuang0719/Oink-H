@@ -1,4 +1,4 @@
-// Only the test-support example uses this one disposable blank window.
+// Only the test-support example creates these disposable blank windows.
 // The parent pins the child's PID before making any AX request.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
@@ -25,7 +25,7 @@ bool oink_shuttle_fixture_focus(pid_t child) {
     return result == kAXErrorSuccess;
 }
 
-int oink_shuttle_fixture_run(void) {
+int oink_shuttle_fixture_run(bool workspace) {
     @autoreleasepool {
         NSApplication *app = NSApplication.sharedApplication;
         if (![app setActivationPolicy:NSApplicationActivationPolicyRegular]) return 1;
@@ -34,17 +34,24 @@ int oink_shuttle_fixture_run(void) {
         NSScreen *primary = NSScreen.screens.firstObject;
         if (!primary) return 1;
         NSRect area = primary.visibleFrame;
-        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(
-            NSMinX(area) + 32, NSMinY(area) + 32, MIN(480, area.size.width - 64), MIN(280, area.size.height - 96))
-            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable |
-                      NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskClosable
-            backing:NSBackingStoreBuffered defer:NO screen:primary];
-        window.title = @"Oink-H · Window transfer test";
-        window.releasedWhenClosed = NO;
-        window.animationBehavior = NSWindowAnimationBehaviorNone;
+        NSMutableArray<NSWindow *> *subjects = [NSMutableArray array];
+        for (int i = 0; i < (workspace ? 4 : 1); i++) {
+            NSRect rect = NSMakeRect(NSMinX(area) + 32 + 22 * i, NSMinY(area) + 32 + 22 * i,
+                                    MIN(480, area.size.width - 128), MIN(280, area.size.height - 160));
+            NSWindow *subject = [[NSWindow alloc] initWithContentRect:rect
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable |
+                          NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskClosable
+                backing:NSBackingStoreBuffered defer:NO screen:primary];
+            subject.title = [NSString stringWithFormat:@"Oink-H · Window transfer test %d", i + 1];
+            subject.releasedWhenClosed = NO;
+            subject.animationBehavior = NSWindowAnimationBehaviorNone;
+            [subjects addObject:subject];
+        }
+        NSWindow *window = subjects.firstObject;
         // A child may be launched by an unfocused terminal. Do not pretend
         // another app's key window is ours if activation was denied.
         dispatch_async(dispatch_get_main_queue(), ^{
+            for (NSWindow *subject in subjects) [subject orderFront:nil];
             [window makeKeyAndOrderFront:nil];
             [app activate];
         });

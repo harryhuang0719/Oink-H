@@ -1,4 +1,5 @@
 import type { Catalog } from '../catalog';
+import { inhouseMessages } from './inhouse';
 
 /**
  * Brazilian Portuguese. Sentences address the reader as você and use sentence
@@ -11,6 +12,7 @@ import type { Catalog } from '../catalog';
  * labels masculine and feminine nouns. Portuguese counts 0 and 1 as singular.
  */
 export const ptBR: Catalog = {
+  ...inhouseMessages,
   // window-share/
   '输入到下一帧呈现（平均）': "Entrada ao próximo quadro (média)",
   '输入来源 / 样本数': "Origem / amostras",

@@ -1,6 +1,8 @@
 //! Browser interoperability probe using an encoded fixture or a live extended display.
 //! `--display-only --move --left --warm --shuttle` also verifies transfer,
 //! tiling, restore and scene placement on the same disposable child window.
+//! Append `--workspace` to use four blank windows in that one test child
+//! and verify ordered halves, grid, primary and restoration on the same display.
 //! Usage: cargo run -p oink-video --features test-support --example rtc_probe -- file.h264
 //! `rtc_probe --display-only` exercises creation and removal without capture,
 //! a network listener, screen permissions or any application window moves.
@@ -33,10 +35,11 @@ fn main() -> std::process::ExitCode {
     }
     if std::env::args().nth(1).as_deref() == Some("--shuttle-child") {
         unsafe extern "C" {
-            fn oink_shuttle_fixture_run() -> i32;
+            fn oink_shuttle_fixture_run(workspace: bool) -> i32;
         }
+        let workspace = std::env::args().nth(2).as_deref() == Some("--workspace");
         // SAFETY: app entry runs on the child process's main thread only.
-        return std::process::ExitCode::from(unsafe { oink_shuttle_fixture_run() } as u8);
+        return std::process::ExitCode::from(unsafe { oink_shuttle_fixture_run(workspace) } as u8);
     }
     let run = || {
         tokio::runtime::Builder::new_multi_thread()
@@ -82,7 +85,7 @@ mod probe {
 
     const MAX_FIXTURE_BYTES: u64 = 32 * 1024 * 1024;
 
-    fn with_fixture(trial: impl FnOnce(&mut Child) -> Result<()>) -> Result<()> {
+    fn with_fixture(workspace: bool, trial: impl FnOnce(&mut Child) -> Result<()>) -> Result<()> {
         unsafe extern "C" {
             fn oink_shuttle_fixture_allowed() -> bool;
             fn oink_shuttle_fixture_focus(child: i32) -> bool;
@@ -94,6 +97,7 @@ mod probe {
         }
         let mut child = Command::new(std::env::current_exe()?)
             .arg("--shuttle-child")
+            .args(workspace.then_some("--workspace"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -123,15 +127,15 @@ mod probe {
     }
 
     pub fn check_focus() -> Result<()> {
-        with_fixture(|child| {
+        with_fixture(false, |child| {
             oink_video::window_tools::focused_fixture(child)?;
             println!("Verified the foreground test window by PID; no display or window moved");
             Ok(())
         })
     }
 
-    fn round_trip(display: u32, bounds: WindowRect) -> Result<()> {
-        with_fixture(|child| {
+    fn round_trip(display: u32, bounds: WindowRect, workspace: bool) -> Result<()> {
+        with_fixture(workspace, |child| {
             let (home, sent, returned) = oink_video::window_tools::shuttle_probe(display, bounds, child)?;
             let on_display = |r: WindowRect| {
                 (bounds.x..bounds.x + bounds.width).contains(&(r.x + r.width / 2.0))
@@ -142,6 +146,12 @@ mod probe {
                 "window transfer did not preserve the exact frame: {home:?} -> {sent:?} -> {returned:?}"
             );
             println!("PID-bound AppKit transfer, left/right/fill, exact restore and scene placement passed: {home:?}");
+            if workspace {
+                oink_video::window_tools::workspace_probe(display, bounds, child)?;
+                println!(
+                    "Four PID-bound windows: halves, grid, primary, ambiguous app exclusion and exact restore passed"
+                );
+            }
             Ok(())
         })
     }
@@ -153,9 +163,10 @@ mod probe {
         let left = moving && args.next_if(|s| s == "--left").is_some();
         let warm = left && args.next_if(|s| s == "--warm").is_some();
         let shuttle = warm && args.next_if(|s| s == "--shuttle").is_some();
+        let workspace = shuttle && args.next_if(|s| s == "--workspace").is_some();
         ensure!(
             args.next().is_none(),
-            "usage: --display-only [--move [--left [--warm [--shuttle]]]]"
+            "usage: --display-only [--move [--left [--warm [--shuttle [--workspace]]]]]"
         );
         let positioning = if moving {
             let backend = oink_display::platform_backend()?;
@@ -323,7 +334,7 @@ mod probe {
             if warm && preset == Fixed1800p {
                 verify_retina(hz)?;
                 if shuttle {
-                    round_trip(id, bounds)?;
+                    round_trip(id, bounds, workspace)?;
                 }
             }
             if warm && matches!(preset, Fixed1600p | Follow) {

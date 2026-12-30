@@ -99,7 +99,8 @@ fn shows_on_start(launch: Launch, login_marker: bool) -> bool {
 
 #[cfg(any(target_os = "macos", all(test, debug_assertions)))]
 fn opens_window(event: &ApiEvent) -> bool {
-    matches!(event, ApiEvent::ShowWindow) || matches!(event, ApiEvent::EmergencyStop(stop) if stop.local)
+    matches!(event, ApiEvent::ShowWindow | ApiEvent::OpenClipboardHistory { .. })
+        || matches!(event, ApiEvent::EmergencyStop(stop) if stop.local)
 }
 
 /// Claim ownership before creating any backend. A duplicate only asks the existing
@@ -136,9 +137,11 @@ impl UiDelivery {
         }
     }
 
-    fn ready(&mut self) -> Option<ApiEvent> {
+    fn ready(&mut self, now_ms: u64) -> Option<ApiEvent> {
         self.ready = true;
-        self.pending.take()
+        self.pending.take().filter(|event| {
+            !matches!(event, ApiEvent::OpenClipboardHistory { at_ms } if !foreground::history_hotkey_is_fresh(*at_ms, now_ms))
+        })
     }
 }
 
@@ -153,7 +156,7 @@ static UI: Mutex<UiDelivery> = Mutex::new(UiDelivery {
 pub(crate) fn ui_ready(node: &Node) {
     #[cfg(target_os = "macos")]
     {
-        let pending = UI.lock().unwrap().ready();
+        let pending = UI.lock().unwrap().ready(crate::layout_sync::now_ms());
         if let Some(event) = pending {
             node.emit(event);
         }
@@ -350,12 +353,26 @@ mod startup_tests {
         let mut ui = UiDelivery::default();
         ui.request(ApiEvent::ShowWindow, false);
         ui.request(ApiEvent::ShowWindow, true);
-        assert!(matches!(ui.ready(), Some(ApiEvent::ShowWindow)));
-        assert!(ui.ready().is_none());
+        assert!(matches!(ui.ready(1), Some(ApiEvent::ShowWindow)));
+        assert!(ui.ready(2).is_none());
         ui.request(ApiEvent::ShowWindow, true);
         assert!(ui.pending.is_none());
         ui.request(ApiEvent::ShowWindow, false);
-        assert!(matches!(ui.ready(), Some(ApiEvent::ShowWindow)));
+        assert!(matches!(ui.ready(3), Some(ApiEvent::ShowWindow)));
+    }
+
+    #[test]
+    fn clipboard_history_cold_launch_replays_only_a_fresh_activation_once() {
+        let mut ui = UiDelivery::default();
+        let request = ApiEvent::OpenClipboardHistory { at_ms: 100 };
+        assert!(opens_window(&request));
+        ui.request(request.clone(), false);
+        assert_eq!(ui.ready(101), Some(request.clone()));
+        assert!(ui.ready(102).is_none());
+        ui.request(request.clone(), false);
+        assert!(ui.ready(10_100).is_none());
+        ui.request(request, false);
+        assert!(ui.ready(99).is_none());
     }
 
     #[test]

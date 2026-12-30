@@ -107,6 +107,13 @@ impl Node {
                 let mut pending_power = None;
                 #[cfg(windows)]
                 let mut windows_access = inner.native_services.then(crate::windows_permissions::Observer::new);
+                #[cfg(target_os = "macos")]
+                let mut local_access = (inner.native_services
+                    && objc2_foundation::NSProcessInfo::processInfo()
+                        .operatingSystemVersion()
+                        .majorVersion
+                        >= 15)
+                    .then(crate::local_access::Monitor::default);
                 drop(inner);
                 let mut last_preferences = None;
                 let mut last_permissions = None;
@@ -319,6 +326,10 @@ impl Node {
                         || last_preferences.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(2))
                     {
                         last_preferences = Some(Instant::now());
+                        #[cfg(target_os = "macos")]
+                        if let Some(access) = &mut local_access {
+                            access.sample(&group, now, console == Some(false) && !node.fully_paused());
+                        }
                         // Track stable clamshell mode on the existing slow cadence.
                         let track_lid =
                             node.inner.native_services && lock(&node.inner.config).settings.sync_lock_others;

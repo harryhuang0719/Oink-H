@@ -940,6 +940,8 @@ pub enum HotkeyAction {
     PauseAll,
     /// 打开 Oink 窗口。
     OpenWindow,
+    /// Open the local clipboard chooser, never paste into an application.
+    OpenClipboardHistory,
     /// 锁定当前焦点机并发送原始相对位移，再按一次恢复普通指针。
     ToggleGameMode,
     /// Toggle forwarding mute on the current group microphone source.
@@ -972,6 +974,7 @@ impl HotkeyAction {
         HotkeyAction::ToggleSharing,
         HotkeyAction::PauseAll,
         HotkeyAction::OpenWindow,
+        HotkeyAction::OpenClipboardHistory,
         HotkeyAction::ToggleGameMode,
         HotkeyAction::ToggleMicrophoneMute,
         HotkeyAction::ToggleDisplayDesktop,
@@ -994,6 +997,7 @@ impl HotkeyAction {
             HotkeyAction::ToggleSharing => "toggle_sharing",
             HotkeyAction::PauseAll => "pause_all",
             HotkeyAction::OpenWindow => "open_window",
+            HotkeyAction::OpenClipboardHistory => "open_clipboard_history",
             HotkeyAction::ToggleGameMode => "toggle_game_mode",
             HotkeyAction::ToggleMicrophoneMute => "toggle_microphone_mute",
             HotkeyAction::ToggleDisplayDesktop => "toggle_display_desktop",
@@ -1863,6 +1867,10 @@ pub enum ApiEvent {
     EmergencyStop(EmergencyStop),
     /// The local open-window shortcut requests that the UI bring its main window forward.
     ShowWindow,
+    /// Ephemeral local activation only. Never carries a clipboard entry.
+    OpenClipboardHistory {
+        at_ms: u64,
+    },
     /// Windows backend asks the tray/UI process to explicitly reopen both processes.
     ReopenOink,
     /// core：某块屏幕的壁纸缩略图变了（本机的或其他设备的）；界面重新调用 `wallpapers`。
@@ -2329,6 +2337,11 @@ pub trait AgentApi: Send + Sync {
     fn set_clipboard_settings(&self, settings: PreferencePatch<ClipboardSettings>) -> ApiResult<()>;
     /// 最近的同步记录（新的在前，最多 50 条）。
     fn clipboard_activity(&self) -> ApiResult<Vec<ClipActivity>>;
+    /// Explicit local request only. Previews never enter the activity stream or diagnostics.
+    fn clipboard_history(
+        &self,
+        action: crate::clip::history::HistoryAction,
+    ) -> ApiResult<crate::clip::history::HistoryState>;
     fn clipboard_transfer(&self) -> ApiResult<Option<FileTransferStatus>>;
     fn fetch_clipboard_files(&self) -> ApiResult<()>;
     fn cancel_clipboard_files(&self) -> ApiResult<()>;
@@ -2757,6 +2770,9 @@ pub enum Request {
         settings: PreferencePatch<ClipboardSettings>,
     },
     ClipboardActivity,
+    ClipboardHistory {
+        action: crate::clip::history::HistoryAction,
+    },
     ClipboardTransfer,
     FetchClipboardFiles,
     CancelClipboardFiles,
@@ -2852,6 +2868,7 @@ pub enum Reply {
     CacheClear(CacheDeviceClear),
     ClipboardSettings(ClipboardSettings),
     ClipboardActivity(Vec<ClipActivity>),
+    ClipboardHistory(crate::clip::history::HistoryState),
     FileTransfer(Option<FileTransferStatus>),
     FileProviderStatus(FileProviderStatus),
     Status(StatusView),
@@ -3110,6 +3127,7 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
         R::ClipboardSettings => api.clipboard_settings().map(Reply::ClipboardSettings),
         R::SetClipboardSettings { settings } => unit(api.set_clipboard_settings(settings)),
         R::ClipboardActivity => api.clipboard_activity().map(Reply::ClipboardActivity),
+        R::ClipboardHistory { action } => api.clipboard_history(action).map(Reply::ClipboardHistory),
         R::ClipboardTransfer => api.clipboard_transfer().map(Reply::FileTransfer),
         R::FetchClipboardFiles => unit(api.fetch_clipboard_files()),
         R::CancelClipboardFiles => unit(api.cancel_clipboard_files()),
@@ -3159,12 +3177,42 @@ pub fn parse_address(input: &str, default_port: u16) -> ApiResult<std::net::Sock
 mod tests {
     use super::*;
     #[test]
+    fn clipboard_history_does_not_accept_caller_supplied_content_or_destinations() {
+        use serde_json::{from_value, json};
+        for action in [
+            json!({"kind":"restore","id":"previous","path":"/tmp/somewhere"}),
+            json!({"kind":"restore","id":"previous","text":"replacement"}),
+            json!({"kind":"restore","peer":"other"}),
+            json!({"kind":"clear","device":"other"}),
+            json!({"kind":"list","include_sensitive":true}),
+        ] {
+            let request = json!({"method":"clipboard_history","params":{"action":action}});
+            assert!(from_value::<Request>(request).is_err());
+        }
+    }
+    #[test]
     fn window_scene_ipc_refuses_caller_selected_windows_or_coordinates() {
         use serde_json::{from_value, json};
         let id = "7".repeat(32);
         for (method, params) in [
             ("window_snap_active", json!({"session_id":id,"tile":"left","pid":1})),
             ("window_snap_active", json!({"session_id":id,"tile":"fullscreen"})),
+            (
+                "window_scenes",
+                json!({"session_id":id,"action":{"kind":"candidates","pid":1}}),
+            ),
+            (
+                "window_scenes",
+                json!({"session_id":id,"action":{"kind":"apply_by_app","id":id,"bundle":"other"}}),
+            ),
+            (
+                "window_scenes",
+                json!({"session_id":id,"action":{"kind":"arrange","layout":"grid","tokens":["a","b","c","d","e"]}}),
+            ),
+            (
+                "window_scenes",
+                json!({"session_id":id,"action":{"kind":"arrange","layout":"halves","windows":[1,2]}}),
+            ),
             (
                 "window_scenes",
                 json!({"session_id":id,"action":{"kind":"apply","id":id,"x":51}}),

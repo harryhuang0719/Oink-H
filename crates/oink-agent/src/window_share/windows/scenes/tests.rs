@@ -2,7 +2,9 @@ use super::super::tests::{desktop, rect, screen};
 use super::*;
 use std::cell::Cell;
 
+mod arrangement;
 mod persistence;
+mod restart;
 
 const PRIMARY: &str = "7330608A-B103-4CCA-B6F9-47E5F9F153BC";
 const SIDE: &str = "E7E6B24E-8340-4C92-9464-7F651B13CEC2";
@@ -31,7 +33,7 @@ fn sent(n: u32) -> Window {
 }
 
 fn snapshot(windows: &[Window]) -> Vec<Placement> {
-    capture(&layout(), windows.iter().copied(), || true, |_| Ok(()))
+    capture(&layout(), windows.iter().copied(), || true, |_| Ok(None))
         .unwrap()
         .0
 }
@@ -51,7 +53,7 @@ fn captures_only_unique_eligible_windows_and_counts_unexamined_tail() {
             if w.key.number == 2 {
                 Err(Error::Unsupported)
             } else {
-                Ok(())
+                Ok(None)
             }
         },
     )
@@ -69,7 +71,7 @@ fn captures_only_unique_eligible_windows_and_counts_unexamined_tail() {
         || current.get(),
         |_| {
             current.set(false);
-            Ok(())
+            Ok(None)
         },
     )
     .unwrap();

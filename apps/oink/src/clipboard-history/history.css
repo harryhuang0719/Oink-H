@@ -1,0 +1,29 @@
+/* Shrink the list inside the actual dialog, not the entire viewport. The
+   title, wrapping description and confirmation actions share its height. */
+.ok-dialog__body:has(> .clip-history) { display: flex; flex-direction: column; }
+.clip-history { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; }
+.clip-history__tools, .clip-history__manage { flex: none; }
+.clip-history__tools { display: flex; gap: 8px; align-items: center; }
+.clip-history__tools .ok-input { flex: 1; min-width: 0; }
+.clip-history__items {
+  box-sizing: border-box; margin: 0; padding: 4px; list-style: none;
+  height: 290px; min-height: 64px; overflow: hidden auto; overscroll-behavior: contain;
+  border: 1px solid var(--ok-line); border-radius: calc(12px * var(--ok-rk));
+  corner-shape: var(--ok-corner); --ok-shape: var(--ok-corner);
+}
+.clip-history__item {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 4px 12px;
+  padding: 8px 10px; cursor: pointer; color: var(--ok-text); font: 500 14px/1.35 var(--ok-font);
+  border-radius: calc(9px * var(--ok-rk)); corner-shape: var(--ok-corner); --ok-shape: var(--ok-corner);
+}
+.clip-history__item + .clip-history__item { margin-top: 2px; }
+@media (hover: hover) { .clip-history__item:hover { background: var(--ok-hover); } }
+.clip-history__item[aria-selected="true"] { background: var(--ok-accent-soft); box-shadow: inset 0 0 0 1px var(--ok-accent); }
+.clip-history__preview, .clip-history__source { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clip-history__preview { grid-column: 1 / -1; }
+.clip-history__source, .clip-history__item time { color: var(--ok-text-2); font: 450 12px/1.35 var(--ok-font); font-variant-numeric: tabular-nums; }
+.clip-history__item time { white-space: nowrap; }
+.clip-history__unavailable { color: var(--ok-danger-text); font-weight: 550; }
+.clip-history__message { display: grid; place-items: center; min-height: 104px; text-align: center; margin: 0; color: var(--ok-text-2); font: 450 13px/1.5 var(--ok-font); }
+.clip-history__message[role="alert"] { color: var(--ok-danger-text); }
+.clip-history__manage { display: flex; gap: 8px; align-items: center; justify-content: space-between; }

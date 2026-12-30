@@ -80,6 +80,7 @@ enum WindowRequest {
         Activation,
         Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     ),
+    History(u64),
     Viewer(String),
 }
 
@@ -95,6 +96,7 @@ fn enqueue(app: &AppHandle, request: WindowRequest) {
         handle.state::<Shell>().creation.drain(|mut request| {
             let (label, reply) = match &mut request {
                 WindowRequest::Normal(view, _, reply) => (view.label().to_owned(), reply.take()),
+                WindowRequest::History(_) => (View::Main.label().to_owned(), None),
                 WindowRequest::Viewer(label) => (label.clone(), None),
             };
             #[cfg(windows)]
@@ -128,6 +130,18 @@ fn execute_request(app: &AppHandle, request: WindowRequest) -> tauri::Result<()>
     let (view, activation) = match request {
         WindowRequest::Viewer(label) => return create_viewer(app, &label),
         WindowRequest::Normal(view, activation, _) => (view, activation),
+        WindowRequest::History(at_ms) => {
+            if !app
+                .state::<Shell>()
+                .window_ready
+                .lock()
+                .unwrap()
+                .request_history(at_ms, oink_agent::layout_sync::now_ms())
+            {
+                return Ok(());
+            }
+            (View::Main, OpenTrigger::Hotkey.activation())
+        }
     };
     #[cfg(windows)]
     {
@@ -138,6 +152,7 @@ fn execute_request(app: &AppHandle, request: WindowRequest) -> tauri::Result<()>
             && !backend.allows_main(false)
             && app.get_webview_window(view.label()).is_none()
         {
+            finish_history(app, view.label(), false);
             return Ok(());
         }
         app.state::<Shell>()
@@ -150,6 +165,7 @@ fn execute_request(app: &AppHandle, request: WindowRequest) -> tauri::Result<()>
     let _ = activation;
     let result = create_normal(app, view);
     if result.is_err() {
+        finish_history(app, view.label(), false);
         #[cfg(windows)]
         app.state::<Shell>()
             .window_ready
@@ -176,6 +192,31 @@ pub fn open_normal(app: &AppHandle, view: View) {
 
 pub fn open_with_activation(app: &AppHandle, view: View, activation: Activation) {
     enqueue(app, WindowRequest::Normal(view, activation, None));
+}
+
+pub(crate) fn open_history(app: &AppHandle, at_ms: u64) {
+    enqueue(app, WindowRequest::History(at_ms));
+}
+
+/// Called on actual presentation, not merely when WebView construction
+/// returns. macOS may still be waiting for WebKit's first painted frame.
+pub(crate) fn finish_history(app: &AppHandle, label: &str, shown: bool) {
+    use tauri::{Emitter, EventTarget};
+    if label != View::Main.label() {
+        return;
+    }
+    let at_ms = app.state::<Shell>().window_ready.lock().unwrap().finish_history(
+        label,
+        shown,
+        oink_agent::layout_sync::now_ms(),
+    );
+    if let Some(at_ms) = at_ms {
+        let _ = app.emit_to(
+            EventTarget::webview_window(label),
+            crate::app::EVENT,
+            oink_agent::api::ApiEvent::OpenClipboardHistory { at_ms },
+        );
+    }
 }
 
 pub(crate) fn open_viewer(app: &AppHandle, label: String) {
@@ -343,6 +384,7 @@ pub fn shell_ready(app: AppHandle, window: tauri::WebviewWindow, generation: u32
             gate.ready(window.label(), generation)
         };
         if ready && let Err(error) = show_normal(app, &window) {
+            finish_history(app, window.label(), false);
             tracing::error!(view = window.label(), %error, "could not reveal ready product window");
         }
     });
@@ -593,6 +635,7 @@ fn show_windows(app: &AppHandle, window: &tauri::WebviewWindow, activation: Acti
         && let Some(backend) = app.try_state::<crate::app::Backend>()
         && !backend.allows_main(visible)
     {
+        finish_history(app, window.label(), false);
         return Ok(());
     }
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -602,6 +645,7 @@ fn show_windows(app: &AppHandle, window: &tauri::WebviewWindow, activation: Acti
     let hwnd = windows::Win32::Foundation::HWND(window.hwnd()?.0);
     // SAFETY: compare the current foreground handle without dereferencing it.
     if visible && !minimized && unsafe { GetForegroundWindow() } == hwnd {
+        finish_history(app, window.label(), true);
         return Ok(());
     }
     crate::app_icon::prepare_window(app, window);
@@ -621,10 +665,12 @@ fn show_windows(app: &AppHandle, window: &tauri::WebviewWindow, activation: Acti
         // activation. Never synthesize input or bypass foreground policy.
         if activation == Activation::User && !SetForegroundWindow(hwnd).as_bool() {
             tracing::warn!(view = window.label(), "Windows declined foreground activation");
+            finish_history(app, window.label(), false);
         }
     }
     tracing::info!(view = window.label(), "ready product window shown");
     crate::live_views::refresh(app);
+    finish_history(app, window.label(), activation == Activation::User);
     Ok(())
 }
 

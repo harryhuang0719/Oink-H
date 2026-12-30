@@ -30,6 +30,8 @@ pub mod instance;
 pub mod ipc;
 pub mod layout_profiles;
 pub mod layout_sync;
+#[cfg(target_os = "macos")]
+mod local_access;
 pub mod logs;
 
 pub mod node;

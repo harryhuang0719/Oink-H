@@ -1,4 +1,5 @@
 import type { Catalog } from '../catalog';
+import { inhouseMessages } from './inhouse';
 
 /**
  * Traditional Chinese (Taiwan usage). Vocabulary follows the Traditional Chinese
@@ -8,6 +9,7 @@ import type { Catalog } from '../catalog';
  * no message needs plural forms. Same order and grouping as the English catalog.
  */
 export const zhHant: Catalog = {
+  ...inhouseMessages,
   // window-share/
   '输入到下一帧呈现（平均）': "輸入至顯示下一影格（平均）",
   '输入来源 / 样本数': "輸入來源 / 樣本數",

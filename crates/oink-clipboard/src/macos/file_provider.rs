@@ -192,6 +192,32 @@ impl Registration {
             .filter_map(|e| e.local_path.clone())
             .collect()
     }
+    pub(super) fn remember_urls(&self, history: crate::content::namespace::HistoryFiles, exposed: Arc<AtomicBool>) {
+        let batch = Arc::downgrade(&self.batch);
+        // The signed manager has already published these exact URLs. History
+        // does not retain the registration or reconnect a retired catalog.
+        let _ = history.received(
+            self.top_level_urls(),
+            Arc::new(move || {
+                // Unexposed placeholder URLs are cancelled at owner loss.
+                // Republishing them would revoke the very paths just written.
+                if !exposed.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let batch = batch.upgrade().ok_or(io::ErrorKind::NotFound)?;
+                let state = batch.state.lock().unwrap();
+                if state.retired
+                    || !state.catalog.failed.is_empty()
+                    || !state.catalog.persistent()
+                    || state.catalog.source.as_ref().is_some_and(|link| link.provisional)
+                {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                Ok(())
+            }),
+        );
+    }
+
     /// Cancel an unused drag or failed pasteboard write. An already open stream keeps its batch alive.
     pub fn cancel(&self) {
         if let Some(admission) = &self.admission {

@@ -394,16 +394,64 @@ pub fn valid_scene_name(name: &str) -> bool {
             .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'))
 }
 
+/// Local extended-display arrangements. The caller chooses the order only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowSceneLayout {
+    Halves,
+    Grid,
+    Primary,
+}
+
+impl WindowSceneLayout {
+    pub fn accepts(self, count: usize) -> bool {
+        match self {
+            Self::Halves => count == 2,
+            Self::Grid => count == 4,
+            Self::Primary => (2..=4).contains(&count),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WindowSceneAction {
     List,
-    Save { name: String },
-    Update { id: String },
-    Rename { id: String, name: String },
-    Apply { id: String },
-    Delete { id: String },
+    Save {
+        name: String,
+    },
+    Update {
+        id: String,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    Apply {
+        id: String,
+    },
+    ApplyByApp {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
+    Candidates {},
+    Arrange {
+        layout: WindowSceneLayout,
+        #[serde(deserialize_with = "crate::content::bounded::vec::<_, _, 4>")]
+        tokens: Vec<String>,
+    },
     Undo,
+}
+
+/// Local, short-lived choices. Never a window title, PID or app identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowSceneCandidate {
+    pub token: String,
+    pub app: String,
+    pub ordinal: u32,
 }
 
 /// Only user-chosen labels and counts are exposed to the local UI. The
@@ -427,6 +475,10 @@ pub struct WindowSceneReport {
     /// Subset of applied windows whose exact requested frame did not fit.
     pub adjusted: u32,
     pub skipped: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<WindowSceneCandidate>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_by_app: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -806,6 +858,36 @@ mod tests {
         ] {
             assert!(!valid_scene_name(name));
         }
+    }
+
+    #[test]
+    fn window_arrangements_do_not_accept_native_targets_or_unbounded_lists() {
+        use serde_json::{from_value, json};
+        let a = "1".repeat(32);
+        let b = "2".repeat(32);
+        for invalid in [
+            json!({"kind":"candidates", "pid":17}),
+            json!({"kind":"apply_by_app", "id":a, "app":"chosen"}),
+            json!({"kind":"arrange", "layout":"halves", "tokens":[a,b], "x":12}),
+            json!({"kind":"arrange", "layout":"primary", "tokens":[a,b,a,b,a]}),
+            json!({"kind":"arrange", "layout":"grid", "tokens":[{"pid":17}]}),
+        ] {
+            assert!(from_value::<WindowSceneAction>(invalid).is_err());
+        }
+        let action = from_value::<WindowSceneAction>(json!({
+            "kind":"arrange", "layout":"halves", "tokens":[b,a]
+        }))
+        .unwrap();
+        assert_eq!(
+            action,
+            WindowSceneAction::Arrange {
+                layout: WindowSceneLayout::Halves,
+                tokens: vec![b, a],
+            }
+        );
+        let old = json!({"available":true,"scenes":[],"can_undo":false,"applied":0,"adjusted":0,"skipped":0});
+        let report = from_value::<WindowSceneReport>(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(report).unwrap(), old);
     }
 
     #[test]

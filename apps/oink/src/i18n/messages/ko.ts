@@ -1,4 +1,5 @@
 import type { Catalog } from '../catalog';
+import { inhouseMessages } from './inhouse';
 
 /**
  * Korean. Statements use 합니다체 and requests use ~하세요, matching the
@@ -8,6 +9,7 @@ import type { Catalog } from '../catalog';
  * inserted word). Korean has a single plural category.
  */
 export const ko: Catalog = {
+  ...inhouseMessages,
   // window-share/
   '输入到下一帧呈现（平均）': "입력부터 다음 프레임까지(평균)",
   '输入来源 / 样本数': "입력 기기 / 표본 수",

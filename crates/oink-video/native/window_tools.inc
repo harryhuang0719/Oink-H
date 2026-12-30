@@ -67,13 +67,15 @@ static BOOL shuttle_own(NSRunningApplication *app) {
         || [bundle hasPrefix:@"io.github.harryhuang0719.oink-h."];
 }
 
-// Only the WindowServer number, process incarnation and geometry ever leave
-// this file. The launch stamp fences PID reuse across application restarts.
+// Routine scans never query application labels or window contents. The
+// launch stamp fences PID reuse across application restarts.
 static BOOL shuttle_record(NSDictionary *record, ShuttleWindow *out) {
     CGRect frame = CGRectZero;
     pid_t pid = [record[(id)kCGWindowOwnerPID] intValue];
     CGWindowID number = [record[(id)kCGWindowNumber] unsignedIntValue];
     if (!number || pid <= 0 || pid == getpid() || [record[(id)kCGWindowLayer] intValue] != 0
+        || [record[(id)kCGWindowSharingState] intValue] == kCGWindowSharingNone
+        || !([record[(id)kCGWindowAlpha] doubleValue] > 0)
         || ![record[(id)kCGWindowIsOnscreen] boolValue] || !record_rect(record, &frame)) return NO;
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     if (!app || app.terminated || app.hidden || app.activationPolicy != NSApplicationActivationPolicyRegular
@@ -111,7 +113,7 @@ size_t oink_shuttle_scan(OinkRect display, bool onDisplay, ShuttleWindow *out, s
 }
 
 static BOOL shuttle_ordinary(AXUIElementRef window);
-static AXUIElementRef shuttle_copy_window(ShuttleKey key, CFAbsoluteTime deadline);
+static AXUIElementRef shuttle_copy_window(ShuttleKey key, CFAbsoluteTime deadline, bool *single);
 
 static int32_t shuttle_focus(int32_t allowedPID, BOOL allowPanel, ShuttleWindow *out) {
     @autoreleasepool {
@@ -133,7 +135,7 @@ static int32_t shuttle_focus(int32_t allowedPID, BOOL allowPanel, ShuttleWindow 
                 if (!recent) recent = out->key.pid;
                 if (allowedPID && recent != allowedPID) return ShuttleUnavailable;
                 if (recent != out->key.pid) continue;
-                AXUIElementRef window = shuttle_copy_window(out->key, deadline);
+                AXUIElementRef window = shuttle_copy_window(out->key, deadline, NULL);
                 if (!window) continue;
                 CGRect frame = CGRectZero;
                 BOOL eligible = shuttle_ordinary(window) && ax_movable_frame(window, &frame)
@@ -198,12 +200,18 @@ static BOOL shuttle_bound(AXUIElementRef window, ShuttleKey key) {
         && getWindow(window, &number) == kAXErrorSuccess && number == key.number;
 }
 
-// No title or geometry fallback if the exact AX/CG binding disappeared.
-static AXUIElementRef shuttle_copy_window(ShuttleKey key, CFAbsoluteTime deadline) {
-    AXUIElementRef app = AXUIElementCreateApplication(key.pid);
+static CFArrayRef shuttle_copy_windows(pid_t pid) {
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
     CFArrayRef windows = AXUIElementSetMessagingTimeout(app, ShuttleTimeout) == kAXErrorSuccess
         ? copy_ax_windows(app) : NULL;
     CFRelease(app);
+    return windows;
+}
+
+// No title or geometry fallback if the exact AX/CG binding disappeared.
+static AXUIElementRef shuttle_copy_window(ShuttleKey key, CFAbsoluteTime deadline, bool *single) {
+    CFArrayRef windows = shuttle_copy_windows(key.pid);
+    if (single) *single = windows && CFArrayGetCount(windows) == 1;
     AXUIElementRef match = NULL;
     for (id candidate in (__bridge NSArray *)windows) {
         if (CFAbsoluteTimeGetCurrent() >= deadline) break;
@@ -254,22 +262,66 @@ static BOOL shuttle_arranged(ShuttleScreen extension, ShuttleScreen from, Shuttl
     return oink_shuttle_resolve(extension, from, to, screens, n, target, area);
 }
 
-static int32_t shuttle_open(ShuttleWindow subject, CFAbsoluteTime deadline, AXUIElementRef *out) {
+static int32_t shuttle_open(ShuttleWindow subject, CFAbsoluteTime deadline, AXUIElementRef *out, bool *single) {
     if ([NSThread isMainThread] || !window_id_function()) return ShuttleUnsupported;
     if (!AXIsProcessTrusted()) return ShuttlePermission;
     CGRect frame = shuttle_rect(subject.frame);
     if (NSEvent.pressedMouseButtons || !shuttle_current(subject.key, &frame)) return ShuttleUnavailable;
-    *out = shuttle_copy_window(subject.key, deadline);
+    *out = shuttle_copy_window(subject.key, deadline, single);
     return *out ? 0 : ShuttleUnavailable;
 }
 
+// Do not choose between instances, even if the other instance is hidden or
+// currently has no visible windows. An identifier is never used to launch.
+static NSRunningApplication *shuttle_instance(NSString *bundle) {
+    if (!bundle.length) return nil;
+    NSArray<NSRunningApplication *> *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:bundle];
+    NSRunningApplication *app = apps.count == 1 ? apps.firstObject : nil;
+    if (!app || app.terminated || app.hidden || app.processIdentifier <= 0 || shuttle_own(app)
+        || app.activationPolicy != NSApplicationActivationPolicyRegular
+        || ![bundle isEqualToString:app.bundleIdentifier]) return nil;
+    return app;
+}
+
+// Explicit restart recovery only. Require a single AX window, independently
+// of any cap, visibility filter or race in the agent's earlier Quartz scan.
+int32_t oink_shuttle_replacement(const uint8_t *bytes, size_t length, ShuttleKey *out) {
+    @autoreleasepool {
+        OinkGetWindow getWindow = window_id_function();
+        if ([NSThread isMainThread] || !getWindow) return ShuttleUnsupported;
+        if (!AXIsProcessTrusted()) return ShuttlePermission;
+        NSString *bundle = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+        NSRunningApplication *app = shuttle_instance(bundle);
+        if (!app) return 0;
+        CFArrayRef windows = shuttle_copy_windows(app.processIdentifier);
+        if (!windows) return 0;
+        CGWindowID number = 0;
+        if (CFArrayGetCount(windows) == 1) {
+            AXUIElementRef window = (AXUIElementRef)CFArrayGetValueAtIndex(windows, 0);
+            if (CFGetTypeID(window) != AXUIElementGetTypeID()
+                || AXUIElementSetMessagingTimeout(window, ShuttleTimeout) != kAXErrorSuccess
+                || getWindow(window, &number) != kAXErrorSuccess) number = 0;
+        }
+        CFRelease(windows);
+        ShuttleWindow live;
+        if (!number || !shuttle_record(window_record(number), &live) || live.key.pid != app.processIdentifier
+            || ![app isEqual:shuttle_instance(bundle)]) return 0;
+        *out = live.key;
+        return 1;
+    }
+}
+
 // Read only. An eligibility result is never a capability to move this window.
-int32_t oink_shuttle_eligible(ShuttleWindow subject, ShuttleScreen from, ShuttleScreen extension) {
+// The picker asks for a display label; a named scene asks for an unambiguous
+// bundle identity. Neither ever reads AX titles, URLs or document attributes.
+int32_t oink_shuttle_eligible(ShuttleWindow subject, ShuttleScreen from, ShuttleScreen extension,
+                             bool label, char *text, size_t capacity) {
     @autoreleasepool {
         if (!oink_vdisplay_window_on(subject.frame, from.bounds)) return ShuttleDisplay;
         CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.3;
         AXUIElementRef window = NULL;
-        int32_t status = shuttle_open(subject, deadline, &window);
+        bool single = false;
+        int32_t status = shuttle_open(subject, deadline, &window, &single);
         if (status) return status;
         CGRect frame = CGRectZero;
         BOOL movable = CFAbsoluteTimeGetCurrent() < deadline && shuttle_ordinary(window)
@@ -279,9 +331,19 @@ int32_t oink_shuttle_eligible(ShuttleWindow subject, ShuttleScreen from, Shuttle
         if (!CGRectEqualToRect(frame, shuttle_rect(subject.frame)) || CFAbsoluteTimeGetCurrent() >= deadline)
             return ShuttleUnavailable;
         if (!shuttle_arranged(extension, from, from, NULL, NULL)) return ShuttleDisplay;
+        NSString *value = nil;
+        if (text && (label || single)) {
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:subject.key.pid];
+            if (label) value = app.localizedName;
+            else if ([app isEqual:shuttle_instance(app.bundleIdentifier)]) value = app.bundleIdentifier;
+        }
+        if (!AXIsProcessTrusted()) return ShuttlePermission;
         if (!shuttle_current(subject.key, &frame) || NSEvent.pressedMouseButtons || CFAbsoluteTimeGetCurrent() >= deadline)
             return ShuttleUnavailable;
-        return 0;
+        NSUInteger length = [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (!length || length >= capacity || ![value getCString:text maxLength:capacity encoding:NSUTF8StringEncoding])
+            return 0;
+        return (int32_t)length;
     }
 }
 
@@ -420,7 +482,7 @@ static int32_t shuttle_move(const ShuttleMove *move, ShuttleScreen extension, bo
             || !oink_vdisplay_window_on(move->target, move->to.bounds)
             || !oink_vdisplay_window_on(move->window.frame, move->from.bounds)) return ShuttleDisplay;
         ShuttleJob job = { move, extension, NULL, active, context, CFAbsoluteTimeGetCurrent() + 0.8, arrange, move->to.visible };
-        int32_t status = shuttle_open(move->window, job.deadline, &job.window);
+        int32_t status = shuttle_open(move->window, job.deadline, &job.window, NULL);
         if (status) return status;
         status = shuttle_apply(&job, actual);
         CFRelease(job.window);

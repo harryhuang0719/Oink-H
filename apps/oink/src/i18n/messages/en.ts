@@ -1,4 +1,5 @@
 import type { Message } from '../catalog';
+import { inhouseMessages } from './inhouse';
 
 /**
  * English. Keys are the Simplified Chinese source copy; this catalog defines
@@ -6,6 +7,7 @@ import type { Message } from '../catalog';
  * uses each message.
  */
 export const en = {
+  ...inhouseMessages,
   // window-share/
   '输入到下一帧呈现（平均）': "Input to next frame (avg.)",
   '输入来源 / 样本数': "Input source / samples",

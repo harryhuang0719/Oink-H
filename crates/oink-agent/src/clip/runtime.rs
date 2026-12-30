@@ -69,6 +69,7 @@ pub(crate) fn start_link_runtime(
         changes: Mutex::default(),
         generation: AtomicU64::new(0),
         activity: Mutex::default(),
+        history: history::Store::new(group.clone(), &backend),
         transfer: Mutex::default(),
         dnd_files: Mutex::default(),
     });
@@ -111,6 +112,7 @@ pub(crate) fn start_link_runtime(
         provider_retry: None,
         fetch_requested: None,
         native_write: None,
+        restoring: None,
         queued_write: None,
         identity: None,
         echo_base: None,
@@ -252,6 +254,11 @@ impl Task {
                             }
                         }
                     },
+                    Some(Input::Restore(request))=>self.restore(request),
+                    Some(Input::Restored { result, remote })=>{
+                        self.restored(result, remote);
+                        probe = true;
+                    },
                     Some(Input::FetchFiles)=>self.fetch(),
                     Some(Input::CancelFiles)=>{self.cancel_native_write();self.fetch_requested=None;self.cancelled=self.current_id();if let Some(mut status)=handle.transfer(){status.phase=FileTransferPhase::Cancelled;self.set_transfer(Some(status));}},
                     #[cfg(target_os = "macos")]
@@ -290,6 +297,7 @@ impl Task {
             // quiet-window deadline to keep a competing write from overwriting
             // the source we are about to announce. Both commands wake this loop.
             let ready = configured == self.shared.generation.load(Ordering::Acquire)
+                && self.restoring.is_none()
                 && (self.capture.is_none() || !self.sending());
             let messages = self.streams.poll_with_delivery(Instant::now(), ready);
             for (peer, message) in messages {
@@ -332,6 +340,7 @@ impl Task {
                 self.capture();
             }
         }
+        self.shared.history.clear();
         self.cancel_native_write();
         if let Some((_, remote)) = self.shared.native_target.lock().unwrap().take() {
             remote.cancel();

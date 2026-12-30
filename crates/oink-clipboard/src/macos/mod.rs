@@ -95,6 +95,22 @@ impl FilePublication {
     }
 }
 
+impl MacClipboard {
+    fn write_guarded(
+        &self,
+        items: &[ClipData],
+        sensitivity: Sensitivity,
+        guard: &dyn Fn() -> std::io::Result<()>,
+    ) -> Result<u64, ClipboardError> {
+        let cc = pasteboard::write_guarded(self.name.as_deref(), items, sensitivity, guard)?;
+        if let Some((_, old)) = self.registration.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            old.supersede();
+        }
+        *self.local.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(cc)
+    }
+}
+
 impl ClipboardBackend for MacClipboard {
     fn clipboard_key(&self) -> std::io::Result<[u8; 32]> {
         clipboard_key::current(self.name.as_deref())
@@ -186,12 +202,13 @@ impl ClipboardBackend for MacClipboard {
     }
 
     fn write(&self, items: &[ClipData], sensitivity: Sensitivity) -> Result<u64, ClipboardError> {
-        let cc = pasteboard::write(self.name.as_deref(), items, sensitivity)?;
-        if let Some((_, old)) = self.registration.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            old.supersede();
-        }
-        *self.local.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        Ok(cc)
+        self.write_guarded(items, sensitivity, &|| Ok(()))
+    }
+    fn write_history(&self, item: &ClipData, guard: crate::content::ReaderGuard) -> Result<u64, ClipboardError> {
+        self.write_guarded(std::slice::from_ref(item), Sensitivity::Normal, guard.as_ref())
+    }
+    fn decode_history(&self, rep: &crate::model::Representation, bytes: &[u8]) -> std::io::Result<Vec<ClipData>> {
+        crate::content::Translator::standard(&content::MacTranslator, rep, bytes)
     }
 
     /// Publish File Provider URLs; failures return to the size-limited prefetch policy.

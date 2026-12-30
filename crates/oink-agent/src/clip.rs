@@ -30,6 +30,7 @@ mod dedupe_tests;
 mod fetch_tests;
 #[cfg(all(test, debug_assertions))]
 mod health_tests;
+pub mod history;
 #[cfg(all(test, debug_assertions))]
 mod native_transfer_tests;
 #[cfg(all(test, debug_assertions))]
@@ -53,6 +54,8 @@ struct WriteTicket {
 }
 struct NativeWrite {
     id: ClipId,
+    history_epoch: u64,
+    sensitivity: oink_clipboard::Sensitivity,
     ticket: Arc<WriteTicket>,
     contents: Arc<dyn Provider>,
 }
@@ -127,6 +130,11 @@ enum Input {
         ticket: Arc<WriteTicket>,
         publication: Publication,
     },
+    Restore(Arc<history::Restore>),
+    Restored {
+        result: crate::api::ApiResult<u64>,
+        remote: bool,
+    },
     FetchFiles,
     CancelFiles,
     #[cfg(target_os = "macos")]
@@ -143,11 +151,14 @@ pub(crate) struct CapturedIdentity {
     external: bool,
     /// An Oink clip marker naming a clip this device knows.
     marker: Option<ClipId>,
+    history_epoch: Option<u64>,
+    sample: Option<oink_clipboard::ClipData>,
 }
 /// Clipboard state before an uncaptured local change, kept until the capture
 /// decides whether the change duplicates the content it replaced.
 struct EchoBase {
     identity: Option<Identity>,
+    history_epoch: Option<u64>,
     current: Option<(DeviceId, dto::ClipboardOffer)>,
 }
 /// A clip this device recently announced or wrote; its marker may come back.
@@ -172,6 +183,7 @@ struct Shared {
     changes: Mutex<()>,
     generation: AtomicU64,
     activity: Mutex<VecDeque<ClipActivity>>,
+    history: history::Store,
     transfer: Mutex<Option<FileTransferStatus>>,
     dnd_files: Mutex<Option<Arc<crate::dnd::DndFiles>>>,
 }
@@ -235,8 +247,10 @@ impl ClipHandle {
     /// clipboard's state while other group-state changes keep arriving.
     pub(crate) fn config_state_changed(&self, node: &crate::node::Node) {
         self.set_paused(node.fully_paused());
+        self.shared.history.epoch();
     }
     fn reconfigure(&self) {
+        self.shared.history.clear();
         let active = self.shared.enabled.load(Ordering::Acquire) && !self.shared.paused.load(Ordering::Acquire);
         let settings = self.settings();
         self.shared.policy.update(active && settings.send);
@@ -309,6 +323,7 @@ struct Task {
     provider_retry: Option<ClipId>,
     fetch_requested: Option<ClipId>,
     native_write: Option<NativeWrite>,
+    restoring: Option<Arc<history::Restore>>,
     queued_write: Option<(ClipId, oink_clipboard::NativeSpec)>,
     /// Content identity of the native clipboard (`clipboard_dedupe`). Known
     /// only for this device's own captures; None for content Oink wrote (it
@@ -332,12 +347,14 @@ fn offer_clip(offer: &dto::ClipboardOffer) -> Option<ClipId> {
 }
 /// Capture worker: read the Oink clip marker (only that small type), remove it
 /// from the captured provider (it never leaves this device), then fingerprint
-/// local content when deduplication may compare it. Universal Clipboard
+/// local content when deduplication may compare it. A normal shared copy
+/// can reuse those same standard bytes for history. Universal Clipboard
 /// content is promised by another device and is never read.
 fn captured_identity(
     captured: &mut Result<oink_clipboard::CapturedClipboard, oink_clipboard::ClipboardError>,
     known: &[ClipId],
     compare: bool,
+    history_epoch: Option<u64>,
 ) -> Option<CapturedIdentity> {
     let provider = captured.as_mut().ok()?.content.take()?;
     let marker = oink_clipboard::dedupe::read_marker(provider.as_ref())
@@ -345,9 +362,21 @@ fn captured_identity(
         .filter(|clip| known.contains(clip));
     match oink_clipboard::dedupe::without_marker(provider) {
         Ok(provider) => {
-            let external = oink_clipboard::dedupe::external(&provider.inventory());
-            let fingerprint =
-                (compare && marker.is_none()).then(|| oink_clipboard::dedupe::fingerprint(provider.as_ref(), external));
+            let inventory = provider.inventory();
+            let external = oink_clipboard::dedupe::external(&inventory);
+            let history_epoch = history_epoch.filter(|_| {
+                marker.is_none()
+                    && captured
+                        .as_ref()
+                        .is_ok_and(|capture| history::allowed(&inventory, capture.snapshot.sensitivity))
+            });
+            let (fingerprint, sample) = oink_clipboard::dedupe::capture(
+                provider.as_ref(),
+                &inventory,
+                external,
+                compare && marker.is_none(),
+                history_epoch.is_some() && inventory.roots.is_empty() && !inventory.has_promises(),
+            );
             if let Ok(captured) = captured.as_mut() {
                 captured.content = Some(provider);
             }
@@ -355,6 +384,8 @@ fn captured_identity(
                 fingerprint,
                 external,
                 marker,
+                history_epoch,
+                sample,
             })
         }
         Err(error) => {
@@ -389,12 +420,15 @@ impl Task {
         if !self.sending() {
             return;
         }
-        if self.capture.is_some() {
+        if self.capture.is_some() || self.restoring.is_some() {
             self.capture_again = true;
             return;
         }
         let known = self.known_clips();
         let compare = self.shared.settings.lock().unwrap().dedupe;
+        // Startup and resume rebind the current clipboard; they are not
+        // new copies, and must not resurrect a cleared or paused selection.
+        let history_epoch = self.echo_base.as_ref().and_then(|base| base.history_epoch);
         let backend = self.backend.clone();
         let data = self.data_dir.clone();
         let tx = self.tx.clone();
@@ -403,7 +437,7 @@ impl Task {
             copy_event(None, oink_clipboard::copy_diagnostics::Stage::CaptureBegin, count);
             let started = Instant::now();
             let mut captured = backend.capture(&data);
-            let identity = captured_identity(&mut captured, &known, compare);
+            let identity = captured_identity(&mut captured, &known, compare, history_epoch);
             oink_clipboard::copy_diagnostics::event(
                 None,
                 oink_clipboard::copy_diagnostics::Stage::CaptureEnd,
@@ -435,6 +469,9 @@ impl Task {
         }));
     }
     fn observe(&mut self, count: u64) {
+        if self.restoring.is_some() {
+            return;
+        }
         if self
             .native_write
             .as_ref()
@@ -459,6 +496,7 @@ impl Task {
         copy_event(None, oink_clipboard::copy_diagnostics::Stage::Observed, count);
         let base = EchoBase {
             identity: self.identity.clone(),
+            history_epoch: self.streams.has_peers().then(|| self.shared.history.epoch()),
             current: self.ordering.current_with_source(),
         };
         if self.ordering.local_change(count, Instant::now()) {
@@ -481,6 +519,7 @@ impl Task {
         }
         self.fault = Some(dto::ResourceFaultCode::BackendFailed);
         self.shared.policy.update(false);
+        self.shared.history.clear();
         self.shared.receive_policy.update(false);
         self.shared.native.cancel_all();
         if let Some((_, remote)) = self.shared.native_target.lock().unwrap().take() {
@@ -591,6 +630,8 @@ impl Task {
             fingerprint: None,
             external: false,
             marker: None,
+            history_epoch: None,
+            sample: None,
         });
         if let Some(base) = base
             && self.duplicate(base, &captured_identity, &provider, native_key)
@@ -609,6 +650,7 @@ impl Task {
             Err(_) => {
                 self.capture_discard(D::OrderingFailure, count);
                 self.shared.policy.update(false);
+                self.shared.history.clear();
                 self.shared.receive_policy.update(false);
                 self.shared.native.cancel_all();
                 self.streams.set_offer(None);
@@ -637,6 +679,9 @@ impl Task {
         };
         copy_event(Some(id), oink_clipboard::copy_diagnostics::Stage::OfferReady, count);
         let provider = content::identified(provider, id);
+        let history_files = captured_identity
+            .history_epoch
+            .and_then(|_| identity_source.as_ref()?.history_files());
         let lease = match self
             .shared
             .native
@@ -659,12 +704,12 @@ impl Task {
         });
         self.remember(id.clip, identity.clone());
         self.identity = identity;
-        self.record(
-            id.clip.origin,
-            &oink_clipboard::wire::local_inventory(&offer.inventory().unwrap()).unwrap(),
-            ClipOutcome::Synced,
-        );
+        let inventory = oink_clipboard::wire::local_inventory(&offer.inventory().unwrap()).unwrap();
         self.streams.set_offer(Some(offer));
+        if let Some(epoch) = captured_identity.history_epoch {
+            self.remember_local(epoch, &inventory, captured_identity.sample, history_files);
+        }
+        self.record(id.clip.origin, &inventory, ClipOutcome::Synced);
         if let Some(stamp) = self.copy_report.take()
             && let Some(p) = crate::telemetry::producer()
         {
@@ -808,7 +853,8 @@ impl Task {
     }
     fn may_write(&mut self, id: ClipId) -> bool {
         self.observe(self.backend.change_count());
-        self.receiving()
+        self.restoring.is_none()
+            && self.receiving()
             && self.cancelled != Some(id)
             && self.current_id() == Some(id)
             && self.remote_scope.is_some_and(|(current, peer, stream)| {
@@ -863,6 +909,11 @@ impl Task {
         };
         let provider = self.shared.receive_policy.provider(Arc::new(remote.clone()));
         let inventory = provider.inventory();
+        let sensitivity = oink_clipboard::wire::local_sensitivity(offer.sensitivity().map_err(|_| E::Unsupported)?)
+            .map_err(|_| E::Unsupported)?;
+        if !inventory.roots.is_empty() && history::allowed(&inventory, sensitivity) {
+            remote.enable_file_history();
+        }
         if inventory.wanted(target).next().is_none() && inventory.namespace_roots_for(target).is_empty() {
             return Err(E::Unsupported);
         }
@@ -921,8 +972,7 @@ impl Task {
             contents: provider,
             files,
             file_contents,
-            sensitivity: oink_clipboard::wire::local_sensitivity(offer.sensitivity().map_err(|_| E::Unsupported)?)
-                .map_err(|_| E::Unsupported)?,
+            sensitivity,
         })
     }
     fn apply(&mut self, offer: dto::ClipboardOffer) {
@@ -976,6 +1026,8 @@ impl Task {
         });
         self.native_write = Some(NativeWrite {
             id,
+            history_epoch: self.shared.history.epoch(),
+            sensitivity: spec.sensitivity,
             ticket: ticket.clone(),
             contents: spec.contents.clone(),
         });
@@ -1057,7 +1109,7 @@ impl Task {
         {
             return;
         }
-        self.native_write = None;
+        let write = self.native_write.take().unwrap();
         // Watch callbacks can run before the blocking backend returns its count.
         // Mark that exact write before observing any newer physical local copy.
         if let Ok(count) = &publication.result {
@@ -1074,6 +1126,7 @@ impl Task {
             match publication.result {
                 Ok(count) => {
                     self.written(id, count);
+                    self.remember_incoming(write.history_epoch, &publication.inventory, write.sensitivity);
                     self.record(id.origin, &publication.inventory, ClipOutcome::Synced);
                     if publication.files {
                         self.set_transfer(self.status(

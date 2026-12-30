@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { VisuallyHidden, animate } from 'oink-ui';
 import type { Platform } from '../window/DesktopWindow';
-export type ShortcutId = 'openWindow' | 'keyboardRelease' | 'remoteWindowsLock' | 'microphoneMute' | 'displayDesktop' | 'moveActiveWindow' | 'snapWindowLeft' | 'snapWindowRight' | 'snapWindowFill' | 'recall' | 'pointerNext' | 'lock' | 'lockEscape' | 'pauseSelf' | 'pauseAll' | 'game' | `move:${string}`;
+export type ShortcutId = 'openWindow' | 'clipboardHistory' | 'keyboardRelease' | 'remoteWindowsLock' | 'microphoneMute' | 'displayDesktop' | 'moveActiveWindow' | 'snapWindowLeft' | 'snapWindowRight' | 'snapWindowFill' | 'recall' | 'pointerNext' | 'lock' | 'lockEscape' | 'pauseSelf' | 'pauseAll' | 'game' | `move:${string}`;
 export interface ShortcutPref {
     on: boolean;
     keys: string;
@@ -20,6 +20,10 @@ export const SHORTCUTS: Array<{
       get label() { return tr('打开 Oink 窗口'); },
       get desc() { return tr('打开或切换到本机的 Oink 窗口'); },
       get keywords() { return tr('窗口 打开 主界面 显示'); } },
+    { id: 'clipboardHistory',
+      get label() { return tr('打开剪贴板历史'); },
+      get desc() { return tr('选择一条记录复制到本机剪贴板，不会自动粘贴'); },
+      get keywords() { return tr('剪贴板 历史 搜索 复制 粘贴'); } },
     { id: 'displayDesktop',
       get label() { return tr('切换 Windows 桌面和扩展屏'); },
       get desc() { return tr('扩展屏连接时，切到 Windows 桌面或返回扩展屏'); },
@@ -85,6 +89,7 @@ export const SHORTCUTS: Array<{
 ];
 export const DEFAULT_SHORTCUTS: Record<ShortcutId, ShortcutPref> = {
     openWindow: { on: false, keys: 'Control+Alt+A' },
+    clipboardHistory: { on: false, keys: 'Control+Alt+V' },
     displayDesktop: { on: false, keys: '' },
     moveActiveWindow: { on: false, keys: '' },
     snapWindowLeft: { on: false, keys: '' },
@@ -102,7 +107,8 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutId, ShortcutPref> = {
     game: { on: true, keys: 'Control+Alt+G' },
 };
 const actions = {
-    open_window:'openWindow', toggle_display_desktop:'displayDesktop', move_active_window:'moveActiveWindow',
+    open_window:'openWindow', open_clipboard_history:'clipboardHistory',
+    toggle_display_desktop:'displayDesktop', move_active_window:'moveActiveWindow',
     snap_window_left:'snapWindowLeft', snap_window_right:'snapWindowRight', snap_window_fill:'snapWindowFill',
     lock_remote_windows:'remoteWindowsLock', toggle_microphone_mute:'microphoneMute', return_pointer_home:'recall',
     move_pointer_next:'pointerNext', lock_focus:'lock', lock_escape:'lockEscape', toggle_sharing:'pauseSelf',

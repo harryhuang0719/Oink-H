@@ -30,6 +30,121 @@ pub struct StoredFile {
 /// Keeps a native consumer alive before its first read and between file reads.
 /// Dropping the lease never cancels other consumers or a whole-drop download.
 pub type NativeLease = Box<dyn Send + Sync>;
+
+/// A receiver can bind the existing native selection *after* declaration.
+/// No reader, native lease, link token or source provider is retained here.
+/// Publication and history share this cell, never another delivery.
+#[derive(Clone, Default)]
+pub struct HistoryFiles(Arc<HistoryBinding>);
+impl std::fmt::Debug for HistoryFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Debugging a selection must not call a resolver or expose its paths.
+        f.debug_struct("HistoryFiles").finish_non_exhaustive()
+    }
+}
+#[derive(Default)]
+struct HistoryBinding {
+    resolve: std::sync::OnceLock<HistoryResolver>,
+    authority: std::sync::OnceLock<super::ReaderGuard>,
+    revoked: std::sync::atomic::AtomicBool,
+}
+type HistoryResolver = Box<dyn Fn() -> io::Result<Vec<crate::FileEntry>> + Send + Sync>;
+impl HistoryFiles {
+    pub const MAX_ROOTS: usize = 64;
+
+    pub fn resolve(&self) -> io::Result<Vec<crate::FileEntry>> {
+        if let Some(check) = self.0.authority.get() {
+            check()?;
+        }
+        let resolve = self
+            .0
+            .resolve
+            .get()
+            .ok_or_else(|| unavailable(Unavailable::NoSuchItem))?;
+        if self.0.revoked.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(unavailable(Unavailable::Cancelled));
+        }
+        let files = resolve()?;
+        if let Some(check) = self.0.authority.get() {
+            check()?;
+        }
+        if !(1..=Self::MAX_ROOTS).contains(&files.len())
+            || files.iter().any(|file| {
+                file.path.is_empty()
+                    || file.path.contains('/')
+                    || file.local_path.as_ref().is_none_or(|p| !p.is_absolute())
+            })
+            || self.0.revoked.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(unavailable(Unavailable::NoSuchItem));
+        }
+        Ok(files)
+    }
+
+    pub(crate) fn guarded(self, check: super::ReaderGuard) -> Self {
+        let _ = self.0.authority.set(check);
+        self
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.0.revoked.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// A trusted native backend binds the selection it actually published.
+    /// Resolve must recheck every root, fail as a unit on revocation and never
+    /// acquire a new grant, hydrate a placeholder, or keep a source lease.
+    pub fn bind(&self, resolve: impl Fn() -> io::Result<Vec<crate::FileEntry>> + Send + Sync + 'static) {
+        let _ = self.0.resolve.set(Box::new(resolve));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn received(&self, paths: Vec<std::path::PathBuf>, check: super::ReaderGuard) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |path: &std::path::Path| {
+            let meta = std::fs::symlink_metadata(path)?;
+            if !(meta.is_file() || meta.is_dir()) {
+                return Err(unavailable(Unavailable::Unsupported));
+            }
+            Ok((meta.dev(), meta.ino(), meta.is_dir()))
+        };
+        let ids = paths
+            .iter()
+            .map(|path| identity(path))
+            .collect::<io::Result<Vec<_>>>()?;
+        self.bind(move || {
+            check()?;
+            let entries = paths
+                .iter()
+                .zip(&ids)
+                .map(|(path, id)| {
+                    if identity(path)? != *id {
+                        return Err(unavailable(Unavailable::Superseded));
+                    }
+                    history_entry(path, id.2)
+                })
+                .collect::<io::Result<_>>()?;
+            check()?;
+            Ok(entries)
+        });
+        Ok(())
+    }
+}
+
+fn history_entry(path: &std::path::Path, directory: bool) -> io::Result<crate::FileEntry> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|_| path.is_absolute())
+        .ok_or_else(|| unavailable(Unavailable::InvalidData))?;
+    Ok(crate::FileEntry {
+        path: name.to_owned(),
+        is_dir: directory,
+        size: 0,
+        modified_ms: None,
+        local_path: Some(path.to_owned()),
+    })
+}
+
 pub trait NativeFiles: Send + Sync + 'static {
     /// Adapter-observed complete target consumption, distinct from hydration or Stored.
     /// A directory means its entire subtree was successfully delivered.
@@ -61,6 +176,11 @@ pub trait NativeFiles: Send + Sync + 'static {
 }
 
 pub trait Namespace: Send + Sync + 'static {
+    /// Only real clipboard roots and already published received items opt in.
+    /// No Drop, virtual source or promise is hydrated merely for history.
+    fn history_files(&self) -> Option<HistoryFiles> {
+        None
+    }
     /// A native clipboard consumer has requested actual files. Deferred local
     /// receivers share this trigger with the explicit receive-files action.
     fn start_native_delivery(&self) {}

@@ -246,6 +246,46 @@ impl Local {
     }
 }
 impl Namespace for Local {
+    fn history_files(&self) -> Option<HistoryFiles> {
+        if !self.clipboard || !(1..=HistoryFiles::MAX_ROOTS).contains(&self.roots.len()) {
+            return None;
+        }
+        // The FIFO remains the sole owner. Never publish the resolved target
+        // of a symlink as though the user had selected that target directly.
+        let state = self.state.lock().unwrap();
+        let mut roots = Vec::with_capacity(self.roots.len());
+        for node in &self.roots {
+            let reference = state.nodes.get(&node.id)?.location.get().ok()?;
+            if !reference.followed.is_empty() || node.kind.symlink_target().is_some() {
+                return None;
+            }
+            roots.push(Arc::downgrade(&reference));
+        }
+        let cancelled = self.cancelled.clone();
+        let files = HistoryFiles::default();
+        files.bind(move || {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(unavailable(Unavailable::Cancelled));
+            }
+            roots
+                .iter()
+                .map(|root| {
+                    let root = root.upgrade().ok_or_else(|| unavailable(Unavailable::NoSuchItem))?;
+                    let current = inspect(&root.path)?;
+                    if current.identity != root.offered.identity
+                        || current.created != root.offered.created
+                        || current.directory != root.offered.directory
+                        || root._source.lock().unwrap().is_none()
+                    {
+                        return Err(unavailable(Unavailable::Superseded));
+                    }
+                    batch::readable(&root.path, &current)?;
+                    history_entry(&root.path, current.directory)
+                })
+                .collect()
+        });
+        Some(files)
+    }
     fn release_fulfilled(&self, roots: &[NodeId]) {
         let state = self.state.lock().unwrap();
         for node in state.nodes.values() {

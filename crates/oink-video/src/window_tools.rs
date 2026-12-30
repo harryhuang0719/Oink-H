@@ -2,7 +2,7 @@
 //! brings a window forward, or addresses one by title. The native side checks
 //! the session lease on this worker, never on the AppKit main thread.
 
-use oink_foundation::window_share::{WindowRect, WindowTile};
+use oink_foundation::window_share::{WindowRect, WindowSceneLayout, WindowTile};
 use serde::{Deserialize, Serialize};
 use std::{ffi::c_void, fmt, panic::AssertUnwindSafe};
 
@@ -92,6 +92,55 @@ impl Screen {
         }
     }
 
+    /// Work in logical points. Round shared edges, not individual sizes, so
+    /// the last tile keeps the remaining points even on a negative origin.
+    pub fn arrangement(&self, mode: WindowSceneLayout, index: usize, count: usize) -> Option<WindowRect> {
+        if !mode.accepts(count) || index >= count {
+            return None;
+        }
+        let area = self.visible;
+        let (column, row, rows) = match mode {
+            WindowSceneLayout::Halves | WindowSceneLayout::Grid => {
+                let side = if index.is_multiple_of(2) {
+                    WindowTile::Left
+                } else {
+                    WindowTile::Right
+                };
+                (self.tile(side), index / 2, count / 2)
+            }
+            WindowSceneLayout::Primary => {
+                let width = (area.width * 2. / 3.).floor();
+                if index == 0 {
+                    (WindowRect { width, ..area }, 0, 1)
+                } else {
+                    (
+                        WindowRect {
+                            x: area.x + width,
+                            width: area.width - width,
+                            ..area
+                        },
+                        index - 1,
+                        count - 1,
+                    )
+                }
+            }
+        };
+        let edge = |i: usize| {
+            if i == rows {
+                area.height
+            } else {
+                (area.height * i as f64 / rows as f64).floor()
+            }
+        };
+        let top = edge(row);
+        let frame = WindowRect {
+            y: area.y + top,
+            height: edge(row + 1) - top,
+            ..column
+        };
+        (self.fits(frame) && frame.width > 1. && frame.height > 1.).then_some(frame)
+    }
+
     fn fits(&self, target: WindowRect) -> bool {
         let area = self.visible;
         target.valid()
@@ -166,9 +215,44 @@ impl Desktop {
     /// Read-only check for an explicit local scene capture. A later placement
     /// always rechecks the window and layout, even if this just succeeded.
     pub fn eligible(&self, window: Window) -> Result<(), Error> {
+        self.inspect(window, false, &mut []).map(|_| ())
+    }
+
+    /// Only a uniquely running, single-window app gets restart matching.
+    /// Other eligible windows can still be captured and restored exactly.
+    pub fn scene_app(&self, window: Window) -> Result<Option<String>, Error> {
+        self.inspect(window, false, &mut [0; 256])
+    }
+
+    /// Picker metadata for an eligible window, never its title.
+    pub fn candidate_name(&self, window: Window) -> Result<Option<String>, Error> {
+        self.inspect(window, true, &mut [0; 256])
+    }
+
+    fn inspect(&self, window: Window, label: bool, text: &mut [u8]) -> Result<Option<String>, Error> {
         let from = self.screen(window.frame).ok_or(Error::Display)?;
-        // SAFETY: All records are passed by value; no AX handle escapes.
-        check(unsafe { oink_shuttle_eligible(window.into(), from.into(), self.extension.into()) })
+        let out = if text.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            text.as_mut_ptr()
+        };
+        // SAFETY: The optional synchronous output is bounded by text.len().
+        // Native code neither retains this buffer nor passes out AX handles.
+        let n = unsafe {
+            oink_shuttle_eligible(
+                window.into(),
+                from.into(),
+                self.extension.into(),
+                label,
+                out,
+                text.len(),
+            )
+        };
+        check(n)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(std::str::from_utf8(&text[..n as usize]).ok().map(str::to_owned))
     }
 
     /// Local, explicit commands only. A focused tile always goes to the
@@ -249,6 +333,16 @@ impl Desktop {
         })?;
         Ok(actual.into())
     }
+}
+
+/// Read-only resolution, not a capability. The agent must still match this
+/// key to its live scan, exclude the old process and revalidate before AX.
+pub fn replacement(bundle: &str) -> Result<Option<WindowKey>, Error> {
+    let mut key = WindowKey::default();
+    // SAFETY: The borrowed string and output live throughout the synchronous call.
+    let n = unsafe { oink_shuttle_replacement(bundle.as_ptr(), bundle.len(), &mut key) };
+    check(n)?;
+    Ok((n > 0).then_some(key))
 }
 
 pub fn focused() -> Result<Window, Error> {
@@ -348,6 +442,46 @@ pub fn shuttle_probe(
     Ok((window.frame, sent, live.frame))
 }
 
+/// Exercise the same geometry and AX placement as the local chooser. Never
+/// accept a caller-supplied window ID, a reaped process, or a different app.
+#[cfg(feature = "test-support")]
+pub fn workspace_probe(display: u32, bounds: WindowRect, child: &mut std::process::Child) -> anyhow::Result<()> {
+    use WindowSceneLayout::*;
+    use anyhow::{Context, ensure};
+
+    let owner = focused_fixture(child)?.key;
+    let desktop = Desktop::read(display, bounds)?;
+    let mut fixtures = desktop
+        .scan(false)
+        .filter(|w| w.key.pid == owner.pid && w.key.launched == owner.launched)
+        .collect::<Vec<_>>();
+    ensure!(fixtures.len() == 4, "expected four visible fixture windows");
+    for &window in &fixtures {
+        desktop.eligible(window)?;
+        ensure!(desktop.scene_app(window)?.is_none(), "ambiguous app accepted");
+    }
+    let originals = fixtures.clone();
+    for (mode, count) in [(Halves, 2), (Grid, 4), (Primary, 4)] {
+        ensure!(child.try_wait()?.is_none(), "test process exited");
+        let desktop = Desktop::read(display, bounds)?;
+        for (index, window) in fixtures.iter_mut().take(count).enumerate() {
+            let target = desktop
+                .extension
+                .arrangement(mode, index, count)
+                .context("invalid work area")?;
+            window.frame = desktop
+                .arrange(*window, target, false, || true)
+                .with_context(|| format!("placing fixture {} in {mode:?}", index + 1))?;
+            ensure!(window.frame == target, "{mode:?} did not settle on its requested tile");
+        }
+    }
+    for (&window, original) in fixtures.iter().zip(originals) {
+        let restored = Desktop::read(display, bounds)?.arrange(window, original.frame, false, || true)?;
+        ensure!(restored == original.frame, "fixture did not return to its exact origin");
+    }
+    Ok(())
+}
+
 // WindowRect has Rust layout; keep the native ABI private and explicit.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -438,7 +572,15 @@ unsafe extern "C" {
     fn oink_shuttle_screens(display: u32, expected: NativeRect, out: *mut NativeScreen, capacity: usize) -> i32;
     fn oink_shuttle_scan(display: NativeRect, extension: bool, out: *mut NativeWindow, capacity: usize) -> usize;
     fn oink_shuttle_focus(allowed_pid: i32, window: *mut NativeWindow) -> i32;
-    fn oink_shuttle_eligible(window: NativeWindow, from: NativeScreen, extension: NativeScreen) -> i32;
+    fn oink_shuttle_replacement(bytes: *const u8, length: usize, key: *mut WindowKey) -> i32;
+    fn oink_shuttle_eligible(
+        window: NativeWindow,
+        from: NativeScreen,
+        extension: NativeScreen,
+        label: bool,
+        text: *mut u8,
+        capacity: usize,
+    ) -> i32;
     #[cfg(test)]
     fn oink_shuttle_shrink_first(start: NativeRect, target: NativeRect, destination: NativeRect) -> bool;
     #[cfg(test)]

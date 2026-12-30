@@ -542,6 +542,18 @@ pub(crate) fn status_lines(
     } else {
         format!("Oink-H · {} ({count})", label(language, "online"))
     };
+    #[cfg(target_os = "macos")]
+    if count == 0
+        && !paused
+        && view.cards.iter().any(|c| !c.is_self)
+        && crate::local_access::permission() == oink_foundation::input::PermissionState::Denied
+    {
+        lines.push(match language {
+            UiLanguage::SimplifiedChinese => "请在「隐私与安全性 → 本地网络」中允许 Oink-H".into(),
+            UiLanguage::TraditionalChinese => "請在「隱私權與安全性 → 區域網路」中允許 Oink-H".into(),
+            _ => "Allow Oink-H in Privacy & Security → Local Network".into(),
+        });
+    }
     lines
 }
 

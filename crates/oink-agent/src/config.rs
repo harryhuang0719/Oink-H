@@ -1304,6 +1304,7 @@ mod tests {
                     h.action,
                     crate::api::HotkeyAction::ToggleMicrophoneMute
                         | crate::api::HotkeyAction::OpenWindow
+                        | crate::api::HotkeyAction::OpenClipboardHistory
                         | crate::api::HotkeyAction::MovePointerNext
                         | crate::api::HotkeyAction::ToggleDisplayDesktop
                         | crate::api::HotkeyAction::MoveActiveWindow

@@ -53,6 +53,7 @@ pub(crate) fn effective(saved: Option<Vec<Hotkey>>, slots: &BTreeMap<DeviceId, O
     let mut templates = None;
     for action in [
         HotkeyAction::OpenWindow,
+        HotkeyAction::OpenClipboardHistory,
         HotkeyAction::LockEscape,
         HotkeyAction::ToggleMicrophoneMute,
         HotkeyAction::ToggleDisplayDesktop,
@@ -65,7 +66,16 @@ pub(crate) fn effective(saved: Option<Vec<Hotkey>>, slots: &BTreeMap<DeviceId, O
         if !saved.iter().any(|h| h.action == action) {
             let entries = templates.get_or_insert_with(crate::agent_api::default_hotkeys);
             let index = entries.iter().position(|h| h.action == action).unwrap();
-            saved.push(entries.swap_remove(index));
+            let mut projected = entries.swap_remove(index);
+            // A disabled suggestion should not block editing a chord already
+            // assigned before history existed. Enable an empty recorder instead.
+            if action == HotkeyAction::OpenClipboardHistory {
+                let chord = Chord::parse(&projected.keys).expect("default history chord");
+                if saved.iter().any(|h| Chord::parse(&h.keys) == Ok(chord)) {
+                    projected.keys.clear();
+                }
+            }
+            saved.push(projected);
         }
     }
     let mut list: Vec<_> = saved
@@ -136,8 +146,10 @@ pub(crate) fn save_overrides(
     // Window bindings are cleared explicitly with empty keys, never by omission.
     for hotkey in saved.iter().filter(|h| {
         omitted_display_action(incoming, h)
-            || (matches!(h.action, HotkeyAction::MovePointerTo | HotkeyAction::LockRemoteWindows)
-                && !incoming.iter().any(|i| i.action == h.action && i.device == h.device))
+            || (matches!(
+                h.action,
+                HotkeyAction::MovePointerTo | HotkeyAction::LockRemoteWindows | HotkeyAction::OpenClipboardHistory
+            ) && !incoming.iter().any(|i| i.action == h.action && i.device == h.device))
     }) {
         push(hotkey);
     }
@@ -184,7 +196,7 @@ pub(crate) fn validate(list: &[Hotkey]) -> Result<(), String> {
             && (h.enabled || WindowAction::for_hotkey(h.action).is_some())
     }) {
         let chord = Chord::parse(&h.keys).map_err(|e| format!("快捷键 {}：{e}", h.keys.join("+")))?;
-        if WindowAction::for_hotkey(h.action).is_some()
+        if (WindowAction::for_hotkey(h.action).is_some() || h.action == HotkeyAction::OpenClipboardHistory)
             && Chord::parse(&oink_routing::KEYBOARD_RELEASE_KEYS) == Ok(chord)
         {
             return Err("hotkey_conflict:keyboard_release".into());
@@ -207,9 +219,13 @@ pub(crate) fn validate(list: &[Hotkey]) -> Result<(), String> {
 /// an unrelated shortcut edit or a preference patch. Disabled assignments also
 /// reserve their chord, matching the recorder's conflict checks.
 pub(crate) fn validate_edits(list: &[Hotkey], previous: &[Hotkey]) -> Result<(), String> {
-    for action in WINDOW_ACTIONS {
-        if duplicate_action(list, action.hotkey) && !duplicate_action(previous, action.hotkey) {
-            return Err(format!("hotkey_conflict:{}", action.hotkey.as_str()));
+    for action in WINDOW_ACTIONS
+        .iter()
+        .map(|a| a.hotkey)
+        .chain([HotkeyAction::OpenClipboardHistory])
+    {
+        if duplicate_action(list, action) && !duplicate_action(previous, action) {
+            return Err(format!("hotkey_conflict:{}", action.as_str()));
         }
     }
     for h in list.iter().filter(|h| !previous.contains(h)) {
@@ -258,6 +274,14 @@ fn bindings(list: &[Hotkey], display: Option<&DisplaySwitch>) -> Vec<HotkeyBindi
             }
             Ok(chord) => {
                 let action = match h.action {
+                    HotkeyAction::OpenClipboardHistory
+                        if duplicate_action(list, h.action)
+                            || h.device.is_some()
+                            || h.profile.is_some()
+                            || Chord::parse(&oink_routing::KEYBOARD_RELEASE_KEYS) == Ok(chord) =>
+                    {
+                        continue;
+                    }
                     action if display_action(action) => {
                         // Leave the entire chord (including a bare side button)
                         // to the foreground app whenever there is no live target.
@@ -554,6 +578,39 @@ impl Node {
                 // Physical emergency handling already entered the safety path.
                 Ok(())
             }
+            HotkeyAction::OpenClipboardHistory => {
+                // A settings change or pause can overtake work queued by the capture thread.
+                if self.fully_paused()
+                    || !crate::node::lock(&self.inner.applied_hotkeys)
+                        .as_ref()
+                        .is_some_and(|applied| {
+                            applied
+                                .list
+                                .iter()
+                                .any(|h| h.action == action && h.enabled && !h.keys.is_empty())
+                        })
+                {
+                    return;
+                }
+                let at_ms = crate::layout_sync::now_ms();
+                #[cfg(windows)]
+                {
+                    // Only a successful UIAccess foreground handoff can publish this
+                    // request. A native message or injected WM_HOTKEY cannot supply it.
+                    crate::backend::foreground::with_hotkey_grant(|_| {
+                        self.emit(ApiEvent::OpenClipboardHistory { at_ms });
+                        Ok(())
+                    })
+                    .map_err(|error| crate::api::ApiError::Unavailable {
+                        message: error.to_string(),
+                    })
+                }
+                #[cfg(not(windows))]
+                {
+                    self.emit(ApiEvent::OpenClipboardHistory { at_ms });
+                    Ok(())
+                }
+            }
             HotkeyAction::OpenWindow => {
                 tracing::info!("hotkey: open the Oink window");
                 #[cfg(windows)]
@@ -718,6 +775,33 @@ mod tests {
             list.iter().find(|h| h.device == Some(a.into())).unwrap().keys,
             ["Ctrl", "Alt", "2"]
         );
+    }
+
+    #[test]
+    fn clipboard_history_is_opt_in_and_retains_local_choices_across_older_edits() {
+        let action = HotkeyAction::OpenClipboardHistory;
+        let slots = BTreeMap::new();
+        let old = hk(HotkeyAction::OpenWindow, &["Ctrl", "Alt", "V"], true);
+        let list = effective(Some(vec![old.clone()]), &slots);
+        assert!(effective(None, &slots).contains(&hk(action, &["Ctrl", "Alt", "V"], false)));
+        assert!(list.contains(&hk(action, &[], false)));
+        assert_eq!(bindings(&list, None)[0].action, "open_window");
+        let mut enabled = list.clone();
+        *enabled.iter_mut().find(|h| h.action == action).unwrap() = hk(action, &["Ctrl", "Alt", "V"], true);
+        assert_eq!(
+            validate_edits(&enabled, &list),
+            Err("hotkey_conflict:open_window".into())
+        );
+        let custom = hk(action, &["Ctrl", "Shift", "V"], true);
+        let saved = save_overrides(&[old], Some(vec![custom.clone()]), &slots);
+        let bindings = bindings(&effective(Some(saved), &slots), None);
+        let chord = Chord::parse(&custom.keys).unwrap();
+        assert_eq!(
+            oink_routing::Hotkeys::new(bindings).matching(chord.key, chord.mods),
+            Some("open_clipboard_history")
+        );
+        let reserved = hk(action, &oink_routing::KEYBOARD_RELEASE_KEYS, true);
+        assert_eq!(validate(&[reserved]), Err("hotkey_conflict:keyboard_release".into()));
     }
 
     #[test]
@@ -998,6 +1082,7 @@ mod tests {
                             | HotkeyAction::SnapWindowRight
                             | HotkeyAction::SnapWindowFill
                             | HotkeyAction::OpenWindow
+                            | HotkeyAction::OpenClipboardHistory
                             | HotkeyAction::MovePointerNext
                     )
                 })

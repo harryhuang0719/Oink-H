@@ -71,11 +71,19 @@ export interface DisplayWorkspace {
 }
 export type WindowTransfer = 'sent' | 'returned';
 export type WindowTile = 'left' | 'right' | 'fill';
+export type WindowLayout = 'halves' | 'grid' | 'primary';
+export interface WindowCandidate {
+  /** Opaque, single-snapshot reference. Never a native window ID. */
+  token: string;
+  app: string;
+  ordinal: number;
+}
 export type WindowSceneAction =
-  | { kind: 'list' | 'undo' }
+  | { kind: 'list' | 'undo' | 'candidates' }
+  | { kind: 'arrange'; layout: WindowLayout; tokens: string[] }
   | { kind: 'save'; name: string }
   | { kind: 'rename'; id: string; name: string }
-  | { kind: 'apply' | 'update' | 'delete'; id: string };
+  | { kind: 'apply' | 'apply_by_app' | 'update' | 'delete'; id: string };
 export interface WindowScene {
   id: string;
   name: string;
@@ -86,6 +94,8 @@ export interface WindowSceneReport {
   available: boolean;
   scenes: WindowScene[];
   can_undo: boolean;
+  candidates?: WindowCandidate[];
+  matched_by_app?: number;
   /** Includes windows whose size was adjusted. */
   applied: number;
   adjusted: number;

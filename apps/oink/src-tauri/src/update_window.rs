@@ -3,12 +3,17 @@
 /// Decode inside the command boundary so rejected updater arguments have a
 /// logged, typed receipt instead of Tauri's unstructured argument-error string.
 pub(crate) fn decode(request: serde_json::Value) -> Result<oink_agent::api::Request, oink_agent::api::ApiError> {
-    let sensitive = request.get("method").and_then(|value| value.as_str()) == Some("save_auto_unlock");
-    let updating = request.get("method").and_then(|value| value.as_str()) == Some("update");
+    let method = request.get("method").and_then(|value| value.as_str());
+    let sensitive = match method {
+        Some("save_auto_unlock") => Some("invalid password request"),
+        Some("clipboard_history") => Some("invalid clipboard history request"),
+        _ => None,
+    };
+    let updating = method == Some("update");
     serde_json::from_value(request).map_err(|error| {
-        if sensitive {
+        if let Some(message) = sensitive {
             return oink_agent::api::ApiError::InvalidArgument {
-                message: "invalid password request".into(),
+                message: message.into(),
             };
         }
         tracing::warn!(step = "request_decode", %error, "API request rejected");
@@ -183,6 +188,15 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.message(), "invalid password request");
         assert!(!format!("{error:?}").contains("synthetic-only-secret"));
+    }
+    #[test]
+    fn malformed_history_action_never_echoes_its_value() {
+        let error = decode(serde_json::json!({
+            "method":"clipboard_history", "params":{"action":{"kind":"synthetic-private-content"}}
+        }))
+        .unwrap_err();
+        assert_eq!(error.message(), "invalid clipboard history request");
+        assert!(!format!("{error:?}").contains("synthetic-private-content"));
     }
     #[test]
     fn install_arguments_decode_before_any_window_or_backend_action() {

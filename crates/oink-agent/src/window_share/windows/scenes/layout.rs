@@ -15,6 +15,10 @@ pub(super) enum Output {
 #[serde(deny_unknown_fields)]
 pub(super) struct Placement {
     pub key: WindowKey,
+    // Absent on pre-restart-support scenes and whenever the original
+    // application did not have one unambiguous, stable identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     pub on: Output,
     pub visible: WindowRect,
     pub frame: WindowRect,
@@ -23,6 +27,7 @@ pub(super) struct Placement {
 impl Placement {
     pub fn valid(&self) -> bool {
         valid_key(self.key)
+            && self.app.as_deref().is_none_or(valid_bundle)
             && self.frame.valid()
             && self.visible.valid()
             && self.visible.width >= 1.
@@ -56,6 +61,15 @@ impl Placement {
             height,
         }
     }
+}
+
+// A local bundle identifier, not a path, document, executable or display name.
+pub(super) fn valid_bundle(id: &str) -> bool {
+    id.len() <= 255
+        && id.contains('.')
+        && id
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
 pub(super) struct Layout {

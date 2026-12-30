@@ -1,4 +1,5 @@
 import type { Catalog } from '../catalog';
+import { inhouseMessages } from './inhouse';
 
 /**
  * Japanese. Sentences use です／ます; labels are noun phrases. System concepts
@@ -6,6 +7,7 @@ import type { Catalog } from '../catalog';
  * Japanese has a single plural category, so no message needs plural forms.
  */
 export const ja: Catalog = {
+  ...inhouseMessages,
   // window-share/
   '输入到下一帧呈现（平均）': "入力から次のフレームまで（平均）",
   '输入来源 / 样本数': "入力元 / サンプル数",
