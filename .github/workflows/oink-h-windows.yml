@@ -60,8 +60,10 @@ jobs:
             source_press_discard_cannot_advance_virtual_motion_even_if_readback_times_out \
             native_controls:: connection_quality:: wake_ member_candidates_merge \
             tile_shortcuts_upgrade window_actions_only_claim window_scene_ipc \
-            local_network_grant local_network_recheck clipboard_history clip::history:: \
-            config::tests::fresh_defaults_have_one_owner_source_and_native_preferences
+            member_retry_clock_picks_up_reachability local_network_grant local_network_recheck \
+            clipboard_history clip::history:: config::tests::fresh_defaults_have_one_owner_source_and_native_preferences
+          cargo test --locked -p oink-agent --test remote_api -- \
+            unrelated_input_preferences_preserve_saved_hotkeys clipboard_history_reserves_only_saved_shortcuts
           cargo test --locked -p oink-input --lib -- jitter:: cursor_reconciliation::
           cargo test --locked -p oink-network --test link_transport simultaneous_dials_and_all_direct_modes_have_complementary_roles
       - name: Check display negotiation, WebRTC receiver, native viewer and input withdrawal

@@ -119,13 +119,7 @@ pub(crate) fn effective(saved: Option<Vec<Hotkey>>, slots: &BTreeMap<DeviceId, O
 }
 /// Projected defaults are never persisted as overrides by an unrelated edit.
 /// Existing local overrides, including departed devices, are retained locally.
-pub(crate) fn save_overrides(
-    incoming: &[Hotkey],
-    saved: Option<Vec<Hotkey>>,
-    slots: &BTreeMap<DeviceId, Option<u8>>,
-) -> Vec<Hotkey> {
-    let saved = configured(saved);
-    let defaults = effective(Some(saved.clone()), slots);
+pub(crate) fn save_overrides(incoming: &[Hotkey], saved: &[Hotkey], previous: &[Hotkey]) -> Vec<Hotkey> {
     let mut out = Vec::new();
     let mut push = |hotkey: &Hotkey| {
         if !out.contains(hotkey) {
@@ -133,10 +127,9 @@ pub(crate) fn save_overrides(
         }
     };
     for hotkey in incoming.iter().filter(|h| h.action != HotkeyAction::MovePointerTo) {
-        if WindowAction::for_hotkey(hotkey.action).is_some()
-            && !hotkey.enabled
-            && hotkey.keys.is_empty()
+        if (display_action(hotkey.action) || hotkey.action == HotkeyAction::OpenClipboardHistory)
             && !saved.iter().any(|old| old.action == hotkey.action)
+            && previous.contains(hotkey)
         {
             continue;
         }
@@ -155,7 +148,7 @@ pub(crate) fn save_overrides(
     }
     for hotkey in incoming.iter().filter(|h| {
         h.action == HotkeyAction::MovePointerTo
-            && (saved.iter().any(|old| old.action == h.action && old.device == h.device) || !defaults.contains(h))
+            && (saved.iter().any(|old| old.action == h.action && old.device == h.device) || !previous.contains(h))
     }) {
         push(hotkey);
     }
@@ -671,10 +664,11 @@ mod tests {
         assert!(validate(std::slice::from_ref(&h)).is_ok());
         let encoded = serde_json::to_value(&h).unwrap();
         assert_eq!(serde_json::from_value::<Hotkey>(encoded).unwrap(), h);
-        let mut list = effective(Some(vec![h.clone()]), &BTreeMap::new());
+        let previous = effective(Some(vec![h.clone()]), &BTreeMap::new());
+        let mut list = previous.clone();
         list.retain(|entry| entry.action != HotkeyAction::SwitchLayout);
         assert!(
-            !save_overrides(&list, Some(vec![h]), &BTreeMap::new())
+            !save_overrides(&list, &[h], &previous)
                 .iter()
                 .any(|h| h.action == HotkeyAction::SwitchLayout)
         );
@@ -684,11 +678,8 @@ mod tests {
     fn saving_recorded_layout_shortcuts_removes_exact_duplicate_entries() {
         let mut layout = hk(HotkeyAction::SwitchLayout, &["Ctrl", "Alt", "F9"], true);
         layout.profile = Some("desk".into());
-        let saved = save_overrides(
-            &[layout.clone(), layout.clone()],
-            Some(vec![layout.clone()]),
-            &BTreeMap::new(),
-        );
+        let previous = std::slice::from_ref(&layout);
+        let saved = save_overrides(&[layout.clone(), layout.clone()], previous, previous);
         assert_eq!(saved, vec![layout]);
     }
 
@@ -725,11 +716,7 @@ mod tests {
         let default = list.iter().find(|h| h.device.is_some()).unwrap();
         assert!(!default.enabled);
         assert!(default.keys.is_empty());
-        assert!(
-            save_overrides(&list, Some(saved.clone()), &slots)
-                .iter()
-                .all(|h| h.device.is_none())
-        );
+        assert!(save_overrides(&list, &saved, &list).iter().all(|h| h.device.is_none()));
         saved.pop();
         let list = effective(Some(saved), &slots);
         assert_eq!(
@@ -793,7 +780,8 @@ mod tests {
             Err("hotkey_conflict:open_window".into())
         );
         let custom = hk(action, &["Ctrl", "Shift", "V"], true);
-        let saved = save_overrides(&[old], Some(vec![custom.clone()]), &slots);
+        let previous = effective(Some(vec![custom.clone()]), &slots);
+        let saved = save_overrides(&[old], std::slice::from_ref(&custom), &previous);
         let bindings = bindings(&effective(Some(saved), &slots), None);
         let chord = Chord::parse(&custom.keys).unwrap();
         assert_eq!(
@@ -1122,14 +1110,16 @@ mod tests {
                 .count(),
             3
         );
+        let saved = save_overrides(&effective, &[], &effective);
+        assert!(saved.iter().all(|h| h.action != HotkeyAction::MovePointerTo));
         assert!(
-            save_overrides(&effective, None, &slots)
+            !saved
                 .iter()
-                .all(|h| h.action != HotkeyAction::MovePointerTo)
+                .any(|h| { display_action(h.action) || h.action == HotkeyAction::OpenClipboardHistory })
         );
         let mut edited = effective.clone();
         edited.iter_mut().find(|h| h.device == Some(a.into())).unwrap().enabled = false;
-        let saved = save_overrides(&edited, None, &slots);
+        let saved = save_overrides(&edited, &[], &effective);
         assert_eq!(
             saved.iter().filter(|h| h.action == HotkeyAction::MovePointerTo).count(),
             1

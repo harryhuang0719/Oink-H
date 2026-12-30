@@ -352,6 +352,15 @@ impl AgentConfig {
         }
     }
 
+    /// Settings includes runtime defaults even when the local file has no hotkey list.
+    pub(crate) fn hotkey_overrides(&self) -> &[crate::api::Hotkey] {
+        if self.envelope["local"]["hotkeys"].is_array() {
+            self.settings.hotkeys.as_deref().unwrap_or_default()
+        } else {
+            &[]
+        }
+    }
+
     pub fn settings_path(&self) -> PathBuf {
         self.data_dir.join(SETTINGS_FILE)
     }
@@ -1714,7 +1723,7 @@ mod tests {
             entry.keys = keys.iter().map(|s| s.to_string()).collect();
         }
         crate::hotkeys::validate_edits(&projected, &previous).unwrap();
-        let saved = crate::hotkeys::save_overrides(&projected, loaded.settings.hotkeys.clone(), &slots);
+        let saved = crate::hotkeys::save_overrides(&projected, loaded.hotkey_overrides(), &previous);
         loaded
             .update_local(&serde_json::json!({"hotkeys":&saved}), |s| {
                 s.hotkeys = Some(saved.clone())
@@ -1724,7 +1733,7 @@ mod tests {
         let reloaded = AgentConfig::load_from(dir.path()).unwrap();
         assert_eq!(reloaded.settings.hotkeys.as_ref(), Some(&saved));
         assert!(old.iter().all(|h| saved.contains(h)));
-        let older_client = crate::hotkeys::save_overrides(&old, reloaded.settings.hotkeys, &slots);
+        let older_client = crate::hotkeys::save_overrides(&old, reloaded.hotkey_overrides(), &projected);
         assert!(
             projected
                 .iter()

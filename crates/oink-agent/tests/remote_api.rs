@@ -498,6 +498,44 @@ fn unrelated_input_preferences_preserve_saved_hotkeys_without_projected_defaults
 }
 
 #[test]
+fn clipboard_history_reserves_only_saved_shortcuts_for_older_clients() {
+    use serde_json::{Value, json};
+    let _scenario = test_watchdog::Scenario::new(
+        module_path!(),
+        "clipboard_history_reserves_only_saved_shortcuts_for_older_clients",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let node = rt.block_on(start(dir.path()));
+    let server = rt.block_on(Server::start(node.clone())).unwrap();
+    let remote = RemoteApi::new(dir.path());
+    let write = |keys: Value| remote.set_input_settings(serde_json::from_value(json!({"hotkeys":keys})).unwrap());
+    let old = json!({"action":"open_window","keys":["Ctrl","Alt","V"],"enabled":true});
+    write(json!([old])).unwrap();
+    let projected = remote.input_settings().unwrap().hotkeys;
+    assert!(projected.iter().any(|h| {
+        h.action == oink_agent::api::HotkeyAction::OpenClipboardHistory && !h.enabled && h.keys.is_empty()
+    }));
+    let history = json!({"action":"open_clipboard_history","keys":["Ctrl","Shift","V"],"enabled":true});
+    write(json!([old, history])).unwrap();
+    let collision = json!({"action":"open_window","keys":["Ctrl","Shift","V"],"enabled":true});
+    assert!(matches!(
+        write(json!([collision])),
+        Err(ApiError::InvalidArgument { .. })
+    ));
+    let changed = json!({"action":"open_window","keys":["Ctrl","Shift","W"],"enabled":true});
+    write(json!([changed])).unwrap();
+    rt.block_on(server.close());
+    rt.block_on(node.shutdown());
+    let loaded = oink_agent::config::AgentConfig::load_from(dir.path()).unwrap();
+    assert_eq!(
+        serde_json::to_value(loaded.settings.hotkeys).unwrap(),
+        json!([changed, history])
+    );
+    rt.shutdown_timeout(Duration::from_millis(200));
+}
+
+#[test]
 fn tolerant_settings_startup_preserves_files_and_reports_local_issues() {
     test_watchdog::run(
         module_path!(),

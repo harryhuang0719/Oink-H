@@ -1688,8 +1688,19 @@ impl AgentApi for Node {
         // Released 0.3.3 configurations can contain conflicting local
         // shortcuts after a group merge. Reject bad shortcut edits, but do not
         // let existing shortcut damage veto an unrelated preference patch.
-        if patch.value().get("hotkeys").is_some() {
+        let saved_hotkeys = if patch.value().get("hotkeys").is_some() {
             let previous = self.effective_hotkeys();
+            // Older clients omit history altogether. Only an actual assignment
+            // can reserve a chord for them, not a suggestion they never saw.
+            if !s.hotkeys.iter().any(|h| h.action == HotkeyAction::OpenClipboardHistory) {
+                s.hotkeys.extend(
+                    lock(&self.inner.config)
+                        .hotkey_overrides()
+                        .iter()
+                        .filter(|h| h.action == HotkeyAction::OpenClipboardHistory)
+                        .cloned(),
+                );
+            }
             crate::hotkeys::validate_edits(&s.hotkeys, &previous).map_err(invalid)?;
             let state = self.profile_snapshot().map_err(|e| invalid(e.message))?;
             for h in s.hotkeys.iter().filter(|h| !previous.contains(h)) {
@@ -1712,7 +1723,14 @@ impl AgentApi for Node {
                 h.action != HotkeyAction::SwitchLayout
                     || state.profiles.iter().any(|p| Some(&p.id) == h.profile.as_ref())
             });
-        }
+            Some(crate::hotkeys::save_overrides(
+                &s.hotkeys,
+                lock(&self.inner.config).hotkey_overrides(),
+                &previous,
+            ))
+        } else {
+            None
+        };
         // InputSettings is flat; explicit local overrides use the durable routing path.
         // Preserve an explicit choice equal to the default without pinning siblings.
         let mut local_patch = patch.value();
@@ -1737,14 +1755,9 @@ impl AgentApi for Node {
         }
         // Getter-only defaults and platform filtering are not edits to the saved
         // list. Materialize overrides only when this patch explicitly edits it.
-        let saved_hotkeys = if local_patch.get("hotkeys").is_some() {
-            let slots = self.link_config()?.applied().pointer_slots.clone();
-            let saved = crate::hotkeys::save_overrides(&s.hotkeys, self.settings().hotkeys, &slots);
-            local_patch["hotkeys"] = serde_json::to_value(&saved).map_err(|e| invalid(e.to_string()))?;
-            Some(saved)
-        } else {
-            None
-        };
+        if let Some(saved) = &saved_hotkeys {
+            local_patch["hotkeys"] = serde_json::to_value(saved).map_err(|e| invalid(e.to_string()))?;
+        }
         self.edit_local_input_settings(&local_patch, |candidate| {
             let routing = &mut candidate.routing;
             routing.mac_scroll_feel = s.mac_scroll_feel;
