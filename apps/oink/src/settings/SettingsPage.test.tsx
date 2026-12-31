@@ -487,6 +487,10 @@ it.each([
   expect(row.querySelector('.setp__unlock-on')).toBeNull();
 });
 
+// The page and Testing Library both register intervals. Advance the clock
+// instead of assuming the last registered callback belongs to auto unlock.
+const advanceUnlockClock = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
 it('only polls a visible auto unlock row and stops when filtered out', async () => {
   const read = vi.spyOn(backend, 'autoUnlockStatus').mockResolvedValue({ enabled: false, failure: null, windows_hello_only: false });
   let visible!: (value: boolean) => void;
@@ -504,14 +508,14 @@ it('only polls a visible auto unlock row and stops when filtered out', async () 
     expect(read).not.toHaveBeenCalled();
     await act(async () => visible(true));
     expect(read).toHaveBeenCalledOnce();
-    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await advanceUnlockClock(1000);
     expect(read).toHaveBeenCalledTimes(2);
     act(() => visible(false));
-    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    await advanceUnlockClock(10000);
     expect(read).toHaveBeenCalledTimes(2);
     await act(async () => visible(true));
     rerender(view('mac', 'nosuchsetting'));
-    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    await advanceUnlockClock(10000);
     expect(read).toHaveBeenCalledTimes(3);
   } finally { vi.useRealTimers(); vi.stubGlobal('IntersectionObserver', undefined); }
 });
@@ -519,41 +523,46 @@ it('only polls a visible auto unlock row and stops when filtered out', async () 
 it('disables Windows auto-unlock enablement with a Hello-only tooltip and polls every second', async () => {
   setLanguage('zh-Hans');
   let helloOnly = true;
-  vi.spyOn(backend, 'autoUnlockStatus').mockImplementation(async () => ({ enabled: false, failure: null, windows_hello_only: helloOnly }));
-  const interval = vi.spyOn(window, 'setInterval');
-  const clear = vi.spyOn(window, 'clearInterval');
-  const { container, unmount } = render(view('win'));
-  const row = container.querySelector<HTMLElement>('[data-item="autoUnlock"]')!;
-  await within(row).findByRole('button', { name: '启用' });
-  await waitFor(() => expect((within(row).getByRole('button', { name: '启用' }) as HTMLButtonElement).disabled).toBe(true));
-  const enable = within(row).getByRole('button', { name: '启用' });
-  expect(interval).toHaveBeenCalledWith(expect.any(Function), 1000);
-  fireEvent.pointerEnter(enable.parentElement!);
-  expect((await within(document.body).findByRole('tooltip')).textContent).toContain('请先在系统设置中关闭“仅允许 Windows Hello 登录”');
+  const read = vi.spyOn(backend, 'autoUnlockStatus').mockImplementation(async () => ({ enabled: false, failure: null, windows_hello_only: helloOnly }));
+  vi.useFakeTimers();
+  try {
+    const { container, unmount } = render(view('win'));
+    const row = container.querySelector<HTMLElement>('[data-item="autoUnlock"]')!;
+    const enable = () => within(row).getByRole('button', { name: '启用' }) as HTMLButtonElement;
+    await advanceUnlockClock(0);
+    expect(enable().disabled).toBe(true);
+    fireEvent.pointerEnter(enable().parentElement!);
 
-  helloOnly = false;
-  const refresh = interval.mock.calls.at(-1)?.[0] as (() => void) | undefined;
-  expect(refresh).toBeDefined();
-  refresh!();
-  await waitFor(() => expect((within(row).getByRole('button', { name: '启用' }) as HTMLButtonElement).disabled).toBe(false));
-  unmount();
-  expect(clear).toHaveBeenCalled();
+    helloOnly = false;
+    await advanceUnlockClock(999);
+    expect(read).toHaveBeenCalledOnce();
+    expect(enable().disabled).toBe(true);
+    expect(within(document.body).getByRole('tooltip').textContent).toContain('请先在系统设置中关闭“仅允许 Windows Hello 登录”');
+    await advanceUnlockClock(1);
+    expect(enable().disabled).toBe(false);
+
+    unmount();
+    await advanceUnlockClock(1000);
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); }
 });
 
 it('shows the Hello-only warning while enabled and restores the saved failure after it is turned off', async () => {
   setLanguage('zh-Hans');
   let status: AutoUnlockStatus = { enabled: true, failure: 'password_incorrect', windows_hello_only: true };
   vi.spyOn(backend, 'autoUnlockStatus').mockImplementation(async () => status);
-  const interval = vi.spyOn(window, 'setInterval');
-  const { container } = render(view('win'));
-  const row = container.querySelector<HTMLElement>('[data-item="autoUnlock"]')!;
-  await waitFor(() => expect(row.querySelector('.ok-row__desc')?.textContent).toBe('自动解锁不可用：请在系统设置中关闭“仅允许 Windows Hello 登录”'));
-  expect(row.querySelector('.setp__unlock-failed')).not.toBeNull();
+  vi.useFakeTimers();
+  try {
+    const { container } = render(view('win'));
+    const row = container.querySelector<HTMLElement>('[data-item="autoUnlock"]')!;
+    await advanceUnlockClock(0);
+    expect(row.querySelector('.ok-row__desc')?.textContent).toBe('自动解锁不可用：请在系统设置中关闭“仅允许 Windows Hello 登录”');
+    expect(row.querySelector('.setp__unlock-failed')).not.toBeNull();
 
-  status = { ...status, windows_hello_only: false };
-  const refresh = interval.mock.calls.at(-1)?.[0] as (() => void) | undefined;
-  refresh!();
-  await waitFor(() => expect(row.querySelector('.ok-row__desc')?.textContent).toBe('上次解锁失败：密码错误，请修改密码'));
+    status = { ...status, windows_hello_only: false };
+    await advanceUnlockClock(1000);
+    expect(row.querySelector('.ok-row__desc')?.textContent).toBe('上次解锁失败：密码错误，请修改密码');
+  } finally { vi.useRealTimers(); }
 });
 
 
