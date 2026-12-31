@@ -558,6 +558,7 @@ pub fn diagnostic() -> String {
 }
 /// A real domain transition invalidates the previous publication result.
 pub fn domain_changed() {
+    DOMAIN_USABLE.store(false, Ordering::Release);
     if STARTUP.result() == Some(true) {
         let mut diagnostic = DIAGNOSTIC.lock().unwrap_or_else(|e| e.into_inner());
         diagnostic.reason = FileProviderReason::DomainEnabled;
@@ -610,6 +611,11 @@ fn record_result<T>(result: &Result<T, ClipboardError>) {
             tracing::warn!(operation = "publish", %reason, %cause, "File Provider publication failed");
         }
         DEMAND_CHANGED.notify_one();
+    }
+    // A real publication succeeded even if the observed domain flags never
+    // changed. Give parked cleanup another opportunity without gating the paste.
+    if result.is_ok() {
+        placeholders::retry_retirements();
     }
 }
 #[track_caller]
@@ -879,10 +885,19 @@ pub fn spare_status() -> PreparationTiming {
     timing
 }
 pub fn domain_usable() {
-    DOMAIN_USABLE.store(true, Ordering::Release);
-    start_spare();
-    placeholders::retry_retirements();
-    placeholders::start();
+    on_domain_available(&DOMAIN_USABLE, || {
+        start_spare();
+        placeholders::retry_retirements();
+        placeholders::start();
+    });
+}
+// Focus, drag safety and config wakes all replay the last observation. They
+// aren't evidence that an unavailable helper recovered. Foreground publication
+// and bridge initialization still start their own work independently.
+fn on_domain_available(usable: &AtomicBool, start: impl FnOnce()) {
+    if !usable.swap(true, Ordering::AcqRel) {
+        start();
+    }
 }
 fn start_spare() {
     if !DOMAIN_USABLE.load(Ordering::Acquire) || !matches!(BRIDGE.get(), Some(Ok(_))) {

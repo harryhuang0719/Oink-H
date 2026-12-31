@@ -1,5 +1,4 @@
-//! Keep a burst of desktop RTP packets in the kernel while the receiver is
-//! descheduled. This adds no playout delay: the reader still drains immediately.
+//! Per-connection WebRTC tuning. Never change timers on the agent runtime.
 use socket2::SockRef;
 use std::{
     future::Future,
@@ -17,7 +16,39 @@ use webrtc::runtime::{
 const RECEIVE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug)]
-pub(super) struct ViewerRuntime;
+pub(super) enum MediaRuntime {
+    Viewer,
+    #[cfg(target_os = "macos")]
+    Source,
+}
+
+// At 128 Mbit/s one MTU takes about 75 us. Tokio rounds those deadlines
+// to its millisecond clock, releasing many packets at once. Let macOS wake
+// the sender in small groups instead. Only arm when the driver actually
+// polls this sleep: another ready RTP event may win the select first.
+#[cfg(target_os = "macos")]
+async fn short_sleep(duration: Duration) {
+    use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
+
+    if duration.is_zero() {
+        return;
+    }
+    let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(DispatchQoS::UserInitiated));
+    let when = DispatchTime::NOW.time(duration.as_nanos().max(200_000) as i64);
+    // Each wait owns its completion. A cancelled alarm has no way to
+    // release a later wait or keep the connection alive.
+    let (wake, elapsed) = tokio::sync::oneshot::channel();
+    if queue
+        .after(when, move || {
+            let _ = wake.send(());
+        })
+        .is_ok()
+    {
+        let _ = elapsed.await;
+    } else {
+        tokio::time::sleep(duration).await;
+    }
+}
 
 fn size_receive_buffer(socket: &UdpSocket) -> io::Result<usize> {
     let socket = SockRef::from(socket);
@@ -31,8 +62,12 @@ fn size_receive_buffer(socket: &UdpSocket) -> io::Result<usize> {
 
 // The WebRTC builder creates its own sockets. The runtime is the supported
 // point to tune them on initial bind and again after ICE restarts.
-impl Runtime for ViewerRuntime {
+impl Runtime for MediaRuntime {
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        #[cfg(target_os = "macos")]
+        if matches!(self, Self::Source) {
+            return TokioRuntime.wrap_udp_socket(socket);
+        }
         match size_receive_buffer(&socket) {
             Ok(bytes) => tracing::info!(bytes, "viewer UDP receive buffer"),
             Err(error) => tracing::warn!(%error, "keeping default viewer UDP receive buffer"),
@@ -67,6 +102,10 @@ impl Runtime for ViewerRuntime {
     }
 
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        #[cfg(target_os = "macos")]
+        if matches!(self, Self::Source) && duration < Duration::from_millis(1) {
+            return Box::pin(short_sleep(duration));
+        }
         TokioRuntime.sleep(duration)
     }
 

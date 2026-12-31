@@ -1361,11 +1361,11 @@ static void encoded_callback(void *output, void *source, OSStatus status, VTEnco
         [capture encoded:sample status:status flags:flags context:(OinkFrameContext *)source];
         atomic_fetch_sub(&capture->inFlight, 1);
         free(source);
-        // No dispatch in steady state. If a picture was blocked on both slots,
-        // wake it on completion instead of waiting up to another timer period.
+        // A fresh picture can use either slot. A requested IDR of a retained
+        // surface must wait for the last outstanding encode, not the next tick.
         if (atomic_load(&capture->waitingForSlot) && atomic_exchange(&capture->waitingForSlot, false)) {
             dispatch_async(capture.queue, ^{
-                if (capture->picture.fresh) [capture encodeLatest];
+                if (capture->picture.fresh || atomic_load(&capture->forceKeyframe)) [capture encodeLatest];
             });
         }
     }
@@ -1779,7 +1779,14 @@ static OSStatus set_burst_limit(VTCompressionSessionRef encoder, int64_t bitrate
     if (repeat) {
         // Leave room for the first update after idle. A recovery request on a
         // static screen must not have to wait for the next keepalive.
-        if (!oink_video_repeat_due(pts_us - previous_us, atomic_load(&inFlight), atomic_load(&forceKeyframe))) return;
+        bool requested = atomic_load(&forceKeyframe);
+        if (!oink_video_repeat_due(pts_us - previous_us, atomic_load(&inFlight), requested)) {
+            if (!requested) return;
+            // Arm before rechecking: the last callback can finish concurrently.
+            atomic_store(&waitingForSlot, true);
+            if (atomic_load(&inFlight)) return;
+            atomic_store(&waitingForSlot, false);
+        }
     } else {
         uint64_t previous = self.freshSlotUs;
         uint64_t submittedUs = self.freshSubmittedUs;
@@ -2177,7 +2184,12 @@ void oink_video_viewer_visible(void *handle, bool visible) {
 }
 void oink_video_keyframe(void *handle) {
     OinkDisplayCapture *capture = (__bridge OinkDisplayCapture *)handle;
-    if (capture) atomic_store(&capture->forceKeyframe, true);
+    if (!capture || atomic_exchange(&capture->forceKeyframe, true)) return;
+    // A static desktop may never produce another SCK callback. Coalesce
+    // requests and let a fresh picture consume the request first if it wins.
+    dispatch_async(capture.queue, ^{
+        if (atomic_load(&capture->forceKeyframe)) [capture encodeLatest];
+    });
 }
 void oink_video_stop(void *handle) {
     @autoreleasepool {

@@ -365,6 +365,7 @@ impl Sender {
                 .with_media_engine(media_engine)
                 .with_interceptor_registry(registry)
                 .with_handler(Arc::new(Handler(Arc::clone(&state))))
+                .with_runtime(Arc::new(crate::runtime::MediaRuntime::Source))
                 .with_setting_engine(media_settings())
                 .with_data_channel_send_buffer_limit(CURSOR_BUFFER_LIMIT)
                 // One kernel-selected route to the authenticated peer; never expand
@@ -1900,6 +1901,7 @@ impl FrameRate {
         now: Instant,
         interval: Duration,
         network: Pressure,
+        limit: DisplayPace,
     ) -> Option<(u32, DisplayPace)> {
         if self
             .playback
@@ -1916,8 +1918,10 @@ impl FrameRate {
         let demand = pictures.min(expected);
         // There can be two frames in flight. A long callback alone does not
         // mean the encoder fell behind; require lost throughput as well.
-        let behind = encoded.saturating_sub(repeats) * 10 < demand * 9;
-        let slow = mean_encode_us(a, b) * u64::from(self.target) > 1_000_000;
+        let fresh_encoded = encoded.saturating_sub(repeats);
+        let encode_us = mean_encode_us(a, b);
+        let behind = fresh_encoded * 10 < demand * 9;
+        let slow = encode_us * u64::from(self.target) > 1_000_000;
         let encoder = drops >= 2 || (behind && (busy * 20 >= demand.max(1) || slow));
         if demand < 12 {
             self.stressed = None;
@@ -1961,11 +1965,29 @@ impl FrameRate {
         }
         self.stressed = None;
         let sent = b.sent.saturating_sub(a.sent);
+        // During a network downshift the capture pacer can coalesce several
+        // updates into one slot. Probe against the work actually admitted, not
+        // all WindowServer updates, only on a clean, fully demanded link.
+        let probe = if limit == DisplayPace::Network
+            && self.target < self.requested
+            && pictures >= expected
+            && repeats == 0
+            && busy == 0
+            && b.packets > a.packets
+            && b.repairs == a.repairs
+            && b.keyframe_requests == a.keyframe_requests
+            && b.skipped == a.skipped
+            && b.overflows == a.overflows
+            && encode_us * u64::from(self.requested) <= 1_000_000
+        {
+            demand.min(b.capture.submitted.saturating_sub(a.capture.submitted))
+        } else {
+            demand
+        };
         if network != Pressure::Clear
             || self.overloaded_reports > 0
-            || demand * 4 < expected * 3
-            || behind
-            || sent * 10 < demand * 9
+            || probe * 4 < expected * 3
+            || fresh_encoded.min(sent) * 10 < probe * 9
             || drops != 0
             || busy * 20 >= demand
         {
@@ -1985,7 +2007,7 @@ impl FrameRate {
             .min(self.requested);
         // Two in-flight frames can sustain more than one encoded frame per
         // callback latency. Still leave headroom at the proposed cadence.
-        if mean_encode_us(a, b) * u64::from(next) > 1_800_000 {
+        if encode_us * u64::from(next) > 1_800_000 {
             self.stable = 0;
             return None;
         }
@@ -2457,7 +2479,7 @@ impl RateMonitor {
         elapsed: Duration,
     ) -> Option<(u32, DisplayPace)> {
         let pressure = self.budget.take_pressure(now);
-        self.cadence.observe(a, b, now, elapsed, pressure)
+        self.cadence.observe(a, b, now, elapsed, pressure, self.limit)
     }
 
     fn restore_quality(&mut self, schedule: impl FnOnce(u32) -> Result<()>) {
@@ -2722,6 +2744,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for MediaObserver {
             if self.discard_picture {
                 return Ok(());
             }
+            // An affordable original is ready on this very write. The RTC
+            // driver rate-limits successive immediate timeouts, which can
+            // otherwise park a small picture behind an extra timer turn.
+            // Drain the same FIFO at the packet's actual enqueue instant;
+            // a depleted bucket keeps its normal wakeup and burst cap.
+            let now = packet.now;
+            self.pacer.handle_write(packet)?;
+            return self.pacer.handle_timeout(now);
         }
         self.pacer.handle_write(packet)
     }
@@ -2904,7 +2934,14 @@ mod tests {
         let mut control = FrameRate::default();
         let now = Instant::now();
         let sample = |state: &mut FrameRate, current| {
-            state.observe(VideoCounters::default(), current, now, FEEDBACK_WINDOW, Pressure::Clear)
+            state.observe(
+                VideoCounters::default(),
+                current,
+                now,
+                FEEDBACK_WINDOW,
+                Pressure::Clear,
+                DisplayPace::Encoder,
+            )
         };
         assert_eq!(pacing_bps(60), BASE_PACING_BPS);
         assert_eq!(pacing_bps(120), BASE_PACING_BPS * 2);
@@ -2970,6 +3007,7 @@ mod tests {
                 at,
                 FEEDBACK_WINDOW,
                 Pressure::Clear,
+                DisplayPace::Viewer,
             )
         };
         control.feedback(u32::MAX, true, now);
@@ -3315,6 +3353,65 @@ mod tests {
             assert_eq!(replay.second(7, 9), (prior, 60));
             assert_eq!(replay.second(10, 8), (prior, 60));
             assert_eq!(replay.second(6, 7), (prior + 10, 60));
+        }
+    }
+
+    #[test]
+    fn clean_coalesced_motion_can_recover_the_network_cap_but_not_mask_a_stall() {
+        // Two one-second Mac windows at 180 Hz, reduced to 45 fps. Captures
+        // arrived in clumps; the encoder and the wire kept up with admissions.
+        let mut first = motion(58, 36, 0);
+        first.capture.submitted = 37;
+        first.packets = 45;
+        let mut second = motion(53, 37, 0);
+        second.capture.submitted = 36;
+        second.packets = 558;
+        let replay = |limit, last, pressure| {
+            let mut rates = RateMonitor::default();
+            rates.cadence.reset(60);
+            rates.set_cadence(45, limit, |_| Ok(()));
+            let now = Instant::now();
+            assert_eq!(
+                rates.adjust(VideoCounters::default(), first, now, FEEDBACK_WINDOW),
+                None
+            );
+            rates.budget.period = pressure;
+            rates.adjust(VideoCounters::default(), last, now + FEEDBACK_WINDOW, FEEDBACK_WINDOW)
+        };
+        assert_eq!(
+            replay(DisplayPace::Network, second, Pressure::Clear),
+            Some((60, DisplayPace::Steady))
+        );
+        for limit in [DisplayPace::Encoder, DisplayPace::Viewer] {
+            assert_eq!(replay(limit, second, Pressure::Clear), None);
+        }
+        assert_eq!(replay(DisplayPace::Network, second, Pressure::Hold), None);
+        let mut idle = second;
+        idle.capture.repeated = 4;
+        let mut busy = second;
+        busy.capture.encoder_busy = 1;
+        let mut missed = second;
+        missed.capture.encoded = 27;
+        let mut slow = second;
+        slow.capture.encode_time_us = 37 * 18_000;
+        for stalled in [
+            idle,
+            busy,
+            missed,
+            slow,
+            motion(58, 30, 0),
+            motion(39, 35, 0),
+            VideoCounters { sent: 24, ..second },
+            VideoCounters { repairs: 1, ..second },
+            VideoCounters {
+                keyframe_requests: 1,
+                ..second
+            },
+            VideoCounters { packets: 0, ..second },
+            VideoCounters { skipped: 1, ..second },
+            VideoCounters { overflows: 1, ..second },
+        ] {
+            assert_eq!(replay(DisplayPace::Network, stalled, Pressure::Clear), None);
         }
     }
 
@@ -4120,13 +4217,35 @@ mod tests {
                     })
                     .unwrap();
             }
-            assert_eq!(observer.poll_timeout(), Some(now));
+            // No driver timer is needed for the funded prefix. An overdue
+            // timer must not mint a second burst at the same instant.
+            for seq in 0..24 {
+                let packet = observer.poll_write().expect("funded RTP parked until timeout");
+                let Packet::Rtp(rtp) = packet.message.packet else {
+                    panic!("expected RTP")
+                };
+                assert_eq!(rtp.header.sequence_number, index as u16 * 32 + seq);
+                assert_eq!(packet.now, now);
+            }
+            assert!(observer.poll_write().is_none());
+            assert!(observer.poll_timeout().is_some_and(|deadline| deadline > now));
             observer.handle_timeout(now).unwrap();
-            assert_eq!(std::iter::from_fn(|| observer.poll_write()).count(), 24);
-            observer.handle_timeout(now + Duration::from_micros(512)).unwrap();
-            assert_eq!(std::iter::from_fn(|| observer.poll_write()).count(), expected_tail);
-            observer.handle_timeout(now + Duration::from_millis(1)).unwrap();
-            assert_eq!(std::iter::from_fn(|| observer.poll_write()).count(), 8 - expected_tail);
+            assert!(observer.poll_write().is_none());
+            let mut seq = index as u16 * 32 + 24;
+            for (us, count) in [(512, expected_tail), (1000, 8 - expected_tail)] {
+                let at = now + Duration::from_micros(us);
+                observer.handle_timeout(at).unwrap();
+                for _ in 0..count {
+                    let packet = observer.poll_write().expect("missing paced RTP");
+                    let Packet::Rtp(rtp) = packet.message.packet else {
+                        panic!("expected RTP")
+                    };
+                    assert_eq!(rtp.header.sequence_number, seq);
+                    assert_eq!(packet.now, at);
+                    seq += 1;
+                }
+                assert!(observer.poll_write().is_none());
+            }
             assert!(observer.poll_timeout().is_none());
         }
     }

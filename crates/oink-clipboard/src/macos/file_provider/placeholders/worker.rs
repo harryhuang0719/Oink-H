@@ -18,24 +18,32 @@ pub fn configure_placeholder_pool(enabled: bool, background_allowed: bool) {
             SETTING_EPOCH.fetch_add(1, Ordering::AcqRel);
             ENABLED.store(enabled, Ordering::Release);
         }
-        pool.configure(enabled, background_allowed)
+        reconfigure(&mut pool, enabled, background_allowed)
     };
-    retire(retired);
-    retry_retirements();
-    start();
+    if let Some(retired) = retired {
+        retire(retired);
+        start();
+    }
+}
+// A transition may grant permission to refill without retiring anything.
+// Replaying the same permission must not restart a failed preparation.
+fn reconfigure(pool: &mut Pool, enabled: bool, background_allowed: bool) -> Option<Vec<String>> {
+    let previous = pool.generation;
+    let retired = pool.configure(enabled, background_allowed);
+    (pool.generation != previous).then_some(retired)
 }
 /// Snapshot of available stock and background work; does not consume a parent.
 pub fn placeholder_pool_status() -> PlaceholderPoolStatus {
     let mut status = POOL.lock().unwrap().status(0);
     let jobs = RETIREMENTS.lock().unwrap();
-    status.cleanup_pending = (jobs.queued.len() + jobs.failed.difference(&jobs.queued).count()) as u32;
+    status.cleanup_pending = jobs.queued.len() as u32;
     status
 }
 pub fn placeholder_status() -> PlaceholderTiming {
     let mut timing = PlaceholderTiming::default();
     POOL.lock().unwrap().observe(&mut timing);
     let jobs = RETIREMENTS.lock().unwrap();
-    timing.cleanup_pending = (jobs.queued.len() + jobs.failed.difference(&jobs.queued).count()) as u32;
+    timing.cleanup_pending = jobs.queued.len() as u32;
     timing
 }
 
@@ -306,52 +314,104 @@ fn prepare(generation: u64) -> bool {
     again
 }
 
+enum Retirement {
+    Withdraw(String),
+    Confirm(String),
+}
+
 #[derive(Default)]
 struct Retirements {
     worker: bool,
-    pending: VecDeque<String>,
+    // Keep one identity across local withdrawal, OS confirmation and failures.
     queued: HashSet<String>,
-    failed: HashSet<String>,
+    pending: VecDeque<String>,
+    withdrawn: VecDeque<String>,
+    failed: Vec<String>,
+    consecutive_failures: u8,
+}
+impl Retirements {
+    fn enqueue(&mut self, keys: Vec<String>) -> bool {
+        for key in keys {
+            if self.queued.insert(key.clone()) {
+                self.pending.push_back(key);
+            }
+        }
+        self.start()
+    }
+    fn resume(&mut self) -> bool {
+        self.consecutive_failures = 0;
+        self.pending.extend(self.failed.drain(..));
+        self.start()
+    }
+    fn start(&mut self) -> bool {
+        if self.worker || (self.pending.is_empty() && !self.can_confirm()) {
+            return false;
+        }
+        self.worker = true;
+        true
+    }
+    // One bad ledger must not block the next identity. Two consecutive
+    // rejections park the helper lane, including a large startup backlog.
+    // Continue withdrawing local catalogs even when the helper is down.
+    fn can_confirm(&self) -> bool {
+        self.consecutive_failures < 2 && !self.withdrawn.is_empty()
+    }
+    fn next(&mut self) -> Option<Retirement> {
+        if self.can_confirm() {
+            Some(Retirement::Confirm(self.withdrawn.pop_front().unwrap()))
+        } else if let Some(key) = self.pending.pop_front() {
+            Some(Retirement::Withdraw(key))
+        } else {
+            self.worker = false;
+            None
+        }
+    }
+    fn finish(&mut self, job: Retirement, failure: Option<FileProviderReason>) {
+        match job {
+            Retirement::Withdraw(key) if failure.is_none() => {
+                self.withdrawn.push_back(key);
+                return;
+            }
+            Retirement::Withdraw(key) => self.failed.push(key),
+            Retirement::Confirm(key) if failure.is_some() => {
+                self.consecutive_failures += 1;
+                self.failed.push(key);
+            }
+            Retirement::Confirm(key) => {
+                self.consecutive_failures = 0;
+                self.queued.remove(&key);
+            }
+        }
+        super::super::record_placeholder_cleanup(self.queued.len(), failure);
+    }
 }
 static RETIREMENTS: std::sync::LazyLock<Mutex<Retirements>> = std::sync::LazyLock::new(Mutex::default);
 pub(crate) fn retire(keys: Vec<String>) {
-    if keys.is_empty() {
-        return;
+    if !keys.is_empty() && RETIREMENTS.lock().unwrap().enqueue(keys) {
+        start_retirements();
     }
-    let mut jobs = RETIREMENTS.lock().unwrap();
-    for key in keys {
-        if jobs.queued.insert(key.clone()) {
-            jobs.pending.push_back(key);
-        }
+}
+pub(crate) fn retry_retirements() {
+    if RETIREMENTS.lock().unwrap().resume() {
+        start_retirements();
     }
-    if jobs.worker {
-        return;
-    }
-    jobs.worker = true;
-    drop(jobs);
+}
+fn start_retirements() {
     std::thread::spawn(|| {
         loop {
-            let key = {
-                let mut jobs = RETIREMENTS.lock().unwrap();
-                let Some(key) = jobs.pending.pop_front() else {
-                    jobs.worker = false;
-                    return;
-                };
-                key
+            let Some(job) = RETIREMENTS.lock().unwrap().next() else {
+                return;
             };
-            let result = retire_one(&key);
-            let mut jobs = RETIREMENTS.lock().unwrap();
-            jobs.queued.remove(&key);
-            if result.is_err() {
-                jobs.failed.insert(key);
-            } else {
-                jobs.failed.remove(&key);
-            }
-            super::super::record_placeholder_cleanup(jobs.failed.len(), result.as_ref().err().map(failure_reason));
+            let result = match &job {
+                Retirement::Withdraw(key) => withdraw(key),
+                Retirement::Confirm(key) => confirm_removal(key),
+            };
+            let failure = result.as_ref().err().map(failure_reason);
+            RETIREMENTS.lock().unwrap().finish(job, failure);
         }
     });
 }
-fn retire_one(key: &str) -> Result<(), ClipboardError> {
+fn withdraw(key: &str) -> Result<(), ClipboardError> {
     let root = CONTAINER.get().ok_or_else(|| error("container unavailable"))?;
     let deadline = Instant::now() + MANAGER_TIMEOUT;
     // Disabling invalidates the writer immediately, but removal must follow its
@@ -377,15 +437,15 @@ fn retire_one(key: &str) -> Result<(), ClipboardError> {
             .map_err(error)?;
         }
     }
+    Ok(())
+}
+fn confirm_removal(key: &str) -> Result<(), ClipboardError> {
+    let root = CONTAINER.get().ok_or_else(|| error("container unavailable"))?;
     manager(&["retire-placeholders", key], Instant::now() + MANAGER_TIMEOUT)?;
     let _storage = STORAGE.lock().unwrap_or_else(|e| e.into_inner());
     let _ = std::fs::remove_file(root.join(format!("{key}.placeholder-tmp")));
-    std::fs::remove_file(ledger).map_err(error)?;
+    std::fs::remove_file(root.join(format!("{key}.placeholder"))).map_err(error)?;
     crate::store::sync_directory(root).map_err(error)
-}
-pub(crate) fn retry_retirements() {
-    let keys = RETIREMENTS.lock().unwrap().failed.iter().cloned().collect();
-    retire(keys);
 }
 pub(crate) fn recover() {
     if let Some(root) = CONTAINER.get() {
@@ -415,6 +475,90 @@ pub(crate) fn complete(root: &std::path::Path, key: &str) -> io::Result<()> {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_placeholder_refill_waits_for_a_new_permission_or_demand() {
+        let mut pool = Pool::new();
+        let mut attempts = 0;
+        for _ in 0..1000 {
+            if reconfigure(&mut pool, true, true).is_some()
+                && let Some(generation) = pool.start()
+            {
+                attempts += 1;
+                pool.finish(generation, Err(FileProviderReason::RegistrationFailed));
+            }
+        }
+        assert_eq!(attempts, 1);
+        assert_eq!(pool.failure, Some(FileProviderReason::RegistrationFailed));
+        assert!(reconfigure(&mut pool, true, false).is_some());
+        assert!(pool.start().is_none());
+        assert!(reconfigure(&mut pool, true, true).is_some());
+        assert!(pool.start().is_some());
+    }
+
+    #[test]
+    fn repeated_available_observations_do_not_replay_failed_cleanup_or_refill() {
+        let usable = AtomicBool::new(false);
+        let mut jobs = Retirements::default();
+        let mut spares = spare::Pool::new();
+        assert!(jobs.enqueue(vec!["one".into(), "two".into(), "three".into()]));
+        let mut launches = 0;
+        for _ in 0..1000 {
+            on_domain_available(&usable, || {
+                if spares.start() {
+                    launches += 1;
+                    spares.finish(Err(FileProviderReason::RegistrationFailed), 1);
+                }
+                jobs.resume();
+            });
+            while let Some(job) = jobs.next() {
+                let failure = matches!(job, Retirement::Confirm(_)).then_some(FileProviderReason::RegistrationFailed);
+                launches += usize::from(failure.is_some());
+                jobs.finish(job, failure);
+            }
+        }
+        assert_eq!(launches, 3);
+        assert_eq!(jobs.queued.len(), 3);
+        assert!(!jobs.worker);
+        assert!(!jobs.enqueue(vec!["one".into()]));
+        assert!(jobs.enqueue(vec!["four".into()]));
+        let job = jobs.next().unwrap();
+        assert!(matches!(&job, Retirement::Withdraw(key) if key == "four"));
+        jobs.finish(job, None);
+        assert!(jobs.next().is_none());
+        assert_eq!(jobs.queued.len(), 4);
+
+        usable.store(false, Ordering::Release);
+        on_domain_available(&usable, || assert!(jobs.resume()));
+        let mut confirmed = HashSet::new();
+        while let Some(job) = jobs.next() {
+            if let Retirement::Confirm(key) = &job {
+                assert!(confirmed.insert(key.clone()));
+            }
+            jobs.finish(job, None);
+        }
+        assert_eq!(confirmed.len(), 4);
+        assert!(jobs.queued.is_empty());
+        assert!(!jobs.resume());
+    }
+
+    #[test]
+    fn isolated_retirement_failure_does_not_starve_other_ledgers() {
+        let mut jobs = Retirements::default();
+        assert!(jobs.enqueue(vec!["bad".into(), "ok".into(), "bad".into(), "last".into()]));
+        while let Some(job) = jobs.next() {
+            let failed = matches!(&job, Retirement::Confirm(key) if key == "bad");
+            jobs.finish(job, failed.then_some(FileProviderReason::RegistrationFailed));
+        }
+        assert_eq!(jobs.queued.len(), 1);
+        assert!(jobs.queued.contains("bad"));
+        assert!(jobs.resume());
+        assert!(!jobs.resume());
+        while let Some(job) = jobs.next() {
+            jobs.finish(job, None);
+        }
+        assert!(jobs.queued.is_empty());
+    }
+
     #[test]
     fn background_waits_for_foreground_without_cancelling_its_parent() {
         let storage = Arc::new(Mutex::new(()));
