@@ -115,7 +115,8 @@ pub(super) struct Link {
     report_setup_failure: bool,
     report_config_started: Option<Instant>,
     heartbeat: Heartbeat,
-    last_peer_data: Option<Instant>,
+    /// Admitted peer messages, not a substitute for a matching Pong.
+    pub(super) last_peer_data: Option<Instant>,
     cutover: Option<Cutover>,
     addresses: Vec<SocketAddr>,
     next_direct: Instant,
@@ -692,7 +693,7 @@ impl Core {
             report_now,
         );
         link.report_config_started = Some(report_now);
-        tracing::info!(target: "oink_link_diagnostics", kind = "connection_step", peer_id = peer.to_hex().as_str(), operation = diagnostics::hex(&link.hop.connection_id.random).as_str(), stage = "path_install", result = "completed", reason = "none", elapsed_ms = Instant::now().saturating_duration_since(link.installation_deadline - DIAL_BUDGET).as_secs_f64() * 1000., "Path installed");
+        tracing::info!(target: "oink_link_diagnostics", kind = "connection_step", peer_id = peer.to_hex().as_str(), operation = diagnostics::hex(&link.hop.connection_id.random).as_str(), stage = "path_install", result = "completed", reason = "none", elapsed_ms = report_now.saturating_duration_since(link.installation_deadline - DIAL_BUDGET).as_secs_f64() * 1000., "Path installed");
         tracing::info!(target: "oink_link_diagnostics", kind = "connection_step", peer_id = peer.to_hex().as_str(), operation = diagnostics::hex(&link.hop.connection_id.random).as_str(), stage = "config_ready", result = "entered", reason = "none", "Waiting for config handshake");
         self.effects.push_back(Effect::Connected(id));
     }
@@ -724,8 +725,8 @@ impl Core {
                 },
                 "ready",
             );
-            tracing::info!(target: "oink_link_diagnostics", kind = "connection_step", peer_id = link.peer.device_id.to_hex().as_str(), operation = diagnostics::hex(&link.hop.connection_id.random).as_str(), stage = "config_ready", result = "completed", reason = "ready", elapsed_ms = Instant::now().saturating_duration_since(link.installation_deadline - DIAL_BUDGET).as_secs_f64() * 1000., "Config handshake completed");
             let report_now = Instant::now();
+            tracing::info!(target: "oink_link_diagnostics", kind = "connection_step", peer_id = link.peer.device_id.to_hex().as_str(), operation = diagnostics::hex(&link.hop.connection_id.random).as_str(), stage = "config_ready", result = "completed", reason = "ready", elapsed_ms = link.report_config_started.map(|start| report_now.saturating_duration_since(start).as_secs_f64() * 1000.), "Config handshake completed");
             super::timing::record(
                 super::timing::Measurement::Setup(super::timing::Result::Ready),
                 link.report_setup_started,

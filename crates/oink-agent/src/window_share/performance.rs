@@ -26,6 +26,7 @@ struct PacketCount {
 struct NetworkWindow {
     route: (LinkId, u64, u64),
     polled: Instant,
+    viewer_seen: Instant,
     heartbeat: Option<Instant>,
     packets: PacketCount,
     baseline: PacketCount,
@@ -51,6 +52,7 @@ impl NetworkWindow {
             *window = Some(Self {
                 route,
                 polled: now,
+                viewer_seen: now,
                 heartbeat,
                 packets,
                 baseline: packets,
@@ -77,6 +79,21 @@ impl NetworkWindow {
         }
         (rtt.filter(|_| fresh), loss)
     }
+
+    // Pair a viewer report with just one new Pong. The longer-lived panel
+    // snapshot is not a new signal after a route change, idle gap or resize.
+    fn take_viewer<'a>(&mut self, viewer: Option<&'a (Instant, ViewerSample)>) -> Option<&'a ViewerSample> {
+        let (at, sample) = viewer?;
+        if *at <= self.viewer_seen
+            || *at > self.polled
+            || self.polled.duration_since(*at) > NETWORK_EXPIRY
+            || sample.revision != self.route.2
+        {
+            return None;
+        }
+        self.viewer_seen = *at;
+        Some(sample)
+    }
 }
 
 fn direct_rtt(link: &LinkEntry) -> Option<u32> {
@@ -97,8 +114,8 @@ fn visible(view: &WindowSession) -> bool {
 impl Measurements {
     /// A published link snapshot can span more than one tick. A single slow
     /// heartbeat must not count as several congestion events.
-    fn link_sample(&mut self, link: &LinkEntry, revision: u64) -> (Option<u32>, Option<f64>) {
-        NetworkWindow::sample(
+    fn link_sample(&mut self, link: &LinkEntry, revision: u64) -> (Option<u32>, Option<f64>, Option<&ViewerSample>) {
+        let (rtt, loss) = NetworkWindow::sample(
             &mut self.network,
             (link.link, link.route_revision, revision),
             Instant::now(),
@@ -108,7 +125,9 @@ impl Measurements {
                 sent: link.sent_packets,
                 lost: link.lost_packets,
             },
-        )
+        );
+        let viewer = rtt.and_then(|_| self.network.as_mut()?.take_viewer(self.viewer.as_ref()));
+        (rtt, loss, viewer)
     }
 
     fn current(&self, view: &WindowSession, now: Instant) -> DisplayPerformance {
@@ -252,9 +271,9 @@ impl Owner {
             session.metrics.network = None;
             return;
         };
-        let (rtt, loss) = session.metrics.link_sample(link, view.geometry.revision);
+        let (rtt, loss, viewer) = session.metrics.link_sample(link, view.geometry.revision);
         // A poll between Pongs still provides an interval of media counters.
-        sender.update_network(rtt, loss);
+        sender.update_network(rtt, loss, viewer);
     }
 
     pub(super) fn measure_source(&mut self) {
@@ -418,6 +437,46 @@ mod tests {
         assert_eq!(sample(1800, 1500, 103, 2), (None, Some(2.)));
         assert_eq!(sample(4000, 2000, 300, 100), (None, None));
         assert_eq!(sample(4200, 2500, 300, 100), (None, None));
+    }
+
+    #[test]
+    fn playback_evidence_is_consumed_once_on_its_route_and_expires_before_the_panel() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut window = None;
+        let poll = |window: &mut Option<NetworkWindow>, ms, link| {
+            NetworkWindow::sample(
+                window,
+                (LinkId(link), 1, 7),
+                at(ms),
+                Some(at(ms)),
+                Some(67),
+                PacketCount { sent: ms, lost: 0 },
+            )
+        };
+        let report = |ms, revision| {
+            (
+                at(ms),
+                ViewerSample {
+                    revision,
+                    presented_fps_x10: 239,
+                    ..Default::default()
+                },
+            )
+        };
+        poll(&mut window, 0, 1);
+        let sample = report(100, 7);
+        assert_eq!(poll(&mut window, 200, 1).0, Some(67));
+        assert_eq!(window.as_mut().unwrap().take_viewer(Some(&sample)), Some(&sample.1));
+        poll(&mut window, 700, 1);
+        assert!(window.as_mut().unwrap().take_viewer(Some(&sample)).is_none());
+        assert!(window.as_mut().unwrap().take_viewer(Some(&report(600, 6))).is_none());
+        poll(&mut window, 1200, 1);
+        assert!(window.as_mut().unwrap().take_viewer(Some(&report(250, 7))).is_none());
+        assert_eq!(poll(&mut window, 1400, 2), (None, None));
+        poll(&mut window, 1600, 2);
+        assert!(window.as_mut().unwrap().take_viewer(Some(&report(1300, 7))).is_none());
+        assert!(window.as_mut().unwrap().take_viewer(Some(&report(1550, 7))).is_some());
     }
 
     #[test]

@@ -217,6 +217,7 @@ Use matching builds when possible. Older peers may hide controls or measurements
 | 0.9.6 | Install on each device where you want local history. Mac login recovery, app matching and smart arrangement do not require an update to a working 0.9.5 viewer |
 | 0.9.7 | Install on the receiver for its file queue. Update both ends for the full 30-second desktop recovery window; an older peer may still time out at 8 seconds |
 | 0.9.8 | Build 908001 keeps Windows simulated input local by default. Build 908002 fixes cancellation on the receiving device. Update both ends if you transfer files both ways. No re-pairing needed |
+| 0.9.9 (in development) | A brief reconnect no longer downloads a completed small-file batch again on Mac or adds another finished row while the source process, clipboard, permissions and cache remain valid. A new copy still starts a new batch. Incomplete transfers can still resume |
 
 Report problems in [this fork’s Issues](https://github.com/harryhuang0719/Oink-H/issues) with both versions, OS versions, connection type, resolution and steps to reproduce. **Settings → Diagnostics → Save diagnostics** exports local records. Check for sensitive information before posting. Crash and performance reporting is off by default; see [Privacy](PRIVACY.md).
 

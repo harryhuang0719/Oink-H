@@ -1577,6 +1577,38 @@ fn background_retry_failures_are_not_setup_samples() {
 }
 
 #[test]
+fn config_handshake_diagnostics_exclude_path_installation() {
+    use super::super::diagnostics::tests::{Capture, init};
+    use tracing_subscriber::layer::SubscriberExt;
+    init();
+    let mut r = Rig::new(2);
+    r.connect(0, 1);
+    r.pump();
+    let id = r.link(0, 1);
+    let rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(Capture(rows.clone()));
+    tracing::subscriber::with_default(subscriber, || {
+        let started = Instant::now() - Duration::from_millis(139);
+        let link = r.nodes[0].links.get_mut(&id).unwrap();
+        link.report_config_started = Some(started);
+        link.installation_deadline = started - Duration::from_millis(335) + DIAL_BUDGET;
+        let lower = started.elapsed().as_secs_f64() * 1000.;
+        r.nodes[0].set_ready(id);
+        let upper = started.elapsed().as_secs_f64() * 1000.;
+        let rows = rows.lock().unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row.contains(&("stage".into(), "config_ready".into())))
+            .unwrap();
+        let elapsed: f64 = row.iter().find(|(k, _)| k == "elapsed_ms").unwrap().1.parse().unwrap();
+        assert!(
+            (lower..=upper).contains(&elapsed),
+            "config reported {elapsed} ms, expected {lower}..={upper}"
+        );
+    });
+}
+
+#[test]
 fn every_dial_that_reaches_ready_is_a_setup_sample() {
     use super::super::timing::{Measurement, Result as Outcome, tests::capture};
     // A member that became reachable during background retries, and an

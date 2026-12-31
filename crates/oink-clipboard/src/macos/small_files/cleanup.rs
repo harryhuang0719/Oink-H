@@ -2,13 +2,13 @@
 use super::*;
 use crate::cache::{CacheCategory, CacheSize};
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ClipboardIdentity {
     pub name: Option<String>,
     pub key: [u8; 32],
 }
 impl ClipboardIdentity {
-    fn current(&self) -> io::Result<bool> {
+    pub(super) fn current(&self) -> io::Result<bool> {
         super::super::clipboard_key::current(self.name.as_deref()).map(|key| key == self.key)
     }
 }

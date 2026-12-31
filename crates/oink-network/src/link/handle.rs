@@ -48,6 +48,8 @@ pub(super) enum Command {
     ResetN1(LinkId),
     #[cfg(test)]
     InspectConnections(oneshot::Sender<(usize, usize, usize)>),
+    #[cfg(test)]
+    InspectPeerData(LinkId, oneshot::Sender<Option<std::time::Instant>>),
 }
 pub(super) struct Shared {
     pub boot: Boot,

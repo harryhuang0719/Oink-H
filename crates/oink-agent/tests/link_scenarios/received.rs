@@ -68,6 +68,24 @@ impl Drop for ConsumerLease {
     }
 }
 impl NativeFiles for Received {
+    #[cfg(target_os = "macos")]
+    fn cache_is_current(&self) -> bool {
+        let valid = self.stored.lock().unwrap().as_ref().is_some_and(|files| {
+            files.iter().all(|file| {
+                std::fs::metadata(self.path(file.node)).is_ok_and(|meta| meta.is_file() && meta.len() == file.size)
+            })
+        });
+        if let Some(gate) = &self.gate {
+            if let Some(replacement) = gate.copy_during_check.lock().unwrap().take() {
+                replacement.copy(
+                    vec![oink_clipboard::ClipData::Text("new local clipboard".into())],
+                    oink_clipboard::Sensitivity::Normal,
+                );
+            }
+            gate.cache_checks.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        valid
+    }
     fn lease(&self) -> io::Result<oink_clipboard::content::namespace::NativeLease> {
         self.consumers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(Box::new(ConsumerLease(self.consumers.clone())))
@@ -289,6 +307,10 @@ pub struct ReadGate {
     entered: Mutex<Option<std::sync::mpsc::Sender<(u64, PathBuf)>>>,
     resume: Mutex<std::sync::mpsc::Receiver<()>>,
     offsets: Mutex<Vec<u64>>,
+    #[cfg(target_os = "macos")]
+    pub cache_checks: std::sync::atomic::AtomicUsize,
+    #[cfg(target_os = "macos")]
+    pub copy_during_check: Mutex<Option<Arc<oink_test_support::clipboard::FakeClipboard>>>,
 }
 impl ReadGate {
     pub fn new(
@@ -306,6 +328,10 @@ impl ReadGate {
                 entered: Mutex::new(Some(entered)),
                 resume: Mutex::new(resume),
                 offsets: Mutex::default(),
+                #[cfg(target_os = "macos")]
+                cache_checks: Default::default(),
+                #[cfg(target_os = "macos")]
+                copy_during_check: Mutex::default(),
             }),
             ready,
             release,

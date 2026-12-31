@@ -194,6 +194,60 @@ fn prefetch_writes_once_preserves_names_metadata_and_expires_after_24_hours() {
     assert_reclaimed(&first, &scan);
 }
 #[test]
+fn replay_checks_the_whole_cache_without_reading_the_source_or_extending_retention() {
+    let temp = tempfile::tempdir().unwrap();
+    let files = files(vec![file(1, "first", 3), file(2, "second", 3)], b"abc");
+    let policy = policy(temp.path(), files.clone());
+    assert!(!policy.cache_is_current());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let first = path(&policy.resolve(NodeId(1), deadline).unwrap());
+    let second = path(&policy.resolve(NodeId(2), deadline).unwrap());
+    let record = cleanup::load(first.parent().unwrap().parent().unwrap()).unwrap();
+    assert!(policy.cache_is_current());
+    assert!(policy.cache_current_at(record.created_ms + RETENTION_MS).unwrap());
+    assert!(!policy.cache_current_at(record.created_ms + RETENTION_MS + 1).unwrap());
+
+    let saved = temp.path().join("saved");
+    fs::rename(&second, &saved).unwrap();
+    assert!(!policy.cache_is_current(), "one missing root invalidates the batch");
+    fs::write(&second, b"xyz").unwrap();
+    assert!(!policy.cache_is_current(), "same-size replacement is not our file");
+    fs::rename(saved, second).unwrap();
+    assert!(policy.cache_is_current());
+    fs::remove_file(first.parent().unwrap().parent().unwrap().join(RECORD)).unwrap();
+    assert!(!policy.cache_is_current(), "an untracked tree cannot be reused");
+    assert_eq!(files.opened.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_completed_cache_does_not_regain_permission_on_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let files = files(vec![file(1, "file", 3)], b"abc");
+    let sharing = crate::policy::SharingPolicy::new(true);
+    let cache = SmallFiles::new(
+        temp.path().into(),
+        files.clone(),
+        files.roots(),
+        sharing.publication_guard(),
+    );
+    let first = path(
+        &cache
+            .resolve(NodeId(1), Instant::now() + Duration::from_secs(2))
+            .unwrap(),
+    );
+    assert!(cache.cache_is_current());
+    sharing.update(false);
+    sharing.update(true);
+    assert!(!cache.cache_is_current());
+    assert_eq!(
+        fs::read(first).unwrap(),
+        b"abc",
+        "revocation must not delete a completed file"
+    );
+    assert_eq!(files.opened.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn failure_is_terminal_without_url_or_partial_delivery() {
     let root = tempfile::tempdir().unwrap();
     let files = Arc::new(Files {
@@ -371,6 +425,10 @@ fn restart_cleanup_skips_current_clipboard() {
                 .resolve(NodeId(1), Instant::now() + Duration::from_secs(2))
                 .unwrap(),
         );
+        assert!(
+            policy.cache_is_current(),
+            "a live named pasteboard owns this exact cache"
+        );
         maintain(root.path(), true, u64::MAX).unwrap();
         assert!(file.exists(), "clear/expiry cannot delete the current clipboard");
         drop(policy); // protection is on disk, not a live native owner.
@@ -381,6 +439,27 @@ fn restart_cleanup_skips_current_clipboard() {
         assert_reclaimed(&file, &scan);
     });
 }
+#[test]
+fn replacing_the_named_pasteboard_retires_its_cache_even_when_the_files_remain() {
+    objc2::rc::autoreleasepool(|_| {
+        let root = tempfile::tempdir().unwrap();
+        let cache = policy(root.path(), files(vec![file(1, "a", 3)], b"abc"));
+        let board = crate::macos::test_pasteboard::new();
+        board.clearContents();
+        cache.await_publication.store(true, Ordering::Release);
+        cache.published(Some(&board.name().to_string()), board.changeCount() as u64);
+        let file = path(
+            &cache
+                .resolve(NodeId(1), Instant::now() + Duration::from_secs(2))
+                .unwrap(),
+        );
+        assert!(cache.cache_is_current());
+        board.clearContents();
+        assert!(!cache.cache_is_current());
+        assert_eq!(fs::read(file).unwrap(), b"abc");
+    });
+}
+
 #[test]
 fn cleanup_removes_orphan_partials_and_skips_active_ones() {
     let root = tempfile::tempdir().unwrap();
@@ -646,10 +725,13 @@ async fn real_remote_and_manual_receive_share_cache_and_reach_stored() {
         assert!(namespace.source_link().is_none());
         // Match agent order: automatic_pull runs on Offer, before the platform
         // publication worker has registered the native cache receiver.
+        let queue = Arc::new(content::FileQueue::default());
         if manual {
             assert!(remote.start_delivery());
         } else {
+            queue.offer(&remote, 1, Some("source".into()));
             assert!(remote.automatic_pull());
+            assert!(!remote.has_file_cache(&queue), "intent is not a completed cache");
             assert_eq!(remote.progress().borrow().phase, content::TransferPhase::Offered);
             assert!(
                 namespace.source_link().is_none(),
@@ -678,6 +760,42 @@ async fn real_remote_and_manual_receive_share_cache_and_reach_stored() {
                 .unwrap()
                 .unwrap();
         assert_eq!(fs::read(path(&url)).unwrap(), b"actual remote file");
+        if !manual {
+            use crate::content::Provider;
+            let offer = |origin, prior_clock, inventory: &crate::model::Inventory| {
+                crate::sync::Ordering::new(origin, prior_clock)
+                    .capture(
+                        crate::wire::inventory(inventory).unwrap(),
+                        1,
+                        crate::Sensitivity::Normal,
+                        0,
+                    )
+                    .unwrap()
+                    .unwrap()
+            };
+            let mut inventory = remote.inventory();
+            let origin = inventory.id.clip.origin;
+            assert!(remote.has_file_cache(&queue));
+            assert!(
+                !remote.has_file_cache(&Arc::default()),
+                "a different roster starts a new queue"
+            );
+            let original = offer(origin, 0, &inventory);
+            for _ in 0..3 {
+                assert!(remote.can_keep_file_cache(&original));
+            }
+            assert!(!remote.can_keep_file_cache(&offer(DeviceId([3; 32]), 0, &inventory)));
+            assert!(!remote.can_keep_file_cache(&offer(origin, 1, &inventory)));
+            inventory.roots[0].version ^= 1 << 32;
+            assert!(!remote.can_keep_file_cache(&offer(origin, 0, &inventory)));
+            queue.clear_finished();
+            assert!(remote.has_file_cache(&queue));
+            assert!(remote.can_keep_file_cache(&original));
+            assert!(
+                queue.snapshot().is_empty(),
+                "keeping a cache must not restore cleared rows"
+            );
+        }
         {
             use crate::model::ContentMsg;
             let requests = link.requests.lock().unwrap();

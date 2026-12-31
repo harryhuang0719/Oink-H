@@ -110,6 +110,7 @@ pub(crate) fn start_link_runtime(
         apply_report: None,
         last_write: None,
         remote_scope: None,
+        published_files: None,
         cancelled: None,
         provider_retry: None,
         fetch_requested: None,
@@ -279,6 +280,7 @@ impl Task {
                     #[cfg(target_os = "macos")]
                     Some(Input::FileProviderAvailable)=>if self.active()&&self.provider_retry.is_some()&& let Some(offer)=self.ordering.current().cloned(){self.apply(offer);},
                     Some(Input::Progress(id,batch,value))=>self.progress(id,batch,value),
+                    Some(Input::CacheMiss(scope, published))=>self.cache_miss(scope, published),
                     Some(Input::Barrier(reply))=>{let _=reply.send(());},
                     Some(Input::Stop(reply))=>{let _=reply.send(());break;},None=>break,
                 },
@@ -334,13 +336,8 @@ impl Task {
                             continue;
                         }
                         if accepted && let Some(id) = self.current_id() {
-                            self.retire_offer();
-                            self.fetch_requested = None;
-                            self.provider_retry = None;
                             self.apply_report = report.map(|stamp| (id, stamp));
-                            self.remote_scope = Some((id, peer, stream));
-                            self.cancelled = None;
-                            self.apply(offer);
+                            self.accept_offer((id, peer, stream), offer);
                         }
                     }
                     Err(_) => {

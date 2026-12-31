@@ -350,6 +350,7 @@ impl Drop for Writer {
 pub(super) enum Delivery {
     Header(frame::StreamHeader),
     Message(Vec<u8>),
+    Queued(std::time::Instant),
     Finished,
     Progress,
     Pending,
@@ -538,8 +539,8 @@ impl Reader {
         let bytes = std::mem::take(&mut self.body);
         if let Some(q) = &self.queue {
             q.post_received(bytes, header.tag.kind.max_message())
-                .map_err(|_| StreamClosed::Local)?;
-            Ok(Delivery::Progress)
+                .map(Delivery::Queued)
+                .map_err(|_| StreamClosed::Local)
         } else {
             Ok(Delivery::Message(bytes))
         }

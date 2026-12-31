@@ -1013,6 +1013,10 @@ impl Network {
                 let _ = applied.send(());
             }
             #[cfg(test)]
+            Command::InspectPeerData(link, reply) => {
+                let _ = reply.send(self.core.links[&link].last_peer_data);
+            }
+            #[cfg(test)]
             Command::InspectConnections(reply) => {
                 let _ = reply.send((
                     self.physical.len(),
@@ -1481,10 +1485,14 @@ impl Network {
                 self.header(reader, header);
                 true
             }
-            Ok(Delivery::Message(bytes)) => {
+            Ok(Delivery::Queued(arrived)) => {
                 if let Some(id) = reader.id {
-                    self.core.peer_data_received(id.link, Instant::now());
+                    self.core.peer_data_received(id.link, arrived);
                 }
+                self.readers.push_back(reader);
+                true
+            }
+            Ok(Delivery::Message(bytes)) => {
                 let header = reader.header.expect("header");
                 if header.tag.kind == StreamKind::LowControl {
                     reader.pending_low = self.low_message(reader.uid, bytes);
@@ -1855,9 +1863,6 @@ impl Network {
                     .find(|r| r.uid == uid && r.header.is_some_and(|h| h.datagram_flow == flow))
                     && let Some(queue) = &reader.datagram
                 {
-                    if let Some(id) = reader.id {
-                        self.core.peer_data_received(id.link, Instant::now());
-                    }
                     if reader
                         .id
                         .and_then(|id| self.core.links.get(&id.link))
@@ -1870,7 +1875,12 @@ impl Network {
                             v1::frame::OpaqueFrame::parse_exact(&bytes[prefix..], v1::limits::DATAGRAM - 4)
                             && admission.admit(frame.header).is_ok()
                         {
-                            let _ = queue.post_lossy(frame.bytes());
+                            let arrived = Instant::now();
+                            if queue.post_lossy_at(frame.bytes(), arrived).is_ok()
+                                && let Some(id) = reader.id
+                            {
+                                self.core.peer_data_received(id.link, arrived);
+                            }
                         }
                     }
                 }

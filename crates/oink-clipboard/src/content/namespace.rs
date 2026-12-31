@@ -146,6 +146,12 @@ fn history_entry(path: &std::path::Path, directory: bool) -> io::Result<crate::F
 }
 
 pub trait NativeFiles: Send + Sync + 'static {
+    /// A completed, local-only clipboard cache may keep its current declaration
+    /// across a transport reconnect. Never hydrate or renew a grant to check it.
+    /// Called on a blocking worker, not the clipboard actor.
+    fn cache_is_current(&self) -> bool {
+        false
+    }
     /// Adapter-observed complete target consumption, distinct from hydration or Stored.
     /// A directory means its entire subtree was successfully delivered.
     fn consumed(&self, _nodes: &[NodeId]) -> io::Result<()> {

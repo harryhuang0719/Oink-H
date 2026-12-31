@@ -300,7 +300,7 @@ async fn crossing_timing_scenario() {
         if expected[0] == 1 && expected[1] == 2 {
             send.post(expected.clone()).unwrap();
         }
-        let (bytes, _) = timeout(Duration::from_secs(4), async {
+        let (bytes, arrived) = timeout(Duration::from_secs(4), async {
             loop {
                 if let Some(message) = receive.take_timed().unwrap() {
                     break message;
@@ -311,6 +311,13 @@ async fn crossing_timing_scenario() {
         .await
         .unwrap();
         assert_eq!(bytes, expected);
+        let (reply, observed) = oneshot::channel();
+        b.0.send(Command::InspectPeerData(bl.link, reply));
+        assert_eq!(
+            observed.await.unwrap(),
+            Some(arrived),
+            "lost-link data age must include I0"
+        );
     }
     let mut events = Vec::new();
     while let Some(event) = measurements.0.pop() {

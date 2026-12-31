@@ -3,7 +3,8 @@ use crate::cursor::{CHANNEL_LABEL, CursorBitmap, CursorMessage, CursorSample};
 use crate::receiver::CURSOR_SDP_HINT;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use oink_foundation::window_share::{
-    CaptureSample, CapturedPoint, DisplayPace, EncoderSample, MAX_SDP_BYTES, MAX_VIDEO_FPS, WindowGeometry,
+    CaptureSample, CapturedPoint, DisplayPace, EncoderSample, MAX_SDP_BYTES, MAX_VIDEO_FPS, ViewerSample,
+    WindowGeometry,
 };
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::interceptor::{
@@ -570,7 +571,7 @@ impl Sender {
 
     /// Fresh input-link measurements, not cumulative packet loss or media RTT.
     /// Polls between heartbeats carry media pressure but no new RTT evidence.
-    pub fn update_network(&self, rtt_ms: Option<u32>, loss_pct: Option<f64>) {
+    pub fn update_network(&self, rtt_ms: Option<u32>, loss_pct: Option<f64>, viewer: Option<&ViewerSample>) {
         let mut frames = lock(&self.frames.state);
         let revision = self.frames.sent_revision.load(Ordering::Acquire);
         if frames.closed
@@ -584,9 +585,9 @@ impl Sender {
         let capture = lock(&self.capture);
         let Some(session) = capture.as_ref() else { return };
         let sample = NetworkSample::new(Instant::now(), session.counters(), &self.frames, &frames);
-        frames
-            .rates
-            .poll_network(sample, rtt_ms, loss_pct, |percent| session.set_bitrate_percent(percent));
+        frames.rates.poll_network(sample, rtt_ms, loss_pct, viewer, |percent| {
+            session.set_bitrate_percent(percent)
+        });
     }
 
     /// Append the fresh pictures accepted by the transport since the last poll.
@@ -2118,7 +2119,29 @@ impl VideoBudget {
         };
     }
 
-    fn observe(&mut self, b: NetworkSample, target: u32, rtt_ms: Option<u32>, loss_pct: Option<f64>) -> Option<u32> {
+    // The native receiver can replace pictures even without an RTP repair or
+    // sender backlog. Require a moving, behind-target viewer whose first-to-last
+    // packet time dominates an over-budget frame. GPU pressure is separate.
+    fn delivery_behind(viewer: &ViewerSample, target: u32) -> bool {
+        let (Some(delivery), Some(total)) = (viewer.delivery, viewer.receive_to_present_us) else {
+            return false;
+        };
+        // Match the cadence monitor's 12 fps activity floor and 90% threshold.
+        !viewer.overloaded
+            && (120..target * 9).contains(&viewer.presented_fps_x10)
+            && delivery.superseded >= 2
+            && u64::from(total) * u64::from(target) >= 1_000_000
+            && delivery.receive_us.is_some_and(|receive| receive > total / 2)
+    }
+
+    fn observe(
+        &mut self,
+        b: NetworkSample,
+        target: u32,
+        rtt_ms: Option<u32>,
+        loss_pct: Option<f64>,
+        viewer: Option<&ViewerSample>,
+    ) -> Option<u32> {
         let a = self.previous.replace(b)?;
         let now = b.at;
         let elapsed = now.saturating_duration_since(a.at);
@@ -2169,7 +2192,14 @@ impl VideoBudget {
         if media {
             self.media = Some(now);
         }
+        // A fresh slow Pong plus an independent slow delivery window can
+        // advance the first soft bitrate cut only. Never lower cadence or
+        // compound cuts just because a playback report arrived.
+        let slow_delivery = self.percent == 100
+            && rtt_ms.is_some_and(|ms| ms >= 40)
+            && viewer.is_some_and(|v| Self::delivery_behind(v, target));
         let confirmed = extreme
+            || slow_delivery
             || overflows >= 2
             || (queueing && b.backlog > a.backlog && a.backlog > 0)
             || repeated_media
@@ -2407,9 +2437,14 @@ impl RateMonitor {
         sample: NetworkSample,
         rtt_ms: Option<u32>,
         loss_pct: Option<f64>,
+        viewer: Option<&ViewerSample>,
         schedule: impl FnOnce(u32) -> Result<()>,
     ) {
-        if let Some(percent) = self.budget.observe(sample, self.cadence.target, rtt_ms, loss_pct) {
+        let viewer = viewer.filter(|v| v.revision == self.revision);
+        if let Some(percent) = self
+            .budget
+            .observe(sample, self.cadence.target, rtt_ms, loss_pct, viewer)
+        {
             self.set_budget(percent, schedule);
         }
     }
@@ -2482,7 +2517,7 @@ async fn report_rates(state: Arc<State>, capture: CaptureOwner, frames: Arc<Fram
                 let sample = NetworkSample::new(current.0, current.1.capture, &frames, &queue);
                 queue
                     .rates
-                    .poll_network(sample, None, None, |percent| session.set_bitrate_percent(percent));
+                    .poll_network(sample, None, None, None, |percent| session.set_bitrate_percent(percent));
             }
             let rates = &mut queue.rates;
             let Some((last, interval, sample, min_peak_bps)) = rates.measure(current.0, current.1) else {
@@ -2989,7 +3024,7 @@ mod tests {
                 overflows: 0,
                 backlog: 0,
             };
-            rates.poll_network(poll, None, None, |_| panic!("no demand yet"));
+            rates.poll_network(poll, None, None, None, |_| panic!("no demand yet"));
             let mut counters = VideoCounters::default();
             counters.capture.target_fps = fps.into();
             counters.capture.panel_hz = 60;
@@ -3005,12 +3040,21 @@ mod tests {
         }
 
         fn tick(&mut self, rtt: Option<u32>, loss: Option<f64>) -> (u32, u32) {
+            self.tick_with_viewer(rtt, loss, None)
+        }
+
+        fn tick_with_viewer(
+            &mut self,
+            rtt: Option<u32>,
+            loss: Option<f64>,
+            viewer: Option<&ViewerSample>,
+        ) -> (u32, u32) {
             self.elapsed_ms += 200;
             self.poll.at += Duration::from_millis(200);
             self.poll.pictures += 12;
             self.poll.packets += 400;
             self.poll.fps = self.fps.into();
-            self.rates.poll_network(self.poll, rtt, loss, |percent| {
+            self.rates.poll_network(self.poll, rtt, loss, viewer, |percent| {
                 self.quality = percent;
                 Ok(())
             });
@@ -3049,6 +3093,89 @@ mod tests {
             }
             self.tick(Some(second), None)
         }
+    }
+
+    #[test]
+    fn slow_picture_delivery_confirms_a_single_slow_pong_without_lowering_fps() {
+        use oink_foundation::window_share::DeliverySample;
+
+        // Measured 2880x1800 playback. The poll clock is synthetic; the
+        // reports and RTTs are observations, not simultaneous packet traces.
+        let delivery = DeliverySample {
+            receive_us: Some(12_666),
+            queue_us: Some(912),
+            queue_max_us: Some(12_192),
+            superseded: 10,
+            refresh_hz: Some(120),
+        };
+        let slow = ViewerSample {
+            revision: 1,
+            presented_fps_x10: 239,
+            decode_us: Some(472),
+            present_us: Some(3000),
+            receive_to_present_us: Some(17_071),
+            dropped: 10,
+            delivery: Some(delivery),
+            overloaded: false,
+        };
+        let mut idle = Replay::new(60);
+        idle.tick(Some(8), None);
+        idle.poll.pictures -= 12;
+        assert_eq!(idle.tick_with_viewer(Some(67), None, Some(&slow)), (100, 60));
+
+        let mut replay = Replay::new(60);
+        assert_eq!(replay.tick_with_viewer(Some(67), None, Some(&slow)), (80, 60));
+        assert_eq!(replay.peak, 96_000_000);
+        replay.second(8, 10);
+        assert_eq!(replay.tick_with_viewer(Some(63), None, Some(&slow)), (80, 60));
+        for _ in 0..8 {
+            replay.second(8, 10);
+        }
+        assert_eq!((replay.quality, replay.fps), (100, 60));
+
+        for sample in [
+            ViewerSample { delivery: None, ..slow },
+            ViewerSample { revision: 2, ..slow },
+            ViewerSample {
+                overloaded: true,
+                ..slow
+            },
+            ViewerSample {
+                presented_fps_x10: 60,
+                ..slow
+            },
+            ViewerSample {
+                presented_fps_x10: 590,
+                ..slow
+            },
+            ViewerSample {
+                delivery: Some(DeliverySample {
+                    superseded: 1,
+                    ..delivery
+                }),
+                ..slow
+            },
+            ViewerSample {
+                delivery: Some(DeliverySample {
+                    receive_us: Some(1_472),
+                    ..delivery
+                }),
+                ..slow
+            },
+            ViewerSample {
+                receive_to_present_us: Some(14_000),
+                ..slow
+            },
+        ] {
+            assert_eq!(
+                Replay::new(60).tick_with_viewer(Some(67), None, Some(&sample)),
+                (100, 60)
+            );
+        }
+        for rtt in [None, Some(8), Some(30)] {
+            assert_eq!(Replay::new(60).tick_with_viewer(rtt, None, Some(&slow)), (100, 60));
+        }
+        assert_eq!(Replay::new(60).tick_with_viewer(Some(761), None, Some(&slow)), (64, 60));
     }
 
     #[test]

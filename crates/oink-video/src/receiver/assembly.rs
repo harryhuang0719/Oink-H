@@ -77,6 +77,42 @@ struct Missing {
     since: Instant,
     asked: Instant,
 }
+impl Missing {
+    fn deadline(&self) -> Instant {
+        (self.since + GIVE_UP_AFTER).min(self.asked + RETRY_AFTER)
+    }
+}
+
+// A burst of holes usually shares one timer. Do not walk every hole twice
+// per arriving packet while the rest of a large picture is still in flight.
+#[derive(Default)]
+struct RepairTimer {
+    at: Option<Instant>,
+    count: usize,
+}
+impl RepairTimer {
+    fn include(&mut self, gap: &Missing) {
+        let at = gap.deadline();
+        if self.at.is_none_or(|first| at < first) {
+            self.at = Some(at);
+            self.count = 1;
+        } else if self.at == Some(at) {
+            self.count += 1;
+        }
+    }
+
+    fn recovered(&mut self, gap: Missing, remaining: &BTreeMap<u64, Missing>) {
+        if self.at == Some(gap.deadline()) {
+            self.count -= 1;
+            if self.count == 0 {
+                self.at = None;
+                for gap in remaining.values() {
+                    self.include(gap);
+                }
+            }
+        }
+    }
+}
 
 pub(crate) struct Assembler<P> {
     held: BTreeMap<u64, Held<P>>,
@@ -92,6 +128,7 @@ pub(crate) struct Assembler<P> {
     /// The next delivered frame must be a keyframe.
     needs_keyframe: bool,
     missing: BTreeMap<u64, Missing>,
+    repair: RepairTimer,
     counters: AssemblyCounters,
 }
 
@@ -106,6 +143,7 @@ impl<P: AsRef<[u8]>> Assembler<P> {
             checked_until: None,
             needs_keyframe: true,
             missing: BTreeMap::new(),
+            repair: RepairTimer::default(),
             counters: AssemblyCounters::default(),
         }
     }
@@ -121,10 +159,12 @@ impl<P: AsRef<[u8]>> Assembler<P> {
 
     /// When [`Self::poll`] next has something to do.
     pub fn deadline(&self) -> Option<Instant> {
-        self.missing
-            .values()
-            .map(|missing| (missing.since + GIVE_UP_AFTER).min(missing.asked + RETRY_AFTER))
-            .min()
+        self.repair.at
+    }
+
+    fn clear_missing(&mut self) {
+        self.missing.clear();
+        self.repair = RepairTimer::default();
     }
 
     pub fn push(&mut self, packet: Packet<P>, now: Instant) -> Vec<Output> {
@@ -162,7 +202,8 @@ impl<P: AsRef<[u8]>> Assembler<P> {
             },
         );
         self.held_bytes += bytes;
-        if self.missing.remove(&sequence).is_some() {
+        if let Some(gap) = self.missing.remove(&sequence) {
+            self.repair.recovered(gap, &self.missing);
             self.counters.recovered_packets += 1;
         }
         self.deliver(now, &mut outputs);
@@ -181,7 +222,7 @@ impl<P: AsRef<[u8]>> Assembler<P> {
     pub fn require_keyframe(&mut self) {
         self.held.clear();
         self.held_bytes = 0;
-        self.missing.clear();
+        self.clear_missing();
         self.next = None;
         self.scan = None;
         self.checked_until = None;
@@ -264,14 +305,14 @@ impl<P: AsRef<[u8]>> Assembler<P> {
 
     fn review_missing(&mut self, now: Instant, outputs: &mut Vec<Output>) {
         let (Some(next), Some(&newest_held)) = (self.next, self.held.keys().next_back()) else {
-            self.missing.clear();
+            self.clear_missing();
             return;
         };
         let span = (newest_held - next + 1) as usize;
         let unchecked = self.checked_until.replace(newest_held + 1).unwrap_or(next).max(next);
         if span == self.held.len() {
             // Everything up to the newest packet is here; the rest is still on its way.
-            self.missing.clear();
+            self.clear_missing();
             return;
         }
         if span - self.held.len() > MAX_MISSING {
@@ -284,17 +325,23 @@ impl<P: AsRef<[u8]>> Assembler<P> {
         for sequence in unchecked..newest_held {
             if !self.held.contains_key(&sequence) {
                 ask.push(sequence as u16);
-                self.missing.insert(sequence, Missing { since: now, asked: now });
+                let gap = Missing { since: now, asked: now };
+                self.repair.include(&gap);
+                self.missing.insert(sequence, gap);
             }
         }
-        for (&sequence, missing) in &mut self.missing {
-            if now.duration_since(missing.since) >= GIVE_UP_AFTER {
-                self.restart(next + 1, now, outputs);
-                return;
-            }
-            if now.duration_since(missing.asked) >= RETRY_AFTER {
-                missing.asked = now;
-                ask.push(sequence as u16);
+        if self.repair.at.is_some_and(|at| now >= at) {
+            self.repair = RepairTimer::default();
+            for (&sequence, missing) in &mut self.missing {
+                if now.duration_since(missing.since) >= GIVE_UP_AFTER {
+                    self.restart(next + 1, now, outputs);
+                    return;
+                }
+                if now.duration_since(missing.asked) >= RETRY_AFTER {
+                    missing.asked = now;
+                    ask.push(sequence as u16);
+                }
+                self.repair.include(missing);
             }
         }
         if !ask.is_empty() {
@@ -322,7 +369,7 @@ impl<P: AsRef<[u8]>> Assembler<P> {
         let kept = self.held.split_off(&resume);
         self.held = kept;
         self.held_bytes = self.held.values().map(|held| held.payload.as_ref().len()).sum();
-        self.missing.clear();
+        self.clear_missing();
         self.next = Some(resume);
         self.scan = None;
         self.checked_until = None;
@@ -518,6 +565,50 @@ mod tests {
         let outputs = feed(&mut assembler, keyframe(6, KEY + 4500, 2), late);
         assert_eq!(frames(&outputs), [(KEY + 4500, true)]);
         assert_eq!(assembler.counters().restarts, 1);
+    }
+
+    #[test]
+    fn staggered_bursts_share_a_deadline_until_the_last_hole_in_that_group_is_filled() {
+        let mut assembler = Assembler::new();
+        let start = Instant::now();
+        let later = start + Duration::from_millis(4);
+        feed(&mut assembler, keyframe(0, KEY, 1), start);
+        let mut packets = delta(2, KEY + 1500, 5).into_iter();
+        let a = packets.next().unwrap();
+        let b = packets.next().unwrap();
+        assert_eq!(asked(&assembler.push(packets.next().unwrap(), start)), [2, 3]);
+        let c = packets.next().unwrap();
+        assert_eq!(asked(&assembler.push(packets.next().unwrap(), later)), [5]);
+        assert!(assembler.push(b, later).is_empty());
+        assert_eq!(assembler.deadline(), Some(start + RETRY_AFTER));
+        assert!(assembler.push(a, later).is_empty());
+        assert_eq!(assembler.deadline(), Some(later + RETRY_AFTER));
+        assert!(assembler.poll(start + RETRY_AFTER).is_empty());
+        assert_eq!(asked(&assembler.poll(later + RETRY_AFTER)), [5]);
+        assert_eq!(frames(&assembler.push(c, later + RETRY_AFTER)), [(KEY + 1500, false)]);
+        assert_eq!(assembler.deadline(), None);
+    }
+
+    #[test]
+    fn earlier_retry_yields_to_a_newer_gap_and_expiry_drops_all_old_timers() {
+        let mut assembler = Assembler::new();
+        let start = Instant::now();
+        let later = start + Duration::from_millis(7);
+        feed(&mut assembler, keyframe(0, KEY, 1), start);
+        assert_eq!(asked(&feed(&mut assembler, delta(3, KEY + 1500, 1), start)), [2]);
+        assert_eq!(asked(&feed(&mut assembler, delta(5, KEY + 3000, 1), later)), [4]);
+        assert_eq!(asked(&assembler.poll(start + RETRY_AFTER)), [2]);
+        assert_eq!(assembler.deadline(), Some(later + RETRY_AFTER));
+        assert_eq!(asked(&assembler.poll(later + RETRY_AFTER)), [4]);
+        assert_eq!(asked(&assembler.poll(start + RETRY_AFTER * 2)), [2]);
+        assert_eq!(asked(&assembler.poll(later + RETRY_AFTER * 2)), [4]);
+        assert_eq!(assembler.deadline(), Some(start + GIVE_UP_AFTER));
+        assert!(restarted(&assembler.poll(start + GIVE_UP_AFTER)));
+        assert_eq!(assembler.deadline(), None);
+        assert_eq!(
+            frames(&feed(&mut assembler, keyframe(6, KEY + 4500, 1), start + GIVE_UP_AFTER)),
+            [(KEY + 4500, true)]
+        );
     }
 
     #[test]

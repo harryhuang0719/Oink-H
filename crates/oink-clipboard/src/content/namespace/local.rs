@@ -73,7 +73,7 @@ struct View {
     entries: Vec<FileNode>,
 }
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(in crate::content) struct Fingerprint {
+pub(crate) struct Fingerprint {
     pub(in crate::content) identity: [u64; 2],
     pub(in crate::content) size: u64,
     pub(in crate::content) modified: SystemTime,
@@ -690,7 +690,7 @@ fn directory_identity(path: &Path) -> io::Result<[u64; 2]> {
         Ok(file_fingerprint(&file)?.identity)
     }
 }
-pub(in crate::content) fn inspect(path: &Path) -> io::Result<Fingerprint> {
+pub(crate) fn inspect(path: &Path) -> io::Result<Fingerprint> {
     let metadata = fs::symlink_metadata(path)?;
     if crate::cache::is_link(&metadata) || !(metadata.is_file() || metadata.is_dir()) {
         return Err(unavailable(Unavailable::Unsupported));
@@ -707,7 +707,7 @@ pub(in crate::content) fn inspect(path: &Path) -> io::Result<Fingerprint> {
         file_fingerprint(&file)
     }
 }
-pub(in crate::content) fn file_fingerprint(file: &File) -> io::Result<Fingerprint> {
+pub(crate) fn file_fingerprint(file: &File) -> io::Result<Fingerprint> {
     let metadata = file.metadata()?;
     #[cfg(unix)]
     let identity = {

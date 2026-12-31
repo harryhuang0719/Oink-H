@@ -154,8 +154,10 @@ impl Queue {
         // Registration is memory only: no network wake and no queue insertion.
         Ok(())
     }
-    pub(super) fn post_received(&self, encoded: Vec<u8>, limit: usize) -> Result<(), PostError> {
-        self.post_at(encoded, limit, Some(std::time::Instant::now()), Stage::QuicReceive)
+    pub(super) fn post_received(&self, encoded: Vec<u8>, limit: usize) -> Result<std::time::Instant, PostError> {
+        let arrived = std::time::Instant::now();
+        self.post_at(encoded, limit, Some(arrived), Stage::QuicReceive)?;
+        Ok(arrived)
     }
     fn post_at(
         &self,
@@ -376,7 +378,6 @@ impl DatagramQueue {
             }
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        let arrived = std::time::Instant::now();
         let Some(pending) = self.age.track(arrived) else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return Ok(());
@@ -495,6 +496,28 @@ mod tests {
             baseline,
             "RT reader woke ordinary producer"
         );
+    }
+
+    #[test]
+    fn datagram_queue_age_and_consumer_keep_the_original_ingress_time() {
+        let queue = DatagramQueue::new(QueueSpec {
+            messages: 2,
+            bytes: 100,
+        });
+        // Both ingress timestamps belong to the queue's lifetime. A delayed
+        // producer can post an older timestamp after a newer one.
+        let first = std::time::Instant::now();
+        let later = first + std::time::Duration::from_millis(33);
+        queue.post_lossy_at(&[9, 7], later).unwrap();
+        assert_eq!(queue.oldest(), Some(later));
+        queue.post_lossy_at(&[5, 3], first).unwrap();
+        assert_eq!(queue.oldest(), Some(first));
+        let mut bytes = [0; 2];
+        assert_eq!(queue.take_timed_into(&mut bytes).unwrap(), Some((2, later)));
+        assert_eq!(bytes, [9, 7]);
+        assert_eq!(queue.take_timed_into(&mut bytes).unwrap(), Some((2, first)));
+        assert_eq!(bytes, [5, 3]);
+        assert_eq!(queue.oldest(), None);
     }
 
     #[test]

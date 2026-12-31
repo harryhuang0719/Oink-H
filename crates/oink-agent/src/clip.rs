@@ -53,6 +53,14 @@ struct WriteTicket {
     valid: AtomicBool,
     publishing: AtomicBool,
 }
+type RemoteScope = (ClipId, DeviceId, oink_network::link::StreamId);
+
+#[derive(Clone, Copy)]
+struct PublishedFiles {
+    batch: oink_clipboard::store::BatchId,
+    count: u64,
+    sensitivity: oink_clipboard::Sensitivity,
+}
 struct NativeWrite {
     id: ClipId,
     history_epoch: u64,
@@ -126,6 +134,7 @@ enum Input {
         Option<CapturedIdentity>,
     ),
     Progress(ClipId, oink_clipboard::store::BatchId, content::TransferProgress),
+    CacheMiss(RemoteScope, PublishedFiles),
     Applied {
         id: ClipId,
         ticket: Arc<WriteTicket>,
@@ -342,7 +351,8 @@ struct Task {
     copy_report: Option<crate::telemetry::Stamp>,
     apply_report: Option<(ClipId, crate::telemetry::Stamp)>,
     last_write: Option<u64>,
-    remote_scope: Option<(ClipId, DeviceId, oink_network::link::StreamId)>,
+    remote_scope: Option<RemoteScope>,
+    published_files: Option<PublishedFiles>,
     cancelled: Option<ClipId>,
     provider_retry: Option<ClipId>,
     fetch_requested: Option<ClipId>,
@@ -538,7 +548,8 @@ impl Task {
         self.streams.set_offer(None);
         self.set_transfer(None);
     }
-    fn retire_offer(&self) {
+    fn retire_offer(&mut self) {
+        self.published_files = None;
         self.shared.transfers.queue().retire_offer();
         let target = self.shared.native_target.lock().unwrap().take();
         drop(target);
@@ -897,6 +908,74 @@ impl Task {
                     && self.shared.links.offer_current(peer, id)
             })
     }
+    /// A replacement metadata stream announces the current copy again. Keep
+    /// the native owner only if it actually published this completed batch.
+    fn reconnect_cache(
+        &self,
+        scope: RemoteScope,
+        offer: &dto::ClipboardOffer,
+    ) -> Option<(PublishedFiles, content::Remote)> {
+        let (id, peer, stream) = scope;
+        let published = self.published_files?;
+        if self.remote_scope.is_some()
+            || self.native_write.is_some()
+            || self.queued_write.is_some()
+            || self.observed != published.count
+            || self.provider_retry.is_some()
+            || self.cancelled.is_some()
+            || self.configured != self.shared.generation.load(Ordering::Acquire)
+            || !self.shared.transfers.member(peer)
+            || !self.shared.links.peer_cloud_links(peer, stream.link)
+            || !self.shared.links.offer_current(peer, id)
+            || oink_clipboard::wire::local_sensitivity(offer.sensitivity().ok()?).ok()? != published.sensitivity
+        {
+            return None;
+        }
+        let queue = self.shared.transfers.queue();
+        let target = self.shared.native_target.lock().unwrap();
+        let (_, remote) = target.as_ref().filter(|(clip, remote)| {
+            *clip == id && remote.batch_id() == published.batch && remote.has_file_cache(&queue)
+        })?;
+        Some((published, remote.clone()))
+    }
+
+    fn accept_offer(&mut self, scope: RemoteScope, offer: dto::ClipboardOffer) {
+        let cache = self.reconnect_cache(scope, &offer);
+        self.remote_scope = Some(scope);
+        self.fetch_requested = None;
+        self.provider_retry = None;
+        self.cancelled = None;
+        if let Some((published, remote)) = cache {
+            // Revalidation never owns the actor, a source grant or a new job.
+            // A hit leaves the original pasteboard, queue and history untouched.
+            let tx = self.tx.clone();
+            self.apply_report = None;
+            tokio::task::spawn_blocking(move || {
+                if !remote.can_keep_file_cache(&offer) {
+                    let _ = tx.send(Input::CacheMiss(scope, published));
+                }
+            });
+        } else {
+            self.retire_offer();
+            self.apply(offer);
+        }
+    }
+
+    fn cache_miss(&mut self, scope: RemoteScope, published: PublishedFiles) {
+        let (id, peer, _) = scope;
+        // The file check can finish after a new copy, pause or another reconnect.
+        if self.remote_scope == Some(scope)
+            && self.current_batch(id) == Some(published.batch)
+            && self.shared.transfers.member(peer)
+            && self.may_write(id)
+            && self.observed == published.count
+            && let Some(offer) = self.ordering.current().cloned()
+        {
+            self.retire_offer();
+            self.apply(offer);
+        }
+    }
+
     fn spec(&self, offer: &dto::ClipboardOffer) -> Result<oink_clipboard::NativeSpec, oink_clipboard::ClipboardError> {
         use oink_clipboard::ClipboardError as E;
         let raw = offer.inventory().map_err(|_| E::Unsupported)?;
@@ -1186,6 +1265,15 @@ impl Task {
             match publication.result {
                 Ok(count) => {
                     self.written(id, count);
+                    if publication.files
+                        && let Some(batch) = self.current_batch(id)
+                    {
+                        self.published_files = Some(PublishedFiles {
+                            batch,
+                            count,
+                            sensitivity: write.sensitivity,
+                        });
+                    }
                     self.remember_incoming(write.history_epoch, &publication.inventory, write.sensitivity);
                     self.record(id.origin, &publication.inventory, ClipOutcome::Synced);
                     if publication.files {
@@ -1338,6 +1426,7 @@ impl Task {
         }
     }
     fn reconfigure(&mut self) {
+        self.published_files = None;
         self.echo_base = None;
         self.identity = None;
         self.cancel_native_write();

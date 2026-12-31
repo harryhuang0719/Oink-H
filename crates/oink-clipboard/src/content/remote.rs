@@ -251,6 +251,35 @@ impl Remote {
     pub fn batch_id(&self) -> BatchId {
         self.0.batch_id
     }
+    /// Stored is final even after revocation. Unlike valid(), this checks the
+    /// original offer/Boot binding and the receiver's current queue epoch.
+    pub fn has_file_cache(&self, queue: &Arc<FileQueue>) -> bool {
+        self.0.automatic_files.load(Ordering::Acquire)
+            && self.receipt().is_some()
+            && !self.0.link.is_cancelled()
+            && self
+                .0
+                .queue
+                .get()
+                .and_then(Weak::upgrade)
+                .is_some_and(|q| Arc::ptr_eq(&q, queue))
+    }
+    /// Check the exact offer, including file versions and companion formats.
+    /// This may stat local cache files. It never reopens a network reader.
+    pub fn can_keep_file_cache(&self, offer: &oink_protocol::v1::dto::ClipboardOffer) -> bool {
+        offer.id().and_then(crate::wire::local_offer_id).ok() == Some(self.0.inventory.id)
+            && offer
+                .inventory()
+                .and_then(|wire| crate::wire::local_inventory(&wire))
+                .is_ok_and(|inventory| inventory == self.0.inventory)
+            && self
+                .0
+                .files
+                .as_ref()
+                .and_then(|f| f.native().ok())
+                .is_some_and(|native| native.cache_is_current())
+            && !self.0.link.is_cancelled()
+    }
     pub fn automatic_pull(&self) -> bool {
         if !self.0.inventory.automatic_pull(self.0.target) {
             return false;

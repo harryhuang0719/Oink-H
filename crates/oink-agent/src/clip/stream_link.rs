@@ -878,6 +878,14 @@ mod tests {
             assert!(!*binding.cancelled.borrow());
             state.link_ready(PEER, LinkId(3), boot(2));
             assert!(*binding.cancelled.borrow());
+            state.inbound(PEER, stream(3, 1));
+            state.accept(PEER, binding.offer);
+            let current = &state.offers[&(PEER, binding.offer)];
+            assert!(!*current.cancelled.borrow());
+            assert!(
+                *binding.cancelled.borrow(),
+                "repeated sequence cannot revive an old Boot"
+            );
         }
     }
 }

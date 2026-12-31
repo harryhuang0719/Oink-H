@@ -2,7 +2,7 @@
 //! Completed batches expire after 24h only when no clipboard or reader uses them.
 use crate::content::{
     self, ReaderGuard,
-    namespace::{Namespace, NativeFiles, StoredFile},
+    namespace::{Namespace, NativeFiles, StoredFile, local},
 };
 use crate::model::{ContentSize, FileNode, NodeId, Unavailable};
 use crate::{NativeSpec, received};
@@ -89,10 +89,15 @@ fn eligible(inventory: &crate::model::Inventory) -> bool {
         && inventory.automatic_pull(oink_foundation::clipboard::ClipPlatform::Mac)
 }
 
+struct CachedFile {
+    path: PathBuf,
+    identity: local::Fingerprint,
+}
+
 enum State {
     Idle,
     Running,
-    Ready(HashMap<NodeId, PathBuf>),
+    Ready(Arc<HashMap<NodeId, CachedFile>>),
     Failed(Unavailable),
 }
 
@@ -221,7 +226,7 @@ impl SmallFiles {
                 State::Ready(urls) => {
                     return urls
                         .get(&node)
-                        .map(|path| super::pasteboard::file_url_string(path))
+                        .map(|file| super::pasteboard::file_url_string(&file.path))
                         .ok_or_else(|| content::unavailable(Unavailable::NoSuchItem));
                 }
                 State::Failed(reason) => return Err(content::unavailable(*reason)),
@@ -252,6 +257,42 @@ impl SmallFiles {
             return Err(content::unavailable(Unavailable::Cancelled));
         }
         (self.guard)()
+    }
+
+    fn cache_current_at(&self, now: u64) -> io::Result<bool> {
+        (self.guard)()?;
+        let files = match &*self.state.lock().unwrap() {
+            State::Ready(files) => files.clone(),
+            _ => return Ok(false),
+        };
+        // Don't hold the state lock across filesystem or pasteboard calls.
+        let first = &files[&self.roots[0].id].path;
+        let _lease = reader_lease(first)?;
+        let batch = first
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let record = cleanup::load(batch)?;
+        if now.saturating_sub(record.created_ms) > RETENTION_MS {
+            return Ok(false);
+        }
+        if self.await_publication.load(Ordering::Acquire) {
+            let Some(clipboard) = record.clipboard else {
+                return Ok(false);
+            };
+            if self.publication.lock().unwrap().as_ref().and_then(|p| p.as_ref().ok()) != Some(&clipboard)
+                || !clipboard.current()?
+            {
+                return Ok(false);
+            }
+        }
+        for file in files.values() {
+            if local::inspect(&file.path)? != file.identity {
+                return Ok(false);
+            }
+        }
+        (self.guard)()?;
+        Ok(true)
     }
 
     pub(super) fn retire(&self) {
@@ -380,7 +421,7 @@ impl SmallFiles {
             }
             received::apply_exec_bits(&writer, node.exec_bits)?;
             writer.sync_all()?;
-            prepared.names.push((node.id, name));
+            prepared.names.push((node.id, name, local::file_fingerprint(&writer)?));
         }
         let mut publication = self.publication.lock().unwrap();
         while self.await_publication.load(Ordering::Acquire) && publication.is_none() {
@@ -439,7 +480,7 @@ impl super::clipboard_files::FileUrlSource for Source {
         if let Some(history) = self.0.files.history_files()
             && let State::Ready(paths) = &*self.0.state.lock().unwrap()
         {
-            let paths: Vec<_> = self.0.roots.iter().map(|root| paths[&root.id].clone()).collect();
+            let paths: Vec<_> = self.0.roots.iter().map(|root| paths[&root.id].path.clone()).collect();
             let first = paths[0].clone();
             let _ = history.received(paths, Arc::new(move || reader_lease(&first).map(drop)));
         }
@@ -482,13 +523,17 @@ fn reader_lease(path: &Path) -> io::Result<File> {
 }
 
 impl NativeFiles for SmallFiles {
+    fn cache_is_current(&self) -> bool {
+        self.cache_current_at(received::now()).unwrap_or(false)
+    }
+
     fn lease(&self) -> io::Result<content::namespace::NativeLease> {
         let state = self.state.lock().unwrap();
         let State::Ready(paths) = &*state else {
             return Err(io::ErrorKind::WouldBlock.into());
         };
-        let path = paths.values().next().ok_or(io::ErrorKind::InvalidData)?;
-        Ok(Box::new(reader_lease(path)?))
+        let file = paths.values().next().ok_or(io::ErrorKind::InvalidData)?;
+        Ok(Box::new(reader_lease(&file.path)?))
     }
 
     fn persist_link(&self, descriptor: &content::linked::Descriptor) -> io::Result<()> {
@@ -512,9 +557,10 @@ impl NativeFiles for SmallFiles {
         let State::Ready(paths) = &*state else {
             return Err(content::unavailable(Unavailable::ReadFailed));
         };
-        let path = paths
+        let path = &paths
             .get(&node)
-            .ok_or_else(|| content::unavailable(Unavailable::NoSuchItem))?;
+            .ok_or_else(|| content::unavailable(Unavailable::NoSuchItem))?
+            .path;
         let lease = reader_lease(path)?;
         let mut file = OpenOptions::new()
             .read(true)
@@ -579,18 +625,28 @@ impl NativeFiles for SmallFiles {
 struct Prepared {
     partial: PathBuf,
     destination: PathBuf,
-    names: Vec<(NodeId, String)>,
+    names: Vec<(NodeId, String, local::Fingerprint)>,
     _lock: File,
 }
 impl Prepared {
-    fn commit(self) -> io::Result<HashMap<NodeId, PathBuf>> {
+    fn commit(mut self) -> io::Result<Arc<HashMap<NodeId, CachedFile>>> {
         fs::rename(&self.partial, &self.destination)?;
         crate::cache::changed(self.destination.parent().unwrap());
-        Ok(self
-            .names
-            .iter()
-            .map(|(id, name)| (*id, self.destination.join("files").join(name)))
-            .collect())
+        let files = self.destination.join("files");
+        Ok(Arc::new(
+            self.names
+                .drain(..)
+                .map(|(id, name, identity)| {
+                    (
+                        id,
+                        CachedFile {
+                            path: files.join(name),
+                            identity,
+                        },
+                    )
+                })
+                .collect(),
+        ))
     }
 }
 impl Drop for Prepared {

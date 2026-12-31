@@ -919,6 +919,154 @@ async fn link_drop_releases_keys_and_every_module_stream_comes_back_scenario() {
     shutdown(vec![a, b]).await;
 }
 
+// Automatic clipboard file hydration is a Mac receiver policy. The two
+// agents use real transports and grants, but only temporary native files.
+#[cfg(target_os = "macos")]
+#[test]
+fn completed_file_reconnect_keeps_one_download_until_cache_loss_or_a_new_copy() {
+    common::watchdog::run(
+        module_path!(),
+        "completed_file_reconnect_keeps_one_download_until_cache_loss_or_a_new_copy",
+        Some(4),
+        async {
+            use oink_agent::clip::transfers::{Phase, TransferAction};
+            use oink_clipboard::ClipboardBackend;
+            let root = tempfile::tempdir().unwrap();
+            let a = start(root.path(), "alpha").await;
+            let (gate, _entered, _resume) = received::ReadGate::new(u64::MAX);
+            let b = start_config_with_received(
+                root.path(),
+                "beta",
+                oink_test_support::network_config(root.path().join("beta"), "beta", 0),
+                Some(gate.clone()),
+            )
+            .await;
+            common::pair(&a.node, &b.node).await;
+            common::active(&[&a.node, &b.node]).await;
+            let source = a.dir.join("sample.bin");
+            let bytes = [0x53; 28_006];
+            std::fs::write(&source, bytes).unwrap();
+            let copy = || {
+                a.clip.copy(
+                    vec![ClipData::Files(vec![oink_clipboard::FileEntry {
+                        path: "sample.bin".into(),
+                        size: bytes.len() as u64,
+                        is_dir: false,
+                        modified_ms: None,
+                        local_path: Some(source.clone()),
+                    }])],
+                    Sensitivity::Normal,
+                );
+            };
+            let list = || b.node.clipboard_transfers(TransferAction::List {}).unwrap().entries;
+            let stored = |n| {
+                let rows = list();
+                rows.len() == n
+                    && rows
+                        .iter()
+                        .all(|row| row.phase == Phase::Ready && row.done == bytes.len() as u64)
+                    && b.node.clipboard_activity().unwrap().len() == n
+            };
+            let path = || {
+                let items = b.clip.items();
+                let [ClipData::Files(files)] = items.as_slice() else {
+                    panic!("missing native files")
+                };
+                files[0].local_path.clone().unwrap()
+            };
+            let downloads = || gate.offsets().iter().filter(|offset| **offset == 0).count();
+            let links = b.node.links().unwrap();
+            let reconnect = || {
+                let old = links.links().by_peer(a.node.id()).unwrap().link;
+                links.disconnect(old, Disconnect::ControlStreamFailed);
+                old
+            };
+
+            copy();
+            wait_for("first automatic delivery published and stored", 10., || stored(1)).await;
+            let original = path();
+            let declaration = b.clip.change_count();
+            let finished = list();
+            let requests =
+                || oink_network::link::testing::low_open_attempts(&links, oink_protocol::frame::StreamKind::Clipboard);
+            let first_requests = requests();
+            assert!(first_requests > 0);
+            for round in 1..=3 {
+                let old = reconnect();
+                // Positive barrier: the receiver processed the reannounced
+                // metadata, not merely a link Ready event or a quiet interval.
+                wait_for("replay cache check or replacement publication", 10., || {
+                    gate.cache_checks.load(std::sync::atomic::Ordering::Acquire) == round
+                        || b.clip.change_count() != declaration
+                })
+                .await;
+                assert_ne!(links.links().by_peer(a.node.id()).unwrap().link, old);
+                assert_eq!(b.clip.change_count(), declaration);
+                assert_eq!(list(), finished);
+                assert_eq!(path(), original);
+                let files = b.clip.contents().unwrap();
+                let pasted = tokio::task::spawn_blocking(move || {
+                    let mut value = Vec::new();
+                    std::io::Read::read_to_end(&mut files.open(0).unwrap(), &mut value).unwrap();
+                    value
+                })
+                .await
+                .unwrap();
+                assert_eq!(pasted, bytes);
+                assert_eq!(downloads(), 1, "repeat paste must use the completed cache");
+                assert_eq!(
+                    requests(),
+                    first_requests,
+                    "a replay must not reopen a clipboard stream"
+                );
+            }
+
+            std::fs::remove_file(&original).unwrap();
+            reconnect();
+            wait_for("missing cache requires a fresh delivery", 10., || stored(2)).await;
+            assert_ne!(path(), original);
+            assert_eq!(std::fs::read(path()).unwrap(), bytes);
+            assert_eq!(downloads(), 2);
+            // Source echo suppression is independent of replay on the receiver.
+            // A real file selection cannot be rebound to an old namespace.
+            let sender = a.node.clipboard().unwrap();
+            for (dedupe, expected) in [(false, 3), (true, 4)] {
+                sender.set_settings(oink_clipboard::policy::Settings {
+                    dedupe,
+                    ..sender.settings()
+                });
+                copy();
+                wait_for("explicit recopy of unchanged bytes is new", 10., || stored(expected)).await;
+                assert_eq!(downloads(), expected);
+                assert_ne!(list()[0].id, list()[1].id);
+            }
+            let replacement = [0x47; 28_006];
+            std::fs::write(&source, replacement).unwrap();
+            copy();
+            wait_for("same name and size with new bytes", 10., || stored(5)).await;
+            assert_eq!(std::fs::read(path()).unwrap(), replacement);
+            assert_eq!(downloads(), 5);
+
+            // Replace the clipboard synchronously inside the cache probe, just
+            // before its miss is returned. The stale repair must not republish.
+            let before = requests();
+            std::fs::remove_file(path()).unwrap();
+            *gate.copy_during_check.lock().unwrap() = Some(b.clip.clone());
+            reconnect();
+            let local = vec![ClipData::Text("new local clipboard".into())];
+            wait_for("new local copy wins during cache revalidation", 10., || {
+                a.clip.items() == local
+            })
+            .await;
+            b.node.clipboard().unwrap().settle().await;
+            assert_eq!(b.clip.items(), local);
+            assert_eq!(list().len(), 5);
+            assert_eq!(requests(), before);
+            shutdown(vec![a, b]).await;
+        },
+    );
+}
+
 #[test]
 fn file_transfer_interrupted_by_link_drop_completes_after_reconnect() {
     common::watchdog::run(
