@@ -1838,6 +1838,7 @@ fn media_pacer(fps: u32) -> PacerInterceptor {
 
 const RATE_STEPS: &[u32] = &[30, 45, 60, 75, 90, 120, 144, 165, 200, 240];
 const PLAYBACK_EXPIRY: Duration = Duration::from_secs(5);
+const CAPACITY_RECOVERY_WINDOWS: u8 = 6;
 
 struct FrameRate {
     requested: u32,
@@ -1912,17 +1913,20 @@ impl FrameRate {
         let pictures = b.capture.screen_frames.saturating_sub(a.capture.screen_frames);
         let busy = b.capture.encoder_busy.saturating_sub(a.capture.encoder_busy);
         let drops = b.capture.encoder_dropped.saturating_sub(a.capture.encoder_dropped);
+        let submitted = b.capture.submitted.saturating_sub(a.capture.submitted);
         let encoded = b.capture.encoded.saturating_sub(a.capture.encoded);
         let repeats = b.capture.repeated.saturating_sub(a.capture.repeated);
         let expected = (interval.as_secs_f64() * self.target as f64).round() as u64;
         let demand = pictures.min(expected);
-        // There can be two frames in flight. A long callback alone does not
-        // mean the encoder fell behind; require lost throughput as well.
         let fresh_encoded = encoded.saturating_sub(repeats);
         let encode_us = mean_encode_us(a, b);
         let behind = fresh_encoded * 10 < demand * 9;
         let slow = encode_us * u64::from(self.target) > 1_000_000;
-        let encoder = drops >= 2 || (behind && (busy * 20 >= demand.max(1) || slow));
+        // WindowServer updates coalesced before submission are not encoder
+        // failures. A slow callback needs evidence of blocked or lost work;
+        // up to two accepted pictures can still be in flight across a tick.
+        let pressure = busy != 0 || drops != 0 || submitted.saturating_sub(encoded) > 2;
+        let encoder = drops >= 2 || (behind && (busy * 20 >= demand.max(1) || (slow && pressure)));
         if demand < 12 {
             self.stressed = None;
             self.stable = 0;
@@ -1959,16 +1963,15 @@ impl FrameRate {
             } else if reason == DisplayPace::Network {
                 2
             } else {
-                6
+                CAPACITY_RECOVERY_WINDOWS
             };
             return Some((lower, reason));
         }
         self.stressed = None;
         let sent = b.sent.saturating_sub(a.sent);
-        // During a network downshift the capture pacer can coalesce several
-        // updates into one slot. Probe against the work actually admitted, not
-        // all WindowServer updates, only on a clean, fully demanded link.
-        let probe = if limit == DisplayPace::Network
+        // Probe against admissions on a clean, fully demanded link. Local
+        // counters alone cannot establish recovery from viewer overload.
+        let probe = if matches!(limit, DisplayPace::Network | DisplayPace::Encoder)
             && self.target < self.requested
             && pictures >= expected
             && repeats == 0
@@ -1980,7 +1983,7 @@ impl FrameRate {
             && b.overflows == a.overflows
             && encode_us * u64::from(self.requested) <= 1_000_000
         {
-            demand.min(b.capture.submitted.saturating_sub(a.capture.submitted))
+            demand.min(submitted)
         } else {
             demand
         };
@@ -1995,6 +1998,10 @@ impl FrameRate {
             // capacity are not successful probes of the next rate.
             self.stable = 0;
             return None;
+        }
+        if probe < demand && limit == DisplayPace::Encoder {
+            // Even after a measurement reset, require a full capacity probe.
+            self.recovery_windows = self.recovery_windows.max(CAPACITY_RECOVERY_WINDOWS);
         }
         self.stable = self.stable.saturating_add(1);
         if self.target == self.requested || self.stable < self.recovery_windows {
@@ -2051,6 +2058,7 @@ struct NetworkSample {
     pictures: u64,
     fps: u64,
     encoder_bps: u64,
+    sent: u64,
     packets: u64,
     repairs: u64,
     requests: u64,
@@ -2065,6 +2073,7 @@ impl NetworkSample {
             pictures: capture.screen_frames,
             fps: capture.target_fps,
             encoder_bps: capture.target_bps,
+            sent: queue.sent.load(Ordering::Relaxed),
             packets: queue.packets.load(Ordering::Relaxed),
             repairs: queue.repairs.load(Ordering::Relaxed),
             requests: queue.keyframe_requests.load(Ordering::Relaxed),
@@ -2114,6 +2123,7 @@ struct VideoBudget {
     rtt: Option<(Instant, u32)>,
     loss: Option<(Instant, f64)>,
     media: Option<Instant>,
+    single_packet_since: Option<Instant>,
     last_cut: Option<Instant>,
     period: Pressure,
 }
@@ -2127,6 +2137,7 @@ impl Default for VideoBudget {
             rtt: None,
             loss: None,
             media: None,
+            single_packet_since: None,
             last_cut: None,
             period: Pressure::Clear,
         }
@@ -2167,15 +2178,17 @@ impl VideoBudget {
         let a = self.previous.replace(b)?;
         let now = b.at;
         let elapsed = now.saturating_duration_since(a.at);
+        let min_frames = (12. * elapsed.as_secs_f64()).ceil().max(3.) as u64;
         if elapsed.is_zero()
             || elapsed > SIGNAL_LIFETIME
             || a.fps != b.fps
             || b.fps != u64::from(target)
+            || b.sent < a.sent
             || b.packets < a.packets
             || b.repairs < a.repairs
             || b.requests < a.requests
             || b.overflows < a.overflows
-            || b.pictures.saturating_sub(a.pictures) < (12. * elapsed.as_secs_f64()).ceil().max(3.) as u64
+            || b.pictures.saturating_sub(a.pictures) < min_frames
         {
             self.reset();
             self.previous = Some(b);
@@ -2217,9 +2230,8 @@ impl VideoBudget {
         // A fresh slow Pong plus an independent slow delivery window can
         // advance the first soft bitrate cut only. Never lower cadence or
         // compound cuts just because a playback report arrived.
-        let slow_delivery = self.percent == 100
-            && rtt_ms.is_some_and(|ms| ms >= 40)
-            && viewer.is_some_and(|v| Self::delivery_behind(v, target));
+        let delivery_behind = viewer.is_some_and(|v| Self::delivery_behind(v, target));
+        let slow_delivery = self.percent == 100 && rtt_ms.is_some_and(|ms| ms >= 40) && delivery_behind;
         let confirmed = extreme
             || slow_delivery
             || overflows >= 2
@@ -2252,7 +2264,34 @@ impl VideoBudget {
             && !self.loss.is_some_and(|(at, pct)| recent(at) && pct >= 2.);
         self.burst.observe(now, burst_pressure, clean);
 
-        if !confirmed {
+        // A Pong measures the input link, not the video socket. When each
+        // picture already fits one RTP packet, lowering bitrate again won't
+        // reduce the number of datagrams. Require sustained wire progress
+        // across poll boundaries, never just an empty queue or a quiet screen.
+        let light = clean_wire
+            && packets >= min_frames
+            && packets == b.sent - a.sent
+            && a.backlog == 0
+            && b.backlog == 0
+            && loss.unwrap_or_default() == 0.
+            && !delivery_behind
+            && viewer.is_none_or(|v| !v.overloaded);
+        if light {
+            self.single_packet_since.get_or_insert(a.at);
+        } else {
+            self.single_packet_since = None;
+        }
+        let rtt_only = delay
+            && !repeated_extreme
+            && !self.media.is_some_and(recent)
+            && prior_loss.unwrap_or_default() == 0.
+            && self
+                .single_packet_since
+                .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(400));
+
+        // Keep the first quality cut, emergency cuts and peak smoothing.
+        // Repeated extreme RTTs or any actual media pressure still qualify.
+        if !confirmed || (rtt_only && self.percent < 100 && !extreme) {
             if delay || losing || media {
                 self.period = self.period.max(Pressure::Hold);
             }
@@ -2261,7 +2300,7 @@ impl VideoBudget {
 
         // Spare cadence until compression has already been reduced. A second
         // extreme sample may skip the ordinary two-second persistence test.
-        self.period = self.period.max(if self.percent == 100 {
+        self.period = self.period.max(if self.percent == 100 || rtt_only {
             Pressure::Hold
         } else if repeated_extreme {
             Pressure::Critical
@@ -2996,6 +3035,84 @@ mod tests {
     }
 
     #[test]
+    fn coalesced_mac_updates_with_slow_callbacks_do_not_cost_a_rate_step() {
+        let mut control = FrameRate::default();
+        control.reset(60);
+        let start = Instant::now();
+        let mut previous = VideoCounters::default();
+        // Consecutive Mac observations from two bursts. The pacer admitted
+        // 32+36 pictures during the latter; all 68 completed across the boundary.
+        for (i, (pictures, admitted, completed, us)) in [
+            (19, 17, 16, 16_971),
+            (16, 14, 14, 18_041),
+            (42, 32, 31, 18_583),
+            (44, 36, 37, 17_255),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut b = previous;
+            b.capture.screen_frames += pictures;
+            b.capture.submitted += admitted;
+            b.capture.encoded += completed;
+            b.capture.encode_time_us += us * completed;
+            b.sent += completed;
+            b.packets += completed;
+            assert_eq!(
+                control.observe(
+                    previous,
+                    b,
+                    start + FEEDBACK_WINDOW * (i as u32 + 1),
+                    FEEDBACK_WINDOW,
+                    Pressure::Clear,
+                    DisplayPace::Steady
+                ),
+                None
+            );
+            previous = b;
+        }
+        // The same slow callbacks with actual slot contention or drops
+        // must still reduce cadence after sustained capacity loss.
+        for (busy, drops) in [(1, 0), (0, 2)] {
+            let mut sample = motion(44, 36, busy);
+            sample.capture.encoder_dropped = drops;
+            sample.capture.submitted += drops;
+            sample.capture.encode_time_us = 36 * 18_000;
+            for expected in [None, Some((45, DisplayPace::Encoder))] {
+                assert_eq!(
+                    control.observe(
+                        VideoCounters::default(),
+                        sample,
+                        start,
+                        FEEDBACK_WINDOW,
+                        Pressure::Clear,
+                        DisplayPace::Steady
+                    ),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn encoder_recovery_needs_six_clean_active_windows_even_when_the_pacer_coalesces() {
+        let mut rates = RateMonitor::default();
+        rates.cadence.reset(60);
+        rates.set_cadence(45, DisplayPace::Encoder, |_| Ok(()));
+        let now = Instant::now();
+        for i in 1..=10 {
+            let mut b = motion(65, 37, 0);
+            b.capture.submitted = 37;
+            b.packets = 37;
+            if i == 4 {
+                b.capture.encoder_busy = 1;
+            }
+            let decision = rates.adjust(VideoCounters::default(), b, now + FEEDBACK_WINDOW * i, FEEDBACK_WINDOW);
+            assert_eq!(decision, (i == 10).then_some((60, DisplayPace::Steady)));
+        }
+    }
+
+    #[test]
     fn viewer_feedback_expires_rejects_replays_and_never_exceeds_the_request() {
         let mut control = FrameRate::default();
         control.reset(100);
@@ -3038,6 +3155,7 @@ mod tests {
     struct Replay {
         rates: RateMonitor,
         poll: NetworkSample,
+        packets_per_poll: u64,
         elapsed_ms: u64,
         fps: u32,
         quality: u32,
@@ -3056,6 +3174,7 @@ mod tests {
                 pictures: 0,
                 fps: fps.into(),
                 encoder_bps: 0,
+                sent: 0,
                 packets: 0,
                 repairs: 0,
                 requests: 0,
@@ -3070,6 +3189,7 @@ mod tests {
             Self {
                 rates,
                 poll,
+                packets_per_poll: 400,
                 elapsed_ms: 0,
                 fps,
                 quality: 100,
@@ -3090,7 +3210,8 @@ mod tests {
             self.elapsed_ms += 200;
             self.poll.at += Duration::from_millis(200);
             self.poll.pictures += 12;
-            self.poll.packets += 400;
+            self.poll.sent += u64::from(self.fps / 5);
+            self.poll.packets += self.packets_per_poll;
             self.poll.fps = self.fps.into();
             self.rates.poll_network(self.poll, rtt, loss, viewer, |percent| {
                 self.quality = percent;
@@ -3214,6 +3335,42 @@ mod tests {
             assert_eq!(Replay::new(60).tick_with_viewer(rtt, None, Some(&slow)), (100, 60));
         }
         assert_eq!(Replay::new(60).tick_with_viewer(Some(761), None, Some(&slow)), (64, 60));
+    }
+
+    #[test]
+    fn single_packet_motion_does_not_compound_moderate_control_link_stalls() {
+        let mut replay = Replay::new(60);
+        // Synthetic 200 ms sampling of the observed one-packet-per-frame
+        // periods. Match two independent Pongs each second.
+        replay.packets_per_poll = 12;
+        assert_eq!(replay.second(76, 173), (80, 60));
+        assert_eq!(replay.second(181, 440), (51, 60));
+        assert_eq!(replay.second(156, 391), (50, 60));
+        assert_eq!(replay.second(141, 35), (50, 60));
+        // Confirmed severe RTTs cannot be ignored even for tiny pictures.
+        assert_eq!(replay.second(410, 390), (50, 45));
+    }
+
+    #[test]
+    fn actual_wire_pressure_revokes_single_packet_protection() {
+        for cause in ["loss", "repair", "backlog", "keyframe", "large"] {
+            let mut replay = Replay::new(60);
+            replay.packets_per_poll = 12;
+            assert_eq!(replay.second(80, 95), (80, 60));
+            assert_eq!(replay.second(82, 90), (80, 60));
+            for _ in 0..10 {
+                match cause {
+                    "repair" => replay.poll.repairs += 5,
+                    "backlog" => replay.poll.backlog = 2,
+                    "keyframe" => replay.poll.requests += 1,
+                    "large" => replay.packets_per_poll = 400,
+                    _ => {}
+                }
+                replay.tick(Some(80), (cause == "loss").then_some(4.));
+            }
+            assert!(replay.quality < 80, "{cause}");
+            assert_eq!(replay.fps, 45, "{cause}");
+        }
     }
 
     #[test]

@@ -130,7 +130,11 @@ impl Budget {
         // Require an unused scanout opportunity, a recent cheap swap, and
         // room for the newest picture even after one optional refresh. Never
         // buy an extra refresh on slow panels, or with stale packet bursts.
+        // A delayed pair can arrive almost simultaneously and look young
+        // on both clocks. If the separation cannot even cover the last swap,
+        // send the newest directly instead of putting a vsync in front of it.
         previous == target
+            && newest.saturating_duration_since(first) > cost
             && refresh <= Duration::from_millis(20)
             && gap >= refresh
             && gap < Duration::from_millis(100)
@@ -166,6 +170,25 @@ mod tests {
                 .unwrap();
             assert_eq!(selected, Some((at(second), replaced)));
         }
+    }
+
+    #[test]
+    fn a_compressed_pair_does_not_queue_a_refresh_ahead_of_the_latest_picture() {
+        let start = Instant::now();
+        let us = |n| start + Duration::from_micros(n);
+        let target = Target { hz: 120, ..TARGET };
+        let mut budget = Budget::default();
+        budget.swapped(target, us(0), us(2_478));
+        for (delta, replaced) in [(0, true), (400, true), (2478, true), (3000, false), (6000, false)] {
+            let ready = Ready::Pair(us(19_000 - delta), us(19_000));
+            let selected = ready
+                .select(false, |older, latest| {
+                    Ok(budget.allows(target, older, *latest, us(20_000)))
+                })
+                .unwrap();
+            assert_eq!(selected, Some((us(19_000), replaced)));
+        }
+        assert!(!budget.allows(target, us(19_000), us(18_000), us(20_000)));
     }
 
     #[test]
