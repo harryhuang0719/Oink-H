@@ -22,8 +22,9 @@ fn fingerprint(info: &DisplayInfo) -> Result<String, DisplayError> {
         };
     };
     let data = edid::parse(&bytes).ok_or(DisplayError::Unsupported)?;
-    let serial = bytes[54..126]
-        .chunks_exact(18)
+    let (descriptors, _) = bytes[54..126].as_chunks::<18>();
+    let serial = descriptors
+        .iter()
         .find(|row| row[..4] == [0, 0, 0, 0xff])
         .map_or(&[][..], |s| &s[5..]);
     Ok(format!(

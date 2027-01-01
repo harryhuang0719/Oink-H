@@ -257,8 +257,8 @@ pub(super) fn configure(expected: &Desktop, target: &[Screen]) -> Result<(), Dis
     }
     arrangement::configure(|config| {
         for (id, mode) in &modes {
-            // SAFETY: fresh matching display/mode and a live Quartz transaction.
             check(
+                // SAFETY: fresh matching display/mode and a live Quartz transaction.
                 unsafe { CGConfigureDisplayWithDisplayMode(config, *id, Some(mode), None) },
                 "CGConfigureDisplayWithDisplayMode",
             )?;
@@ -269,8 +269,8 @@ pub(super) fn configure(expected: &Desktop, target: &[Screen]) -> Result<(), Dis
                 if b.primary != primary || (a.x, a.y, a.primary) == (b.x, b.y, b.primary) && a.same_mode(b) {
                     continue;
                 }
-                // SAFETY: fresh matching physical ID; validated integer coordinates.
                 check(
+                    // SAFETY: fresh matching physical ID; validated integer coordinates.
                     unsafe { CGConfigureDisplayOrigin(config, ids[&a.key], b.x, b.y) },
                     "CGConfigureDisplayOrigin",
                 )?;

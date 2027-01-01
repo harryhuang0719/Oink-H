@@ -648,6 +648,7 @@ fn destination(node: &Node) -> Result<PathBuf> {
             unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) }.map_err(|_| DESTINATION)?;
         // SAFETY: copy before releasing the single shell allocation.
         let dir = unsafe { OsString::from_wide(raw.as_wide()) };
+        // SAFETY: the known-folder result is COM-allocated and no longer borrowed.
         unsafe { CoTaskMemFree(Some(raw.0.cast())) };
         PathBuf::from(dir)
     };
