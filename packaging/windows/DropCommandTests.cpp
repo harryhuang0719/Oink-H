@@ -16,7 +16,10 @@ static void selection() {
     };
     const std::vector<std::wstring> mixed = {LR"(C:\foo bar\-file & %TEMP%.txt)", LR"(C:\)", LR"(\\server\share\资料)"};
     const auto args = line(mixed);
-    assert(args == LR"("C:\Program Files\Oink\oink-agent.exe" oink-drop -- "C:\foo bar\-file & %TEMP%.txt" "C:\\" "\\server\share\资料")");
+    // MSVC's assert stringifies its expression. Keep raw paths out of the
+    // macro so its diagnostic string never reinterprets their backslashes.
+    const std::wstring expected = LR"("C:\Program Files\Oink\oink-agent.exe" oink-drop -- "C:\foo bar\-file & %TEMP%.txt" "C:\\" "\\server\share\资料")";
+    assert(args == expected);
 #ifdef _WIN32
     int count = 0;
     auto argv = CommandLineToArgvW(args.c_str(), &count);
