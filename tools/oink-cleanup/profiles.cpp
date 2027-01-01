@@ -1,13 +1,18 @@
 #include "cleanup.h"
 #include "inventory.h"
 #include "ProfileList.h"
+#include "../../packaging/windows/DropRegistration.h"
 #include <sddl.h>
 
 namespace {
 constexpr auto currentVersion = L"Software\\Microsoft\\Windows\\CurrentVersion";
 constexpr auto userClasses = L"Software\\Classes";
 
-void shellKeys(Report& report, HKEY hive, const Text& classes) {
+void shellKeys(Report& report, HKEY hive, const Text& classes, const Text& program) {
+    drop_registration::cleanup(classes + L"\\", program,
+        [&](const Text& key, const wchar_t* name, const Text& expected) {
+            return equal(registryString(hive, key, name), expected);
+        }, [&](const Text& key) { registryKey(report, hive, key); });
     registryKey(report, hive, join(classes, join(L"CLSID", own::paste)));
     for (const auto* item : {L"*", L"Directory", L"Directory\\Background"})
         registryKey(report, hive, join(classes, join(item, join(L"shell", own::pasteVerb))));
@@ -169,10 +174,10 @@ void cleanProfiles(Report& report, const Text& program) {
             loginKeys(report, HKEY_USERS, mount, program);
             // Loaded profiles route Software\\Classes through the separate
             // *_Classes hive. NTUSER.DAT can still contain historical keys.
-            if (mount != sid || missing(status)) shellKeys(report, HKEY_USERS, join(mount, userClasses));
+            if (mount != sid || missing(status)) shellKeys(report, HKEY_USERS, join(mount, userClasses), program);
         });
         hive(report, join(path, L"AppData\\Local\\Microsoft\\Windows\\UsrClass.dat"), classes, !backup,
-            [&](const Text& mount) { shellKeys(report, HKEY_USERS, mount); });
+            [&](const Text& mount) { shellKeys(report, HKEY_USERS, mount, program); });
         cleanShortcuts(report, join(path, L"Desktop"), program);
         cleanShortcuts(report, join(path, L"AppData\\Roaming\\Microsoft\\Windows\\Start Menu"), program);
         profileData(report, path);

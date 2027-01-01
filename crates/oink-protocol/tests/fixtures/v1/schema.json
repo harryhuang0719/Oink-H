@@ -11,6 +11,7 @@
     "oink.group/1",
     "oink.config.fork-repair/1",
     "oink.core.direct-recheck/1",
+    "oink.direct-drop/1",
     "oink.input/1",
     "oink.clipboard/1",
     "oink.low/1",
@@ -197,6 +198,39 @@
         [
           2,
           "Pinch"
+        ]
+      ]
+    ],
+    [
+      "DirectDropCode",
+      [
+        [
+          0,
+          "Waiting"
+        ],
+        [
+          1,
+          "Proceed"
+        ],
+        [
+          2,
+          "Stored"
+        ],
+        [
+          3,
+          "Declined"
+        ],
+        [
+          4,
+          "Cancelled"
+        ],
+        [
+          5,
+          "Failed"
+        ],
+        [
+          6,
+          "Busy"
         ]
       ]
     ],
@@ -12923,6 +12957,228 @@
         ],
         "name": "ControlSyncLock"
       }
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "id": 5376,
+      "name": "DirectDropOffer",
+      "pause": "Suspend",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": {
+        "fields": [
+          {
+            "absence": "required",
+            "key": 1,
+            "name": "transfer",
+            "shape": "Id16"
+          },
+          {
+            "absence": "required",
+            "key": 2,
+            "name": "names",
+            "shape": "List<Text<1024>,64>"
+          },
+          {
+            "absence": "required",
+            "key": 3,
+            "name": "total",
+            "shape": "u64"
+          },
+          {
+            "absence": "required",
+            "key": 4,
+            "name": "files",
+            "shape": "u32"
+          },
+          {
+            "absence": "required",
+            "key": 5,
+            "name": "folders",
+            "shape": "u32"
+          },
+          {
+            "absence": "required",
+            "key": 6,
+            "name": "manifest_hash",
+            "shape": "Hash32"
+          },
+          {
+            "absence": "required",
+            "key": 7,
+            "name": "resume",
+            "shape": "bool"
+          }
+        ],
+        "name": "DirectDropOffer"
+      }
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "id": 5377,
+      "name": "DirectDropManifest",
+      "pause": "Suspend",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": {
+        "fields": [
+          {
+            "absence": "required",
+            "key": 1,
+            "name": "items",
+            "shape": "List<DirectDropItem,4096>"
+          }
+        ],
+        "name": "DirectDropManifest"
+      }
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "id": 5378,
+      "name": "DirectDropChunk",
+      "pause": "Suspend",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": {
+        "fields": [
+          {
+            "absence": "required",
+            "key": 1,
+            "name": "offset",
+            "shape": "u64"
+          },
+          {
+            "absence": "required",
+            "key": 2,
+            "name": "bytes",
+            "shape": "Bytes<262144>"
+          }
+        ],
+        "name": "DirectDropChunk"
+      }
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "id": 5379,
+      "name": "DirectDropReply",
+      "pause": "Suspend",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": {
+        "fields": [
+          {
+            "absence": "required",
+            "key": 1,
+            "name": "transfer",
+            "shape": "Id16"
+          },
+          {
+            "absence": "required",
+            "key": 2,
+            "name": "code",
+            "shape": "DirectDropCode"
+          },
+          {
+            "absence": "required",
+            "key": 3,
+            "name": "offset",
+            "shape": "u64"
+          }
+        ],
+        "name": "DirectDropReply"
+      }
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "id": 5380,
+      "name": "DirectDropSignal",
+      "pause": "Suspend",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": {
+        "fields": [
+          {
+            "absence": "required",
+            "key": 1,
+            "name": "transfer",
+            "shape": "Id16"
+          },
+          {
+            "absence": "required",
+            "key": 2,
+            "name": "cancel_source",
+            "shape": "bool"
+          }
+        ],
+        "name": "DirectDropSignal"
+      }
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "id": 5381,
+      "name": "DirectDropProbe",
+      "pause": "Suspend",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": {
+        "fields": [
+          {
+            "absence": "required",
+            "key": 1,
+            "name": "challenge",
+            "shape": "Id16"
+          }
+        ],
+        "name": "DirectDropProbe"
+      }
     }
   ],
   "open_enums": [
@@ -18765,6 +19021,161 @@
         }
       ],
       "name": "CacheClear"
+    },
+    {
+      "fields": [
+        {
+          "absence": "required",
+          "key": 1,
+          "name": "transfer",
+          "shape": "Id16"
+        },
+        {
+          "absence": "required",
+          "key": 2,
+          "name": "names",
+          "shape": "List<Text<1024>,64>"
+        },
+        {
+          "absence": "required",
+          "key": 3,
+          "name": "total",
+          "shape": "u64"
+        },
+        {
+          "absence": "required",
+          "key": 4,
+          "name": "files",
+          "shape": "u32"
+        },
+        {
+          "absence": "required",
+          "key": 5,
+          "name": "folders",
+          "shape": "u32"
+        },
+        {
+          "absence": "required",
+          "key": 6,
+          "name": "manifest_hash",
+          "shape": "Hash32"
+        },
+        {
+          "absence": "required",
+          "key": 7,
+          "name": "resume",
+          "shape": "bool"
+        }
+      ],
+      "name": "DirectDropOffer"
+    },
+    {
+      "fields": [
+        {
+          "absence": "required",
+          "key": 1,
+          "name": "path",
+          "shape": "Text<1024>"
+        },
+        {
+          "absence": "required",
+          "key": 2,
+          "name": "directory",
+          "shape": "bool"
+        },
+        {
+          "absence": "required",
+          "key": 3,
+          "name": "size",
+          "shape": "u64"
+        },
+        {
+          "absence": "required",
+          "key": 4,
+          "name": "digest",
+          "shape": "Hash32"
+        }
+      ],
+      "name": "DirectDropItem"
+    },
+    {
+      "fields": [
+        {
+          "absence": "required",
+          "key": 1,
+          "name": "items",
+          "shape": "List<DirectDropItem,4096>"
+        }
+      ],
+      "name": "DirectDropManifest"
+    },
+    {
+      "fields": [
+        {
+          "absence": "required",
+          "key": 1,
+          "name": "offset",
+          "shape": "u64"
+        },
+        {
+          "absence": "required",
+          "key": 2,
+          "name": "bytes",
+          "shape": "Bytes<262144>"
+        }
+      ],
+      "name": "DirectDropChunk"
+    },
+    {
+      "fields": [
+        {
+          "absence": "required",
+          "key": 1,
+          "name": "transfer",
+          "shape": "Id16"
+        },
+        {
+          "absence": "required",
+          "key": 2,
+          "name": "code",
+          "shape": "DirectDropCode"
+        },
+        {
+          "absence": "required",
+          "key": 3,
+          "name": "offset",
+          "shape": "u64"
+        }
+      ],
+      "name": "DirectDropReply"
+    },
+    {
+      "fields": [
+        {
+          "absence": "required",
+          "key": 1,
+          "name": "transfer",
+          "shape": "Id16"
+        },
+        {
+          "absence": "required",
+          "key": 2,
+          "name": "cancel_source",
+          "shape": "bool"
+        }
+      ],
+      "name": "DirectDropSignal"
+    },
+    {
+      "fields": [
+        {
+          "absence": "required",
+          "key": 1,
+          "name": "challenge",
+          "shape": "Id16"
+        }
+      ],
+      "name": "DirectDropProbe"
     },
     {
       "fields": [
@@ -28029,6 +28440,17 @@
       "kind": 11,
       "low": true,
       "name": "Cache",
+      "priority": 1,
+      "reliable": false
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1"
+      ],
+      "datagram": false,
+      "kind": 17,
+      "low": true,
+      "name": "DirectDrop",
       "priority": 1,
       "reliable": false
     },

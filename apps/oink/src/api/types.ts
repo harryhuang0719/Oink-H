@@ -357,6 +357,7 @@ export type ApiEvent =
 
   | { type: "show_window" }
   | { type: "open_clipboard_history"; data: { at_ms: number } }
+  | { type: "oink_drop_changed" }
 
   | { type: "wallpapers" };
 

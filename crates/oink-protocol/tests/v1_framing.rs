@@ -282,6 +282,39 @@ fn known_unnegotiated_wrong_channel_and_error_reply_rules() {
     assert_eq!(malformed.isolation, Isolation::PhysicalConnection);
 }
 #[test]
+fn drop_requires_a_negotiated_member_low_operation_in_both_directions() {
+    let legacy = Agreement::new(
+        registry::CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|cap| *cap != registry::DIRECT_DROP)
+            .map(str::to_owned),
+    )
+    .unwrap();
+    let current = all();
+    let mut ctx = context(&legacy);
+    ctx.kind = 17;
+    ctx.transport = Transport::Low;
+    assert!(ctx.admit_low_open(17).is_err());
+    for type_id in 0x1500..=0x1505 {
+        let header = FrameHeader {
+            type_id,
+            payload_length: 1,
+        };
+        ctx.agreement = &legacy;
+        assert_eq!(ctx.admit(header).unwrap_err().code, ErrorCode::UnnegotiatedCapability);
+        ctx.agreement = &current;
+        ctx.phase = Phase::Admission;
+        assert!(ctx.admit_low_open(17).is_err());
+        ctx.phase = Phase::Member;
+        assert!(ctx.admit_low_open(17).is_ok());
+        assert!(ctx.admit(header).is_ok());
+        ctx.transport = Transport::Reliable;
+        assert_eq!(ctx.admit(header).unwrap_err().code, ErrorCode::InvalidChannel);
+        ctx.transport = Transport::Low;
+    }
+}
+#[test]
 fn pairing_is_direct_and_low_business_waits_for_membership() {
     let agreement = all();
     let mut ctx = context(&agreement);

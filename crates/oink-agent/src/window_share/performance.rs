@@ -276,6 +276,49 @@ impl Owner {
         sender.update_network(rtt, loss, viewer);
     }
 
+    /// Called on the existing one-second owner tick, never on the frame or
+    /// input path. Copy only already accepted, timestamped measurements.
+    pub(super) fn sample_doctor(&self) {
+        let Some(s) = self.session.as_ref() else { return };
+        if !visible(&s.view)
+            || s.resizing
+            || s.recovery.pending()
+            || !self
+                .handle
+                .snapshot
+                .try_lock()
+                .is_ok_and(|v| !v.input_blocked(&s.view.id))
+        {
+            return;
+        }
+        let peer = s.view.peer;
+        let Some(link) = self.streams.active_link(peer) else {
+            return;
+        };
+        let now = Instant::now();
+        let revision = s.view.geometry.revision;
+        let epoch = s.epoch();
+        let matched = if epoch != 0 && self.streams.continuity(peer) {
+            s.timing.matched_at(revision, now)
+        } else {
+            None
+        };
+        crate::doctor::sample_display(
+            &self.node,
+            peer,
+            link,
+            now,
+            crate::doctor::Observation {
+                opened: s.opened,
+                epoch,
+                revision,
+                encoder: s.metrics.encoder,
+                viewer: s.metrics.viewer,
+                matched,
+            },
+        );
+    }
+
     pub(super) fn measure_source(&mut self) {
         let Some(session) = self.session.as_mut() else { return };
         let view = &session.view;

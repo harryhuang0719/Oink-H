@@ -15,6 +15,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSData, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSSize, NSString};
 
+mod status_drop;
+
 fn status_icon(look: crate::tray::TrayLook) -> Retained<NSImage> {
     let logical_size = NSSize::new(16.0, 16.0);
     let image = NSImage::initWithSize(NSImage::alloc(), logical_size);
@@ -294,6 +296,7 @@ impl Delegate {
         if let Some(button) = status_item.button(mtm) {
             button.setImage(Some(&status_icon(crate::tray::TrayLook::default())));
             button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
+            status_drop::install(&button);
             // Keep actions on the button instead of assigning status_item.menu:
             // AppKit bypasses actions for an attached menu, including our
             // double-click path to the main window.

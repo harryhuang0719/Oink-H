@@ -11,17 +11,26 @@ import Foundation
             // Atomic rename claims an action across simultaneous helper launches.
             // Remove it before spawning the CLI: interrupted clicks never replay.
             do { try FileManager.default.moveItem(at: request, to: claimed) } catch { continue }
-            let bytes = try? Data(contentsOf: claimed)
+            let arguments = readArguments(claimed)
             try? FileManager.default.removeItem(at: claimed)
-            guard let bytes, let value = try? JSONDecoder().decode(PasteRequest.self, from: bytes), value.isCurrent else { continue }
+            guard let arguments else { continue }
             let process = Process()
             process.executableURL = agent
-            process.arguments = ["paste-as-file", value.directory]
+            process.arguments = arguments
             do {
                 try process.run()
                 process.waitUntilExit()
-                if process.terminationStatus != 0 { NSLog("Oink Paste as File failed: status=%d", process.terminationStatus) }
-            } catch { NSLog("Oink Paste as File launch failed: %@", error.localizedDescription) }
+                if process.terminationStatus != 0 { NSLog("Oink Finder action failed: status=%d", process.terminationStatus) }
+            } catch { NSLog("Oink Finder action launch failed") }
         }
+    }
+
+    private static func readArguments(_ claimed: URL) -> [String]? {
+        guard let attrs = try? claimed.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              attrs.isRegularFile == true, attrs.isSymbolicLink == false,
+              let size = attrs.fileSize, size <= FinderRequest.maxEncodedBytes,
+              let bytes = try? Data(contentsOf: claimed),
+              let value = try? JSONDecoder().decode(FinderRequest.self, from: bytes) else { return nil }
+        return value.arguments
     }
 }

@@ -192,4 +192,10 @@ message_registry! {
     0x1306 => ControlLockFence(ControlLockFence), [Route {kind:3, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.input/1", "oink.sync-lock/1"], Suspend;
     0x1307 => ControlLockAck(ControlLockAck), [Route {kind:3, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.input/1", "oink.sync-lock/1"], Suspend;
     0x1308 => ControlSyncLock(ControlSyncLock), [Route {kind:3, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.input/1", "oink.sync-lock/1"], Suspend;
+    0x1500 => DirectDropOffer(DirectDropOffer), [Route {kind:17, transport:Transport::Low, extra_capabilities:&[]}], ["oink.direct-drop/1", "oink.low/1"], Suspend;
+    0x1501 => DirectDropManifest(DirectDropManifest), [Route {kind:17, transport:Transport::Low, extra_capabilities:&[]}], ["oink.direct-drop/1", "oink.low/1"], Suspend;
+    0x1502 => DirectDropChunk(DirectDropChunk), [Route {kind:17, transport:Transport::Low, extra_capabilities:&[]}], ["oink.direct-drop/1", "oink.low/1"], Suspend;
+    0x1503 => DirectDropReply(DirectDropReply), [Route {kind:17, transport:Transport::Low, extra_capabilities:&[]}], ["oink.direct-drop/1", "oink.low/1"], Suspend;
+    0x1504 => DirectDropSignal(DirectDropSignal), [Route {kind:17, transport:Transport::Low, extra_capabilities:&[]}], ["oink.direct-drop/1", "oink.low/1"], Suspend;
+    0x1505 => DirectDropProbe(DirectDropProbe), [Route {kind:17, transport:Transport::Low, extra_capabilities:&[]}], ["oink.direct-drop/1", "oink.low/1"], Suspend;
 }

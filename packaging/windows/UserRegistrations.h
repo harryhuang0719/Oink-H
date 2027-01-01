@@ -1,5 +1,6 @@
 #pragma once
 #include "UninstallCleanup.h"
+#include "DropRegistration.h"
 
 namespace user_registration {
 
@@ -74,7 +75,22 @@ inline void remove_at(HKEY hive, const std::wstring& path, const cloud_cleanup::
     else report_result(report, path, L"open registry parent", result);
 }
 
-inline void classes(HKEY hive, const std::wstring& prefix, const cloud_cleanup::Report& report) {
+inline void classes(HKEY hive, const std::wstring& prefix, const std::wstring& program, const cloud_cleanup::Report& report) {
+    drop_registration::cleanup(prefix, program,
+        [&](const std::wstring& path, const wchar_t* name, const std::wstring& expected) {
+            Key key;
+            auto status = open(hive, path, KEY_QUERY_VALUE, key);
+            std::wstring actual(expected.size() + 1, L'\0');
+            const auto size = static_cast<DWORD>(actual.size() * sizeof(wchar_t));
+            DWORD bytes = size, type = 0;
+            if (status == ERROR_SUCCESS)
+                status = RegQueryValueExW(key.value, name, nullptr, &type, reinterpret_cast<BYTE*>(actual.data()), &bytes);
+            if (status == ERROR_SUCCESS && (type != REG_SZ || bytes != size || actual.back() != L'\0' ||
+                                            _wcsicmp(actual.c_str(), expected.c_str()) != 0))
+                status = ERROR_INVALID_DATA;
+            report_result(report, path, L"check Oink Drop registration owner", status);
+            return status == ERROR_SUCCESS;
+        }, [&](const std::wstring& path) { remove_at(hive, path, report); });
     for (const auto path : {L"Directory\\Background\\shell\\OinkPasteAsFile", L"Directory\\shell\\OinkPasteAsFile",
                             L"*\\shell\\OinkPasteAsFile", L"CLSID\\{87D83265-289B-446D-A5F9-E4B9DA83A875}"})
         remove_at(hive, prefix + path, report);

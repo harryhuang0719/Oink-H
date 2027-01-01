@@ -1,10 +1,11 @@
-// State handler for a classic Explorer verb (Windows 11: Show more options).
+// Independent classic Explorer verbs (Windows 11: Show more options).
 #include <windows.h>
 #include <shobjidl.h>
 #include <initializer_list>
 #include <new>
 static const CLSID kClass = {0x87d83265,0x289b,0x446d,{0xa5,0xf9,0xe4,0xb9,0xda,0x83,0xa8,0x75}};
 static LONG objects = 0;
+#include "DropVerb.h"
 static bool available() {
     // Type queries only: constructing a menu must not render a delayed owner
     // or hydrate Oink's remote-file placeholders.
@@ -37,7 +38,8 @@ public:
 class Factory final : public IClassFactory {
     LONG refs=1;
 public:
-    Factory() { InterlockedIncrement(&objects); }
+    const bool drop;
+    explicit Factory(bool use_drop) : drop(use_drop) { InterlockedIncrement(&objects); }
     ~Factory() { InterlockedDecrement(&objects); }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         if (!out) return E_POINTER;
@@ -49,14 +51,25 @@ public:
     ULONG STDMETHODCALLTYPE Release() override { ULONG n=InterlockedDecrement(&refs); if (!n) delete this; return n; }
     HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown* outer, REFIID iid, void** out) override {
         if (outer) return CLASS_E_NOAGGREGATION;
-        State* obj=new(std::nothrow) State(); if (!obj) return E_OUTOFMEMORY;
-        HRESULT hr=obj->QueryInterface(iid,out); obj->Release(); return hr;
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        auto create = [&](auto* obj) -> HRESULT {
+            if (!obj) return E_OUTOFMEMORY;
+            const HRESULT hr = obj->QueryInterface(iid, out);
+            obj->Release();
+            return hr;
+        };
+        return drop ? create(new(std::nothrow) DropVerb()) : create(new(std::nothrow) State());
     }
     HRESULT STDMETHODCALLTYPE LockServer(BOOL lock) override { if (lock) InterlockedIncrement(&objects); else InterlockedDecrement(&objects); return S_OK; }
 };
 STDAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void** out) {
-    if (clsid!=kClass) return CLASS_E_CLASSNOTAVAILABLE;
-    Factory* obj=new(std::nothrow) Factory(); if (!obj) return E_OUTOFMEMORY;
+    const bool drop = clsid != kClass;
+    if (drop) {
+        CLSID handler{};
+        if (FAILED(CLSIDFromString(own::dropClass, &handler)) || clsid != handler) return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    Factory* obj=new(std::nothrow) Factory(drop); if (!obj) return E_OUTOFMEMORY;
     HRESULT hr=obj->QueryInterface(iid,out); obj->Release(); return hr;
 }
 STDAPI DllCanUnloadNow() { return objects==0?S_OK:S_FALSE; }

@@ -6,6 +6,10 @@ pub mod boot;
 mod creation_queue;
 #[cfg(any(windows, test))]
 mod cursor_dispatch_windows;
+#[cfg(target_os = "macos")]
+mod drop_picker_macos;
+#[cfg(windows)]
+mod drop_picker_windows;
 #[cfg(windows)]
 mod foreground_windows;
 #[cfg(any(target_os = "macos", windows, test))]

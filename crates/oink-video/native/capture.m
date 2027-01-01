@@ -1140,21 +1140,42 @@ static uint64_t late_frame_us(uint32_t fps) {
     return 300000 / fps;
 }
 
-// A late submission followed by an early one is the shortest actual gap
-// allowed by the pacing window (9.166 ms at 60 Hz).
-static uint64_t min_submission_gap_us(uint32_t fps) {
-    return min_frame_us(fps) - late_frame_us(fps);
-}
+typedef struct {
+    uint64_t slot;    // Nominal slot to commit only after a successful submission.
+    uint64_t retryAt; // Absolute deadline for the latest picture if slot is zero.
+} OinkFreshPlan;
 
-// At 60 -> 30, retrying the intermediate picture 5 ms early repeatedly
-// beats the next refresh and sends an old picture. At an integer downsample
-// a refresh aligns with every nominal deadline. Leave the early window for
-// new arrivals there; otherwise preserve the first eligible retry.
-uint64_t oink_video_retry_interval(uint32_t clock, uint32_t fps, uint64_t previous, uint64_t submitted) {
-    if (!valid_fps(fps)) return 0;
-    uint64_t interval = clock > fps && clock % fps == 0 ? 1000000 / fps : min_frame_us(fps);
-    if (!previous || submitted <= previous) return interval;
-    return MAX(interval, submitted - previous + min_submission_gap_us(fps));
+// One decision for a fresh arrival, a delayed retry, or a freed encoder slot.
+// Only the pacing clock is corrected; the codec and input timing keep real times.
+OinkFreshPlan oink_video_plan_fresh(uint32_t clock, uint32_t fps, uint64_t now,
+                                    uint64_t previous, uint64_t submitted) {
+    if (!valid_fps(fps)) return (OinkFreshPlan){0};
+    uint64_t period = 1000000 / fps;
+    bool aligned = clock > fps && clock % fps == 0;
+    // An oversampled panel can deliver a cluster after missing one whole
+    // deadline. Preserve at most one period of phase, never a queue of frames.
+    // On that path measure a real pause from the last actual submission.
+    // A late nominal slot must not make a second short gap look like idle.
+    if (!previous || (aligned ? now >= submitted + 3 * period : now >= previous + 2 * period))
+        return (OinkFreshPlan){ .slot = now };
+
+    uint64_t early = previous + min_frame_us(fps);
+    uint64_t roundedUp = previous + (1000000 + fps - 1) / fps;
+    // During recovery shorten a gap by at most a third of a frame (one
+    // panel tick at 180 -> 60). Keep the ordinary jitter window otherwise.
+    uint64_t gap = aligned ? 2000000 / (3 * fps) : min_frame_us(fps) - late_frame_us(fps);
+    if (now < early || now < submitted + gap) {
+        // A new panel picture can use the short gap above. For an older
+        // retained picture, wait at least 3/4 period to avoid compressing
+        // consecutive timer retries. A live callback can still beat the timer.
+        uint64_t retry = aligned ? MAX(roundedUp, submitted + 750000 / fps) : MAX(early, submitted + gap);
+        return (OinkFreshPlan){ .retryAt = retry };
+    }
+    // Choose floor or ceil from the observed clock instead of subtracting
+    // 2/3 us every 60 Hz tick. Do not shift phase by the callback's lateness.
+    uint64_t next = previous + period;
+    if (now > next) next = MAX(roundedUp, now - period);
+    return (OinkFreshPlan){ .slot = next };
 }
 
 typedef struct {
@@ -1376,21 +1397,6 @@ uint64_t oink_video_frame_duration(uint64_t pts_us, uint64_t previous_us, uint32
     if (!valid_fps(fps)) return 0;
     if (previous_us == 0 || pts_us <= previous_us || pts_us - previous_us > 1000000) return 1000000 / fps;
     return pts_us - previous_us;
-}
-
-// Reserve one slot per refresh. An early picture may borrow from the next
-// interval, but the allowance cannot accumulate into a sustained rate above target.
-// Return zero to wait. Timestamps delivered to the codec always use real time.
-uint64_t oink_video_fresh_slot(uint64_t pts_us, uint64_t previous_slot_us, uint32_t fps) {
-    if (!valid_fps(fps)) return 0;
-    // Keep a phase across ordinary callback jitter. Re-anchoring to every
-    // late callback permanently shifts all future deadlines into the next
-    // refresh. Never catch up after a genuine pause.
-    uint64_t interval = 1000000 / fps;
-    uint64_t next = previous_slot_us + interval;
-    if (!previous_slot_us || pts_us >= next + interval) return pts_us;
-    if (pts_us < previous_slot_us + min_frame_us(fps)) return 0;
-    return next;
 }
 
 bool oink_video_repeat_due(uint64_t elapsed_us, uint32_t in_flight, bool keyframe) {
@@ -1789,16 +1795,15 @@ static OSStatus set_burst_limit(VTCompressionSessionRef encoder, int64_t bitrate
         }
     } else {
         uint64_t previous = self.freshSlotUs;
-        uint64_t submittedUs = self.freshSubmittedUs;
-        slot = oink_video_fresh_slot(pts_us, previous, fps);
-        if (!slot || (previous && pts_us < submittedUs + min_submission_gap_us(fps))) {
+        uint32_t clock = atomic_load(&panelHz) ?: self.captureFps;
+        OinkFreshPlan plan = oink_video_plan_fresh(clock, fps, pts_us, previous, self.freshSubmittedUs);
+        slot = plan.slot;
+        if (!slot) {
             // An arrival may use the slot before the scheduled retry. Never
             // let that old retry run against a newer slot or a new cadence.
             if (self.retrySlotUs != previous) {
                 self.retrySlotUs = previous;
-                uint32_t panel = atomic_load(&panelHz);
-                uint64_t interval = oink_video_retry_interval(panel ?: self.captureFps, fps, previous, submittedUs);
-                uint64_t delayUs = previous + interval - pts_us;
+                uint64_t delayUs = plan.retryAt - pts_us;
                 __weak OinkDisplayCapture *weak = self;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayUs * NSEC_PER_USEC)), self.queue, ^{
                     OinkDisplayCapture *current = weak;

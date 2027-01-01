@@ -17,6 +17,7 @@ pub(super) struct Snapshot {
     pub(super) paths: Vec<DISPLAYCONFIG_PATH_INFO>,
     pub(super) modes: Vec<DISPLAYCONFIG_MODE_INFO>,
     pub(super) configuration: NativeConfiguration,
+    pub(super) visible: Vec<crate::DisplayInfo>,
     // Every target, including clone followers with independent source modes.
     pub(super) sources: BTreeMap<String, usize>,
 }
@@ -213,6 +214,7 @@ fn from_parts(
         paths,
         modes,
         configuration,
+        visible,
         sources,
     })
 }

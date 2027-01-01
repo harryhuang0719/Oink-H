@@ -4,6 +4,8 @@ import { OinkProvider } from 'oink-ui';
 import { ClipboardHistory } from './clipboard-history/ClipboardHistory';
 import type { HistoryAction, HistoryEntry, TransferAction, TransferEntry } from './clipboard-history/types';
 import { DeviceList } from './devices/DeviceList';
+import { DeviceTools } from './device-tools/DeviceTools';
+import { sampleTools } from './device-tools/tools.fixture';
 import type { Device } from './devices/types';
 import { setLanguage, tr } from './i18n';
 import { LocalNetworkHelp } from './permissions/LocalNetworkHelp';
@@ -74,20 +76,24 @@ function sampleTransfers() {
 export function SharingPreview() {
   const [container, setContainer] = useState<HTMLDivElement | null>(null);
   const [expanded, setExpanded] = useState(true);
-  const [online, setOnline] = useState(pc || params.has('online'));
+  const [online, setOnline] = useState(pc || params.has('online') || params.has('tools'));
   const [selected, setSelected] = useState<string | null>(null);
   const [request] = useState(sampleHistory);
   const [transferRequest] = useState(sampleTransfers);
+  const [revealed, setRevealed] = useState('');
+  const [tools] = useState(() => params.has('tools') ? sampleTools(params, remote.name, setRevealed) : null);
   const state = params.has('blocked') ? 'denied' : params.has('unknown') ? 'not_granted' : 'granted';
   const reconnect = async () => {
     if (params.has('failure')) throw new Error('unavailable');
     setOnline(true);
   };
-  return <OinkProvider defaultTheme={params.has('dark') ? 'dark' : 'light'} defaultMotion="reduced">
+  return <OinkProvider locale={document.documentElement.lang === 'zh-Hans' ? 'zh-CN' : 'en-US'} defaultTheme={params.has('dark') ? 'dark' : 'light'} defaultMotion="reduced">
     <div className="oink-app" data-view="main" data-platform={pc ? 'win' : 'mac'}>
       <DesktopWindow ref={setContainer} platform={pc ? 'win' : 'mac'} active title={tr('显示器排列')} state={{maximized:false,minimized:false,closed:false}}
         onMinimize={() => window.blur()} onClose={() => window.close()} onToggleMaximize={() => document.documentElement.requestFullscreen()}
         onActivate={() => window.focus()} navOpen={expanded} onToggleNav={() => setExpanded(!expanded)} titleEnd={<ClipboardButton/>} version={version}
+        sideTools={tools && container && <DeviceTools container={container} devices={[local,remote]} expanded={expanded} paused={params.has('inactive')} api={tools}
+          example={revealed ? tr('示例数据：模拟在文件夹中显示 {0}', revealed) : tr('示例数据，不会操作设备')}/>}
         nav={collapsed => <DeviceList devices={[local, online ? {...remote,group:'online',latency:6} : remote]} selectedId={selected}
           onSelect={setSelected} collapsed={collapsed} offlineHelp={<LocalNetworkHelp state={state} retry={reconnect} openSettings={reconnect}/>}/>}>
         <div className="disp"><div className="disp__canvas"/></div>

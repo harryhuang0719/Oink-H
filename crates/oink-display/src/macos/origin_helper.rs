@@ -2,7 +2,8 @@
 //! display. The owner keeps its run loop alive while a fresh copy of the same
 //! executable performs the session-scoped write. An ordinary physical move can
 //! also reposition a virtual sibling, so every native edit uses this path.
-use super::arrangement;
+use super::{arrangement, physical};
+use crate::physical::{Desktop, Screen};
 use crate::{
     DisplayError,
     arrangement::{ArrangementError, NativeConfiguration, NativeOrigin},
@@ -38,6 +39,20 @@ struct Request {
     origins: Vec<NativeOrigin>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PhysicalRequest {
+    expected: Desktop,
+    target: Vec<Screen>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Operation {
+    Origins(Request),
+    Restore(PhysicalRequest),
+}
+
 /// Handle the private one-shot argument before application startup, telemetry
 /// or IPC registration. Only a live parent running this same binary may write.
 #[doc(hidden)]
@@ -49,10 +64,12 @@ pub fn dispatch() -> Option<ExitCode> {
     if args.next().is_some() {
         return Some(ExitCode::FAILURE);
     }
-    let Ok(request) = receive() else {
-        return Some(ExitCode::FAILURE);
+    let result = match receive::<Operation>() {
+        Ok(Operation::Origins(r)) => arrangement::apply(&r.expected, &r.origins).map(|_| ()),
+        Ok(Operation::Restore(r)) => physical::configure(&r.expected, &r.target),
+        Err(_) => return Some(ExitCode::FAILURE),
     };
-    Some(match arrangement::apply(&request.expected, &request.origins) {
+    Some(match result {
         Ok(_) => ExitCode::SUCCESS,
         Err(DisplayError::Arrangement(ArrangementError::Changed)) => ExitCode::from(CHANGED),
         Err(DisplayError::Unsupported) => ExitCode::from(UNSUPPORTED),
@@ -64,7 +81,7 @@ fn executable() -> io::Result<std::path::PathBuf> {
     env::current_exe()?.canonicalize()
 }
 
-fn receive() -> io::Result<Request> {
+fn receive<T: serde::de::DeserializeOwned>() -> io::Result<T> {
     let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     if !same_parent(&socket) {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -121,7 +138,7 @@ fn invoke(mut command: Command, mut data: &[u8], timeout: Duration) -> io::Resul
     result
 }
 
-fn submit(request: &Request) -> Result<(), DisplayError> {
+fn submit(request: &impl Serialize) -> Result<(), DisplayError> {
     let run = || -> io::Result<ExitStatus> {
         let mut command = Command::new(executable()?);
         command.arg(ARG);
@@ -134,6 +151,13 @@ fn submit(request: &Request) -> Result<(), DisplayError> {
         Some(code) if code == i32::from(UNSUPPORTED) => Err(DisplayError::Unsupported),
         _ => Err(DisplayError::Platform(format!("Display arrangement helper: {status}"))),
     }
+}
+
+pub(super) fn restore(expected: &Desktop, target: &[Screen]) -> Result<(), DisplayError> {
+    submit(&PhysicalRequest {
+        expected: expected.clone(),
+        target: target.to_vec(),
+    })
 }
 
 pub(super) fn apply(

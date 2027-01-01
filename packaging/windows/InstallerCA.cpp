@@ -1819,10 +1819,10 @@ extern "C" __declspec(dllexport) UINT __stdcall RemoveLoginEntry(MSIHANDLE insta
         };
         user_registration::hive(profile.key, !profile.offline, home + L"\\NTUSER.DAT", [&](HKEY key) {
             user_registration::login(key, expected, report);
-            user_registration::classes(key, L"Software\\Classes\\", report);
+            user_registration::classes(key, L"Software\\Classes\\", directory, report);
         }, report);
         user_registration::hive(profile.key + L"_Classes", !profile.offline, home + L"\\AppData\\Local\\Microsoft\\Windows\\UsrClass.dat",
-            [&](HKEY key) { user_registration::classes(key, L"", report); }, report);
+            [&](HKEY key) { user_registration::classes(key, L"", directory, report); }, report);
         return true;
     }, reporter(install));
     return ERROR_SUCCESS;

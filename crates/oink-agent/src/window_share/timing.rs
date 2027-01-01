@@ -142,6 +142,14 @@ impl Timing {
             .map(|(_, _, s)| s)
     }
 
+    /// The expiry was anchored at the matched input, not at report arrival.
+    /// Preserve that clock so a repeated read cannot become a new match.
+    pub(super) fn matched_at(&self, revision: u64, now: Instant) -> Option<(Instant, InputLatency)> {
+        let (until, _, sample) = self.reading?;
+        let at = until.checked_sub(LIFETIME)?;
+        (sample.revision == revision && at <= now && now < until).then_some((at, sample))
+    }
+
     pub(super) fn diagnostics(&self, view: &WindowSession, negotiated: bool) -> Option<TimingDiagnostics> {
         if !visible(view) {
             return None;

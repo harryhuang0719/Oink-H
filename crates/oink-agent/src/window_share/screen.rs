@@ -16,6 +16,8 @@ pub(crate) struct ExtendedScreen {
     display: VirtualDisplay,
     // Field order matters: release the observer receipt after the native owner.
     dock: Option<Dock>,
+    // Observe the final physical arrangement only after native teardown.
+    _protection: Option<crate::screen_guard::Extension>,
     key: String,
     placement: Placement,
     // Remember the request separately from the effective rate: if macOS
@@ -103,12 +105,14 @@ impl ExtendedScreen {
             .display_backend
             .as_ref()
             .and_then(|backend| backend.native_configuration().ok());
+        let protection = crate::screen_guard::before_extension(node);
         let (display, actual_hz) =
             VirtualDisplay::create_with_refresh(display_serial(peer), mode.points, mode.density, hz)
                 .map_err(|e| e.to_string())?;
         let mut screen = Self {
             placement: Placement::default(),
             dock: None,
+            _protection: protection,
             key: initial_key(
                 || native_key(display.id()),
                 || std::thread::sleep(std::time::Duration::from_millis(40)),

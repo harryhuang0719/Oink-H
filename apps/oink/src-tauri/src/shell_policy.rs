@@ -34,10 +34,20 @@ impl View {
 pub(crate) fn allows_request(label: &str, request: &oink_agent::api::Request) -> bool {
     use oink_agent::api::Request;
     match View::from_label(label) {
-        Some(View::Main) => true,
+        Some(View::Main) => !matches!(
+            request,
+            Request::OinkDrop {
+                action: oink_agent::direct_drop::Action::Stage { .. }
+            }
+        ),
         Some(View::About | View::Quit) => !matches!(
             request,
-            Request::ClipboardHistory { .. } | Request::ClipboardTransfers { .. } | Request::WindowScenes { .. }
+            Request::ClipboardHistory { .. }
+                | Request::ClipboardTransfers { .. }
+                | Request::OinkDrop { .. }
+                | Request::OinkDoctor { .. }
+                | Request::ScreenGuard { .. }
+                | Request::WindowScenes { .. }
         ),
         None => false,
     }
@@ -309,6 +319,9 @@ mod tests {
     fn private_requests_are_not_available_to_auxiliary_webviews() {
         for json in [
             serde_json::json!({"method":"clipboard_history","params":{"action":{"kind":"list"}}}),
+            serde_json::json!({"method":"oink_drop","params":{"action":{"kind":"list"}}}),
+            serde_json::json!({"method":"oink_doctor","params":{"action":{"kind":"check"}}}),
+            serde_json::json!({"method":"screen_guard","params":{"action":{"kind":"list"}}}),
             serde_json::json!({"method":"clipboard_transfers","params":{"action":{"kind":"list"}}}),
             serde_json::json!({"method":"clipboard_transfers","params":{"action":{"kind":"fetch","id":"batch"}}}),
             serde_json::json!({"method":"clipboard_transfers","params":{"action":{"kind":"cancel","id":"batch"}}}),
@@ -322,6 +335,14 @@ mod tests {
             }
         }
         assert!(allows_request("about", &oink_agent::api::Request::Overview));
+        let stage = oink_agent::api::Request::OinkDrop {
+            action: oink_agent::direct_drop::Action::Stage {
+                paths: vec!["local-file".into()],
+            },
+        };
+        for label in ["main", "about", "quit", "viewer-1", "unknown"] {
+            assert!(!allows_request(label, &stage));
+        }
     }
 
     #[test]

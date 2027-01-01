@@ -82208,6 +82208,856 @@
       "file": "dto-DeviceFacts-single-native-display.hex",
       "kind": "dto",
       "schema": "DeviceFacts"
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "00000000000000000000000000000000"
+          },
+          "2": {
+            "list": []
+          },
+          "3": {
+            "uint": "1"
+          },
+          "4": {
+            "uint": "1"
+          },
+          "5": {
+            "uint": "1"
+          },
+          "6": {
+            "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "7": {
+            "bool": false
+          }
+        }
+      },
+      "file": "1500.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": "DirectDropOffer",
+      "type_id": 5376
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "00000000000000000000000000000000"
+          },
+          "2": {
+            "list": []
+          },
+          "3": {
+            "uint": "1"
+          },
+          "4": {
+            "uint": "1"
+          },
+          "5": {
+            "uint": "1"
+          },
+          "6": {
+            "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "7": {
+            "bool": false
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "1500-future.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": "DirectDropOffer",
+      "type_id": 5376
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "list": []
+          }
+        }
+      },
+      "file": "1501.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": "DirectDropManifest",
+      "type_id": 5377
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "list": []
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "1501-future.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": "DirectDropManifest",
+      "type_id": 5377
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "uint": "1"
+          },
+          "2": {
+            "bytes": ""
+          }
+        }
+      },
+      "file": "1502.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": "DirectDropChunk",
+      "type_id": 5378
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "uint": "1"
+          },
+          "2": {
+            "bytes": ""
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "1502-future.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": "DirectDropChunk",
+      "type_id": 5378
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "00000000000000000000000000000000"
+          },
+          "2": {
+            "uint": "0"
+          },
+          "3": {
+            "uint": "1"
+          }
+        }
+      },
+      "file": "1503.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": "DirectDropReply",
+      "type_id": 5379
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "00000000000000000000000000000000"
+          },
+          "2": {
+            "uint": "0"
+          },
+          "3": {
+            "uint": "1"
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "1503-future.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": "DirectDropReply",
+      "type_id": 5379
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "00000000000000000000000000000000"
+          },
+          "2": {
+            "bool": false
+          }
+        }
+      },
+      "file": "1504.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": "DirectDropSignal",
+      "type_id": 5380
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "00000000000000000000000000000000"
+          },
+          "2": {
+            "bool": false
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "1504-future.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": "DirectDropSignal",
+      "type_id": 5380
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "00000000000000000000000000000000"
+          }
+        }
+      },
+      "file": "1505.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": "DirectDropProbe",
+      "type_id": 5381
+    },
+    {
+      "capabilities": [
+        "oink.direct-drop/1",
+        "oink.low/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "00000000000000000000000000000000"
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "1505-future.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 17,
+          "transport": "Low"
+        }
+      ],
+      "schema": "DirectDropProbe",
+      "type_id": 5381
+    },
+    {
+      "expected": {
+        "flow": 0,
+        "kind": 17,
+        "ordinal": 1,
+        "priority": 1,
+        "route_tag": 1
+      },
+      "file": "stream-17.hex",
+      "kind": "stream"
+    },
+    {
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "00000000000000000000000000000000"
+          },
+          "2": {
+            "list": []
+          },
+          "3": {
+            "uint": "1"
+          },
+          "4": {
+            "uint": "1"
+          },
+          "5": {
+            "uint": "1"
+          },
+          "6": {
+            "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "7": {
+            "bool": false
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "dto-DirectDropOffer.hex",
+      "kind": "dto",
+      "schema": "DirectDropOffer"
+    },
+    {
+      "expected": {
+        "map": {
+          "1": {
+            "text": "synthetic"
+          },
+          "2": {
+            "bool": false
+          },
+          "3": {
+            "uint": "1"
+          },
+          "4": {
+            "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "dto-DirectDropItem.hex",
+      "kind": "dto",
+      "schema": "DirectDropItem"
+    },
+    {
+      "expected": {
+        "map": {
+          "1": {
+            "list": []
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "dto-DirectDropManifest.hex",
+      "kind": "dto",
+      "schema": "DirectDropManifest"
+    },
+    {
+      "expected": {
+        "map": {
+          "1": {
+            "uint": "1"
+          },
+          "2": {
+            "bytes": ""
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "dto-DirectDropChunk.hex",
+      "kind": "dto",
+      "schema": "DirectDropChunk"
+    },
+    {
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "00000000000000000000000000000000"
+          },
+          "2": {
+            "uint": "0"
+          },
+          "3": {
+            "uint": "1"
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "dto-DirectDropReply.hex",
+      "kind": "dto",
+      "schema": "DirectDropReply"
+    },
+    {
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "00000000000000000000000000000000"
+          },
+          "2": {
+            "bool": false
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "dto-DirectDropSignal.hex",
+      "kind": "dto",
+      "schema": "DirectDropSignal"
+    },
+    {
+      "expected": {
+        "map": {
+          "1": {
+            "bytes": "00000000000000000000000000000000"
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "dto-DirectDropProbe.hex",
+      "kind": "dto",
+      "schema": "DirectDropProbe"
+    },
+    {
+      "expected": {
+        "uint": "0"
+      },
+      "file": "enum-DirectDropCode-0.hex",
+      "kind": "enum",
+      "schema": "DirectDropCode"
+    },
+    {
+      "expected": {
+        "uint": "1"
+      },
+      "file": "enum-DirectDropCode-1.hex",
+      "kind": "enum",
+      "schema": "DirectDropCode"
+    },
+    {
+      "expected": {
+        "uint": "2"
+      },
+      "file": "enum-DirectDropCode-2.hex",
+      "kind": "enum",
+      "schema": "DirectDropCode"
+    },
+    {
+      "expected": {
+        "uint": "3"
+      },
+      "file": "enum-DirectDropCode-3.hex",
+      "kind": "enum",
+      "schema": "DirectDropCode"
+    },
+    {
+      "expected": {
+        "uint": "4"
+      },
+      "file": "enum-DirectDropCode-4.hex",
+      "kind": "enum",
+      "schema": "DirectDropCode"
+    },
+    {
+      "expected": {
+        "uint": "5"
+      },
+      "file": "enum-DirectDropCode-5.hex",
+      "kind": "enum",
+      "schema": "DirectDropCode"
+    },
+    {
+      "expected": {
+        "uint": "6"
+      },
+      "file": "enum-DirectDropCode-6.hex",
+      "kind": "enum",
+      "schema": "DirectDropCode"
     }
   ],
   "frozen": false,
@@ -82220,5 +83070,5 @@
     "reliable_frame": 16384
   },
   "revision": "2026-10-15-ui-freeze",
-  "schema_sha256": "d3ca006ef188d465105ec18ec4da84f1e294499a46b9089ed791759c0dfe6a90"
+  "schema_sha256": "7806d3850730109b3061598525919d3d8de2f6f7259d6a5fc8308e6c14cce0ac"
 }

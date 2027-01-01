@@ -2015,6 +2015,7 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
                     #[cfg(target_os = "macos")]
                     owner.restore_windows();
                 }
+                owner.sample_doctor();
             }
         }
         owner.close(None, true).await;

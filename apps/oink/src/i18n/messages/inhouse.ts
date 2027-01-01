@@ -1,11 +1,13 @@
 import { historyMessages } from './history';
 import { windowToolsMessages } from './windowTools';
+import { deviceToolsMessages } from './deviceTools';
 
 // New fork features use the Simplified Chinese source text and English in
 // the remaining locales. Existing translations continue to take priority.
 export const inhouseMessages = {
   ...historyMessages,
   ...windowToolsMessages,
+  ...deviceToolsMessages,
   '正在恢复扩展屏画面…': 'Restoring the extended display picture…',
   '画面恢复前，键鼠控制已暂停。': 'Remote keyboard and mouse control is paused until the picture returns.',
   '正在重连，桌面最多保留 30 秒。': 'Reconnecting. Keeping the desktop for up to 30 seconds.',

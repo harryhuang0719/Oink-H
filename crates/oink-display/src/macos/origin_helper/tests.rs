@@ -138,7 +138,7 @@ fn receive_fixture() {
         thread::sleep(TIMEOUT);
         return;
     }
-    let request = receive().unwrap();
+    let request: Request = receive().unwrap();
     let sent = fixture();
     assert_eq!(request.expected, sent.expected);
     assert_eq!(request.origins, sent.origins);

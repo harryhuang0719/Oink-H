@@ -15,6 +15,7 @@ mod dpi;
 mod edid;
 mod enumerate;
 mod modes;
+mod physical;
 mod visibility;
 mod wallpaper;
 mod watch;
@@ -44,6 +45,25 @@ impl std::fmt::Debug for WinDisplay {
 }
 
 impl DisplayBackend for WinDisplay {
+    fn physical_desktop(&self) -> Result<crate::physical::Desktop, DisplayError> {
+        physical::desktop()
+    }
+    fn physical_strategy(
+        &self,
+        current: &crate::physical::Desktop,
+        target: &[crate::physical::Screen],
+    ) -> Result<crate::physical::Strategy, DisplayError> {
+        physical::strategy(current, target)
+    }
+    fn apply_physical_step(
+        &self,
+        expected: &crate::physical::Desktop,
+        step: crate::physical::Step<'_>,
+        authorized: &dyn Fn() -> bool,
+    ) -> Result<(), DisplayError> {
+        let _visibility = self.visibility_root.lock().unwrap();
+        physical::apply(expected, step, authorized)
+    }
     fn native_configuration(&self) -> Result<crate::arrangement::NativeConfiguration, DisplayError> {
         match self.visibility_root.lock().unwrap().as_deref() {
             Some(root) => visibility::configuration(root),

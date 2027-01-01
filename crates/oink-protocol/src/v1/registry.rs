@@ -82,11 +82,15 @@ pub const REGISTER_FORK_REPAIR: &str = "oink.config.fork-repair/1";
 /// A final direct Pulse/Pong may use the selected connection's existing N0
 /// instead of waiting behind missing bytes on the path's N0.
 pub const DIRECT_RECHECK: &str = "oink.core.direct-recheck/1";
+/// Independent of native clipboard publication. Only installed user agents
+/// with the file component may advertise this optional Low channel.
+pub const DIRECT_DROP: &str = "oink.direct-drop/1";
 pub const CAPABILITIES: &[&str] = &[
     "oink.core/1",
     "oink.group/1",
     REGISTER_FORK_REPAIR,
     DIRECT_RECHECK,
+    DIRECT_DROP,
     "oink.input/1",
     "oink.clipboard/1",
     "oink.low/1",
@@ -188,6 +192,7 @@ pub const STREAMS: &[Stream] = &[
     stream!(9, "Wallpaper", 1, &["oink.wallpaper/1"], false, false, true),
     stream!(10, "Dnd", 1, &["oink.drag/1"], false, false, true),
     stream!(11, "Cache", 1, &["oink.cache/1"], false, false, true),
+    stream!(17, "DirectDrop", 1, &[DIRECT_DROP], false, false, true),
     stream!(12, "P0", 1, &["oink.layout.projection/1"], true, false, false),
     stream!(
         13,

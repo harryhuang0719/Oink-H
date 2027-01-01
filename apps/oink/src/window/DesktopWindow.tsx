@@ -39,6 +39,7 @@ export interface DesktopWindowProps {
         onBack: () => void;
     } | null;
     sideExtra?: ReactNode;
+    sideTools?: ReactNode;
     version?: string;
     titleCenter?: ReactNode;
     titleEnd?: ReactNode;
@@ -84,7 +85,7 @@ function useNavCollapse(open: boolean) {
     };
     return { collapsed, onTransitionEnd };
 }
-export const DesktopWindow = forwardRef<HTMLDivElement, DesktopWindowProps>(function DesktopWindow({ platform, state, active, title, onMinimize, onToggleMaximize, onClose, onActivate, navOpen, onToggleNav, onSideBlank, nav, onSideAction, pages = {}, navBack, sideExtra, version, titleCenter, titleEnd, cover, covered = false, coverBar, children }, ref) {
+export const DesktopWindow = forwardRef<HTMLDivElement, DesktopWindowProps>(function DesktopWindow({ platform, state, active, title, onMinimize, onToggleMaximize, onClose, onActivate, navOpen, onToggleNav, onSideBlank, nav, onSideAction, pages = {}, navBack, sideExtra, sideTools, version, titleCenter, titleEnd, cover, covered = false, coverBar, children }, ref) {
     useEffect(quietActivationFocus, []);
     const navState = useNavCollapse(navOpen);
     const [expanding, setExpanding] = useState(false);
@@ -148,6 +149,7 @@ export const DesktopWindow = forwardRef<HTMLDivElement, DesktopWindowProps>(func
             <div>{lastExtra.current}</div>
           </div>
           
+          {sideTools}
           <div className="win__side-foot" style={{ '--n': SIDE_ACTIONS.length } as CSSProperties}>
             {SIDE_ACTIONS.map((a, i) => {
             const isPage = a.id in pages;

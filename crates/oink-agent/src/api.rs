@@ -1867,6 +1867,8 @@ pub enum ApiEvent {
     EmergencyStop(EmergencyStop),
     /// The local open-window shortcut requests that the UI bring its main window forward.
     ShowWindow,
+    /// A local prompt or transfer changed. Fetch details in the main window only.
+    OinkDropChanged,
     /// Ephemeral local activation only. Never carries a clipboard entry.
     OpenClipboardHistory {
         at_ms: u64,
@@ -2346,6 +2348,9 @@ pub trait AgentApi: Send + Sync {
         &self,
         action: crate::clip::transfers::TransferAction,
     ) -> ApiResult<crate::clip::transfers::TransferQueue>;
+    fn oink_drop(&self, action: crate::direct_drop::Action) -> ApiResult<crate::direct_drop::Snapshot>;
+    fn oink_doctor(&self, action: crate::doctor::Action) -> ApiResult<crate::doctor::Snapshot>;
+    fn screen_guard(&self, action: crate::screen_guard::Action) -> ApiResult<crate::screen_guard::Snapshot>;
     fn clipboard_transfer(&self) -> ApiResult<Option<FileTransferStatus>>;
     fn fetch_clipboard_files(&self) -> ApiResult<()>;
     fn cancel_clipboard_files(&self) -> ApiResult<()>;
@@ -2780,6 +2785,15 @@ pub enum Request {
     ClipboardTransfers {
         action: crate::clip::transfers::TransferAction,
     },
+    OinkDrop {
+        action: crate::direct_drop::Action,
+    },
+    OinkDoctor {
+        action: crate::doctor::Action,
+    },
+    ScreenGuard {
+        action: crate::screen_guard::Action,
+    },
     ClipboardTransfer,
     FetchClipboardFiles,
     CancelClipboardFiles,
@@ -2877,6 +2891,9 @@ pub enum Reply {
     ClipboardActivity(Vec<ClipActivity>),
     ClipboardHistory(crate::clip::history::HistoryState),
     ClipboardTransfers(crate::clip::transfers::TransferQueue),
+    OinkDrop(crate::direct_drop::Snapshot),
+    OinkDoctor(crate::doctor::Snapshot),
+    ScreenGuard(crate::screen_guard::Snapshot),
     FileTransfer(Option<FileTransferStatus>),
     FileProviderStatus(FileProviderStatus),
     Status(StatusView),
@@ -3137,6 +3154,9 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
         R::ClipboardActivity => api.clipboard_activity().map(Reply::ClipboardActivity),
         R::ClipboardHistory { action } => api.clipboard_history(action).map(Reply::ClipboardHistory),
         R::ClipboardTransfers { action } => api.clipboard_transfers(action).map(Reply::ClipboardTransfers),
+        R::OinkDrop { action } => api.oink_drop(action).map(Reply::OinkDrop),
+        R::OinkDoctor { action } => api.oink_doctor(action).map(Reply::OinkDoctor),
+        R::ScreenGuard { action } => api.screen_guard(action).map(Reply::ScreenGuard),
         R::ClipboardTransfer => api.clipboard_transfer().map(Reply::FileTransfer),
         R::FetchClipboardFiles => unit(api.fetch_clipboard_files()),
         R::CancelClipboardFiles => unit(api.cancel_clipboard_files()),

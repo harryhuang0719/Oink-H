@@ -740,6 +740,47 @@ wire_map!(LowRelayUnavailable, no_validation, {
     100 => lease_binding: LowBinding = required;
 });
 
+// The offer commits to a manifest, but reveals only root names and counts
+// until the recipient chooses to accept. No local storage paths cross the wire.
+wire_map!(DirectDropOffer, no_validation, {
+    1 => transfer: Id16 = required;
+    2 => names: List<Text<1024>,64> = required;
+    3 => total: u64 = required;
+    4 => files: u32 = required;
+    5 => folders: u32 = required;
+    6 => manifest_hash: Hash32 = required;
+    7 => resume: bool = required;
+});
+
+wire_map!(DirectDropItem, no_validation, {
+    1 => path: Text<1024> = required;
+    2 => directory: bool = required;
+    3 => size: u64 = required;
+    4 => digest: Hash32 = required;
+});
+wire_map!(DirectDropManifest, no_validation, {
+    1 => items: List<DirectDropItem,4096> = required;
+});
+wire_map!(DirectDropChunk, no_validation, {
+    1 => offset: u64 = required;
+    2 => bytes: Bytes<262144> = required;
+});
+open_enum!(DirectDropCode {Waiting=0,Proceed=1,Stored=2,Declined=3,Cancelled=4,Failed=5,Busy=6});
+wire_map!(DirectDropReply, no_validation, {
+    1 => transfer: Id16 = required;
+    2 => code: DirectDropCode = required;
+    3 => offset: u64 = required;
+});
+// From the recipient this is a wake-up, not a grant. The next offer must
+// check the same peer, process incarnation, manifest and local approval again.
+wire_map!(DirectDropSignal, no_validation, {
+    1 => transfer: Id16 = required;
+    2 => cancel_source: bool = required;
+});
+wire_map!(DirectDropProbe, no_validation, {
+    1 => challenge: Id16 = required;
+});
+
 wire_map!(CacheUsage, no_validation, {
     1 => revision: u64 = required;
     2 => usage: CacheUsageValue = required;

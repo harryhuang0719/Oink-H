@@ -163,6 +163,8 @@ class Ownership(unittest.TestCase):
         has("provider", "crates/oink-credential-provider/ipc.hpp")
         has("paste", "crates/oink-agent/src/paste_file.rs")
         has("pasteVerb", "crates/oink-agent/src/paste_file.rs")
+        has("dropClass", "crates/oink-agent/src/paste_file/drop_windows.rs")
+        has("dropVerb", "crates/oink-agent/src/paste_file/drop_windows.rs")
         has("taskPrefix", "crates/oink-winsvc/src/platform/update/task.rs")
         has("taskPrefix", "tools/oink-cleanup/TaskCleanup.h")
 

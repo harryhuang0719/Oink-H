@@ -210,6 +210,17 @@ impl std::fmt::Debug for ClipHandle {
     }
 }
 impl ClipHandle {
+    /// Oink Drop shares the owner's revocation epoch, not clipboard offers
+    /// or contents. Even a quick disable/re-enable expires existing work.
+    pub(crate) fn drop_access(&self) -> (u64, bool, bool) {
+        let _change = self.shared.changes.lock().unwrap();
+        (
+            self.shared.generation.load(Ordering::Acquire),
+            self.shared.policy.enabled(),
+            self.shared.receive_policy.enabled(),
+        )
+    }
+
     pub fn settings(&self) -> ClipboardSettings {
         *self.shared.settings.lock().unwrap()
     }

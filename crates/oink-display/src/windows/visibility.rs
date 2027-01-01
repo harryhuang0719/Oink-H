@@ -17,7 +17,7 @@ use windows::Win32::{
 
 // Stable values only: mode-array indices belong to one QueryDisplayConfig result.
 #[derive(Clone, Serialize, Deserialize)]
-struct Packet {
+pub(super) struct Packet {
     // Legacy packets recorded a capability bit here. Keep the field for
     // compatibility. It never controls encoding or the fresh path's flags.
     virtual_mode: bool,
@@ -37,7 +37,34 @@ fn invalid() -> DisplayError {
     crate::arrangement::ArrangementError::Changed.into()
 }
 impl Packet {
-    fn capture(
+    /// A saved CCD packet supplies mode values, never a path or an adapter.
+    pub(super) fn matches_screen(&self, screen: &crate::physical::Screen) -> bool {
+        let [w, h, _, x, y] = self.source;
+        w == i64::from(screen.width)
+            && h == i64::from(screen.height)
+            && x == i64::from(screen.x)
+            && y == i64::from(screen.y)
+            && screen.width == screen.pixel_width
+            && screen.height == screen.pixel_height
+            && self.rotation == i32::from(screen.rotation / 90) + DISPLAYCONFIG_ROTATION_IDENTITY.0
+            && self.refresh_millihz() == screen.refresh_millihz
+    }
+
+    pub(super) fn move_to(&mut self, screen: &crate::physical::Screen) {
+        self.source[3] = screen.x.into();
+        self.source[4] = screen.y.into();
+    }
+
+    pub(super) fn refresh_millihz(&self) -> u32 {
+        let [n, d] = self.refresh;
+        if d == 0 {
+            0
+        } else {
+            (f64::from(n) * 1000. / f64::from(d)).round() as u32
+        }
+    }
+
+    pub(super) fn capture(
         format: ModeFormat,
         p: &DISPLAYCONFIG_PATH_INFO,
         modes: &[DISPLAYCONFIG_MODE_INFO],
@@ -103,7 +130,7 @@ impl Packet {
             scanline: p.targetInfo.scanLineOrdering.0,
         })
     }
-    fn append(
+    pub(super) fn append(
         &self,
         format: ModeFormat,
         mut p: DISPLAYCONFIG_PATH_INFO,
@@ -923,6 +950,7 @@ mod tests {
             keys: Vec::new(),
             modes: Vec::new(),
             configuration: NativeConfiguration { displays: Vec::new() },
+            visible: Vec::new(),
             sources: BTreeMap::new(),
         };
         let mut candidate = test_path();
@@ -1174,6 +1202,37 @@ mod tests {
         assert!(!reconcile_releases(&mut store));
         assert!(store.contains_key("hidden"));
     }
+    #[test]
+    fn guarded_mode_packet_must_match_reviewed_rotation_geometry_and_timing() {
+        let mut packet = Packet::capture(ModeFormat::Split, &test_path(), &test_modes()).unwrap();
+        let mut screen = crate::physical::Screen {
+            key: "monitor".into(),
+            name: "Panel".into(),
+            hardware: "serial".into(),
+            width: 1920,
+            height: 1080,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            primary: false,
+            x: -1920,
+            y: 40,
+            rotation: 90,
+            refresh_millihz: 59_940,
+            mode: String::new(),
+        };
+        assert!(!packet.matches_screen(&screen));
+        packet.move_to(&screen);
+        assert!(packet.matches_screen(&screen));
+        screen.rotation = 270;
+        assert!(!packet.matches_screen(&screen));
+        screen.rotation = 90;
+        screen.refresh_millihz = 60_000;
+        assert!(!packet.matches_screen(&screen));
+        screen.refresh_millihz = 59_940;
+        screen.width = 1080;
+        assert!(!packet.matches_screen(&screen));
+    }
+
     fn test_path() -> DISPLAYCONFIG_PATH_INFO {
         DISPLAYCONFIG_PATH_INFO {
             flags: windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE | 1,

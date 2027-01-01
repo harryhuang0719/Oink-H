@@ -108,6 +108,15 @@ If another action already uses `Ctrl+Alt+V`, choose a different shortcut. Saving
 - A copy originally made here can sync again under the normal sharing settings. Restoring something received from a peer copies it locally only. This is not an additional sync channel or an archive: other devices cannot browse this list.
 - File entries refer to existing selections, not backup copies. A selection can contain up to 64 roots. Missing or replaced originals, expired references and data that was never delivered can be unavailable. Browsing history does not force a download. Refresh after the original transfer finishes.
 
+## Device tools (development builds)
+
+These sidebar tools are not in `0.9.9-inhouse.3` or earlier. Older peers keep using the usual clipboard and drag-and-drop features. Both devices must support Oink Drop for direct delivery or the two-way test.
+
+- **Oink Drop:** Choose files or folders, select a paired device, then click **Send**. You can also stage a selection from Finder, the Mac menu bar icon, the File Explorer context menu (Windows 11: **Show more options**), or the drop window opened from the Windows tray. These shortcuts never send automatically. The Finder shortcut requires the Finder extension to be enabled.
+- **Receiving:** Check the sender, names, counts and size before accepting. The prompt expires after five minutes. The usual sharing, send and receive permissions apply. Files go into a new batch folder under `Downloads/Oink Drop`, not into the clipboard cache. Leave the originals in place. A brief disconnect can resume in the same app sessions; completion requires a verified, published folder. Clearing records does not delete the files. A batch can contain up to 64 selections, 4,096 files and directories combined, and 256 GiB. Links and non-portable names are rejected.
+- **Oink Doctor:** Select a peer to check the connection and sharing state, or inspect the last 30 seconds of available network and display measurements. Missing readings are not zero. **Two-way file test** is a separate action: both ends transfer and verify generated samples in temporary folders, without touching the clipboard or sending user files.
+- **Physical display protection:** Save a known-good layout. Starting an extended display also takes a local snapshot of physical displays. Review changes to position, mode, rotation and primary display before keeping the new layout or restoring the saved one. Nothing is restored automatically. Restore requires matching displays and system arrangement permission. Mac rotation also requires BetterDisplay; unsupported changes are not applied.
+
 ## Audio and microphone
 
 - Choose **Set as audio output** on the computer with your headphones. On each source, forward audio to it. Choose the playback device, quality, volume and mute state, and whether to keep playing locally. System audio capture on Mac requires permission.

@@ -43,6 +43,24 @@ impl Clicks {
     }
 }
 
+// Keep the drop target inside the work area, even for a keyboard popup on a
+// secondary monitor with negative coordinates or a top/side taskbar.
+fn drop_bounds([left, top, right, bottom]: [i32; 4], [x, y]: [i32; 2], dpi: u32) -> [i32; 4] {
+    let scale = |dip: i32| (dip * dpi.max(96) as i32 + 48) / 96;
+    let width = scale(320).min(right - left);
+    let height = scale(124).min(bottom - top);
+    [
+        (x - width / 2).clamp(left, right - width),
+        (y - height - scale(12)).clamp(top, bottom - height),
+        width,
+        height,
+    ]
+}
+
+#[cfg(windows)]
+mod drop_target;
+#[cfg(windows)]
+pub(crate) use platform::open_drop_target;
 #[cfg(windows)]
 pub use platform::{install, set_menu};
 #[cfg(windows)]
@@ -85,6 +103,7 @@ mod platform {
     const SUBCLASS: usize = 0x4f494e43;
     thread_local! {
         static MENU: RefCell<Option<Rc<MenuBundle>>> = const { RefCell::new(None) };
+        static ANCHOR: Cell<POINT> = Cell::new(POINT::default());
     }
     struct MenuBundle {
         // Drop icons (detach their handles) while the menu is still retained.
@@ -93,7 +112,6 @@ mod platform {
     }
     struct State {
         active: RefCell<Option<Rc<MenuBundle>>>,
-        anchor: Cell<POINT>,
         app: AppHandle,
         clicks: RefCell<Clicks>,
         icon_id: Cell<Option<u32>>,
@@ -123,7 +141,6 @@ mod platform {
             tray.set_show_menu_on_right_click(false);
             let state = Rc::new(State {
                 active: RefCell::new(None),
-                anchor: Cell::new(POINT::default()),
                 app,
                 clicks: RefCell::new(Clicks::default()),
                 icon_id: Cell::new(None),
@@ -176,6 +193,10 @@ mod platform {
         }
     }
 
+    pub(crate) fn open_drop_target(language: oink_agent::config::UiLanguage) {
+        drop_target::open(ANCHOR.get(), language);
+    }
+
     fn popup(hwnd: HWND, state: &State, point: POINT) {
         if state.tracking.get() {
             return;
@@ -188,7 +209,7 @@ mod platform {
         if let Err(error) = menu.icons.borrow_mut().refresh(hwnd, point) {
             tracing::warn!(%error, "native menu icon update failed");
         }
-        state.anchor.set(point);
+        ANCHOR.set(point);
         *state.active.borrow_mut() = Some(menu.clone());
         state.tracking.set(true);
         // SAFETY: menu remains retained, hwnd is its live native command owner.
@@ -293,7 +314,7 @@ mod platform {
         ) {
             let active = state.active.borrow().clone();
             if let Some(menu) = active
-                && let Err(error) = menu.icons.borrow_mut().refresh(hwnd, state.anchor.get())
+                && let Err(error) = menu.icons.borrow_mut().refresh(hwnd, ANCHOR.get())
             {
                 tracing::warn!(%error, "native menu appearance refresh failed");
             }
@@ -318,6 +339,14 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drop_target_stays_on_the_icon_monitor_and_fits_small_work_areas() {
+        let work = [-1920, -150, 0, 875];
+        assert_eq!(drop_bounds(work, [-1, 920], 144), [-480, 689, 480, 186]);
+        assert_eq!(drop_bounds(work, [-1920, -184], 96), [-1920, -150, 320, 124]);
+        assert_eq!(drop_bounds([80, 10, 540, 200], [0, 0], 192), [80, 10, 460, 190]);
+    }
+
     #[test]
     fn left_selection_opens_main_immediately_even_on_the_first_callback() {
         let mut clicks = Clicks::default();

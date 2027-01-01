@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 const MAX_BACKLOG: usize = 15;
 const MAX_BEHIND: usize = 3;
+const MAX_REFRESH: Duration = Duration::from_millis(20);
 
 /// Reuse the packet list across wakes. An IDR supersedes the whole prefix.
 /// Beyond even the sustained overload limit, stop retaining packets until an
@@ -121,26 +122,44 @@ impl Budget {
         self.last = Some((target, finished, finished.saturating_duration_since(started)));
     }
 
-    pub fn allows(&self, target: Target, first: Instant, newest: Instant, now: Instant) -> bool {
+    pub fn allows(&self, target: Target, first: Instant, newest: Instant, rtp: (u32, u32), now: Instant) -> bool {
         let Some((previous, finished, cost)) = self.last else {
             return false;
         };
         let refresh = Duration::from_secs(1) / effective_hz(target.hz);
         let gap = now.saturating_duration_since(finished);
-        // Require an unused scanout opportunity, a recent cheap swap, and
-        // room for the newest picture even after one optional refresh. Never
-        // buy an extra refresh on slow panels, or with stale packet bursts.
+        let newest_age = now.saturating_duration_since(newest);
         // A delayed pair can arrive almost simultaneously and look young
         // on both clocks. If the separation cannot even cover the last swap,
         // send the newest directly instead of putting a vsync in front of it.
-        previous == target
-            && newest.saturating_duration_since(first) > cost
-            && refresh <= Duration::from_millis(20)
-            && gap >= refresh
-            && gap < Duration::from_millis(100)
-            && cost <= refresh / 2
-            && now.saturating_duration_since(first) <= refresh + refresh / 2 - cost
-            && now.saturating_duration_since(newest) <= refresh - cost
+        if previous != target
+            || newest.saturating_duration_since(first) <= cost
+            || refresh > MAX_REFRESH
+            || gap < refresh
+            || gap >= Duration::from_millis(100)
+            || cost > refresh / 2
+            || newest_age > refresh - cost
+        {
+            return false;
+        }
+        let first_age = now.saturating_duration_since(first);
+        if first_age <= refresh + refresh / 2 - cost {
+            return true;
+        }
+
+        // Repair can release two normally spaced pictures together. At 60 fps
+        // on 120 Hz the first is already two refreshes old, even with no local
+        // queue. Only extend its deadline after two idle refreshes, and by at
+        // most one refresh. Budget BOTH conversions and one optional scanout
+        // for the newest within the shorter of two refreshes and one RTP step.
+        let two = refresh * 2;
+        if two > MAX_REFRESH || gap < two {
+            return false;
+        }
+        let ticks = rtp.1.wrapping_sub(rtp.0);
+        let cadence = Duration::from_nanos(u64::from(ticks) * 1_000_000_000 / 90_000);
+        let room = cadence.min(two);
+        cadence <= MAX_REFRESH && newest_age + cost * 2 + refresh <= room && first_age <= room + refresh / 2 - cost
     }
 }
 
@@ -166,7 +185,9 @@ mod tests {
             assert_eq!(ready.push(at(first), 1, 1, false), 0);
             assert_eq!(ready.push(at(second), 1, 1, false), 0);
             let selected = ready
-                .select(false, |older, newest| Ok(budget.allows(TARGET, older, *newest, at(30))))
+                .select(false, |older, newest| {
+                    Ok(budget.allows(TARGET, older, *newest, (0, 1500), at(30)))
+                })
                 .unwrap();
             assert_eq!(selected, Some((at(second), replaced)));
         }
@@ -183,12 +204,59 @@ mod tests {
             let ready = Ready::Pair(us(19_000 - delta), us(19_000));
             let selected = ready
                 .select(false, |older, latest| {
-                    Ok(budget.allows(target, older, *latest, us(20_000)))
+                    Ok(budget.allows(target, older, *latest, (0, 1500), us(20_000)))
                 })
                 .unwrap();
             assert_eq!(selected, Some((us(19_000), replaced)));
         }
-        assert!(!budget.allows(target, us(19_000), us(18_000), us(20_000)));
+        assert!(!budget.allows(target, us(19_000), us(18_000), (0, 1500), us(20_000)));
+    }
+
+    #[test]
+    fn a_coalesced_60_fps_pair_can_use_a_spare_120_hz_refresh() {
+        let start = Instant::now();
+        let us = |n| start + Duration::from_micros(n);
+        let target = Target { hz: 120, ..TARGET };
+        let mut budget = Budget::default();
+        budget.swapped(target, us(0), us(2_478));
+        // First packets one video frame apart, decoded together 1 ms after
+        // the second arrives. The older picture alone exceeds 1.5 refreshes.
+        let replaced = |rtp| {
+            let ready = Ready::Pair(us(16_667), us(33_334));
+            let (latest, replaced) = ready
+                .select(false, |first, latest| {
+                    Ok(budget.allows(target, first, *latest, rtp, us(34_334)))
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(latest, us(33_334));
+            replaced
+        };
+        assert!(!replaced((0, 1500)));
+        assert!(!replaced((u32::MAX - 749, 750)), "normal 90 kHz wrap");
+        assert!(replaced((0, 750)), "video already at panel rate");
+        assert!(replaced((0, 0)), "duplicate timestamp");
+        assert!(replaced((10, 9)), "backward timestamp");
+        assert!(replaced((0, 9000)), "pause in the source");
+    }
+
+    #[test]
+    fn recovering_the_older_picture_cannot_spend_the_newest_pictures_budget() {
+        let now = Instant::now() + Duration::from_millis(40);
+        let ago = |us| now - Duration::from_micros(us);
+        let target = Target { hz: 120, ..TARGET };
+        let allows = |idle, first, newest| {
+            let mut budget = Budget::default();
+            budget.swapped(target, ago(idle + 2_478), ago(idle));
+            budget.allows(target, ago(first), ago(newest), (0, 1500), now)
+        };
+        // 120 Hz: 16.667 ms idle. At 2.478 ms per swap the newest can
+        // already be 3.377 ms old and still fit both swaps and one scanout
+        // in 16.667 ms. The older must finish within 2.5 refreshes.
+        assert!(allows(16_667, 18_355, 3_377));
+        assert!(!allows(16_666, 18_355, 3_377));
+        assert!(!allows(16_667, 18_356, 3_377));
+        assert!(!allows(16_667, 18_355, 3_378));
     }
 
     #[test]
@@ -196,7 +264,8 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut budget = Budget::default();
-        let allows = |budget: &Budget, target, now: u64| budget.allows(target, at(now - 6), at(now - 2), at(now));
+        let allows =
+            |budget: &Budget, target, now: u64| budget.allows(target, at(now - 6), at(now - 2), (0, 1500), at(now));
         assert!(!allows(&budget, TARGET, 30));
         budget.swapped(TARGET, at(0), at(10));
         assert!(!allows(&budget, TARGET, 30), "recent swap was slow");

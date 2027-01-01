@@ -406,7 +406,7 @@ pub(crate) fn permission_items(node: &Node) -> Vec<PermissionItem> {
     permission_items_for(node, &node.input_backend().permissions())
 }
 
-fn permission_items_for(node: &Node, p: &InputPermissions) -> Vec<PermissionItem> {
+pub(crate) fn permission_items_for(node: &Node, p: &InputPermissions) -> Vec<PermissionItem> {
     let (os, major) = local_permission_platform();
     #[cfg(windows)]
     if os == Os::Windows {
@@ -507,7 +507,12 @@ fn missing_permission_alert(permissions: Vec<PermissionItem>, capture: Option<bo
     })
 }
 
-fn alerts(node: &Node, input: &InputPermissions, capture: Option<bool>, items: Vec<PermissionItem>) -> Vec<Alert> {
+pub(crate) fn alerts(
+    node: &Node,
+    input: &InputPermissions,
+    capture: Option<bool>,
+    items: Vec<PermissionItem>,
+) -> Vec<Alert> {
     use crate::device_cards::{UserFacingCode as Code, UserFacingProblem};
     let problem = |code| {
         Some(UserFacingProblem {
@@ -1882,6 +1887,15 @@ impl AgentApi for Node {
         Ok(())
     }
 
+    fn oink_drop(&self, action: crate::direct_drop::Action) -> ApiResult<crate::direct_drop::Snapshot> {
+        crate::direct_drop::query(self, action)
+    }
+    fn oink_doctor(&self, action: crate::doctor::Action) -> ApiResult<crate::doctor::Snapshot> {
+        crate::doctor::query(self, action)
+    }
+    fn screen_guard(&self, action: crate::screen_guard::Action) -> ApiResult<crate::screen_guard::Snapshot> {
+        crate::screen_guard::query(self, action)
+    }
     fn clipboard_transfer(&self) -> ApiResult<Option<FileTransferStatus>> {
         Ok(self.clipboard().and_then(|c| c.transfer()))
     }

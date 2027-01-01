@@ -1225,12 +1225,27 @@ mod tests {
         }
     }
     #[cfg(target_os = "macos")]
+    #[repr(C)]
+    struct FreshPlan {
+        slot: u64,
+        retry_at: u64,
+    }
+
+    #[cfg(target_os = "macos")]
+    fn plan(clock: u32, fps: u32, now: u64, previous: u64, submitted: u64) -> FreshPlan {
+        unsafe extern "C" {
+            fn oink_video_plan_fresh(clock: u32, fps: u32, now: u64, previous: u64, submitted: u64) -> FreshPlan;
+        }
+        // SAFETY: Pure microsecond arithmetic, with the native two-u64 return layout.
+        unsafe { oink_video_plan_fresh(clock, fps, now, previous, submitted) }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn video_cadence_tracks_the_viewer_within_the_macroblock_budget() {
         unsafe extern "C" {
             fn oink_video_capped_fps(width: u32, height: u32, fps: u32) -> u32;
             fn oink_video_frame_duration(pts_us: u64, previous_us: u64, fps: u32) -> u64;
-            fn oink_video_fresh_slot(pts_us: u64, previous_slot_us: u64, fps: u32) -> u64;
         }
         // SAFETY: Pure native geometry and timing calculations.
         unsafe {
@@ -1247,7 +1262,7 @@ mod tests {
                 let mut previous = 0;
                 for tick in 0..2 * u64::from(fps) {
                     let pts = 1_000_000 + tick * 500_000 / u64::from(fps);
-                    let slot = oink_video_fresh_slot(pts, previous, fps);
+                    let slot = plan(fps, fps, pts, previous, previous).slot;
                     assert_eq!(slot != 0, tick % 2 == 0, "fps={fps} tick={tick}");
                     if slot != 0 {
                         previous = slot;
@@ -1272,19 +1287,15 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn pictures_of_a_120_hz_display_leave_at_60_fps() {
-        unsafe extern "C" {
-            fn oink_video_fresh_slot(pts_us: u64, previous_slot_us: u64, fps: u32) -> u64;
-        }
-        // SAFETY: A pure native function of two integers.
-        let reserve = |now, previous| unsafe { oink_video_fresh_slot(now, previous, 60) };
+        let reserve = |now, previous| plan(120, 60, now, previous, previous).slot;
         assert_eq!(reserve(100_000, 0), 100_000);
         assert_eq!(reserve(108_333, 100_000), 0);
-        assert_eq!(reserve(116_667, 100_000), 116_666);
+        assert_eq!(reserve(116_667, 100_000), 116_667);
         // A 60 Hz picture can arrive early, but another one cannot accumulate the allowance.
         let early = reserve(115_000, 100_000);
         assert_eq!(early, 116_666);
         assert_eq!(reserve(130_000, early), 0);
-        assert_eq!(reserve(133_333, early), 133_332);
+        assert_eq!(reserve(133_333, early), 133_333);
         assert_eq!(reserve(113_000, 100_000), 0);
         // Every 120 Hz refresh carries a new picture: one in two is sent, evenly.
         let mut previous = 0;
@@ -1303,59 +1314,118 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_downshift_waits_for_the_aligned_refresh_without_delaying_an_early_new_picture() {
-        unsafe extern "C" {
-            fn oink_video_retry_interval(clock: u32, fps: u32, previous: u64, submitted: u64) -> u64;
-            fn oink_video_fresh_slot(now: u64, previous: u64, fps: u32) -> u64;
+        let last = 1_000_000;
+        for (clock, fps) in [(60, 30), (120, 60), (144, 48), (180, 60), (180, 45), (180, 30)] {
+            let deadline = last + 1_000_000_u64.div_ceil(u64::from(fps));
+            let intermediate = last + 1_000_000 / u64::from(clock);
+            let wait = plan(clock, fps, intermediate, last, last);
+            assert_eq!(wait.slot, 0);
+            assert_eq!(wait.retry_at, deadline);
+            assert_ne!(plan(clock, fps, deadline - 1000, last, last).slot, 0);
+            assert_ne!(plan(clock, fps, deadline, last, last).slot, 0);
         }
-        // SAFETY: Pure timing arithmetic; no capture or display is opened.
-        unsafe {
-            for (clock, fps) in [(60, 30), (120, 60), (144, 48), (180, 60), (180, 45), (180, 30)] {
-                let last = 1_000_000;
-                let deadline = last + 1_000_000 / u64::from(fps);
-                let intermediate = last + 1_000_000 / u64::from(clock);
-                assert_eq!(oink_video_fresh_slot(intermediate, last, fps), 0);
-                assert_eq!(last + oink_video_retry_interval(clock, fps, last, last), deadline);
-                assert_eq!(oink_video_fresh_slot(deadline - 1000, last, fps), deadline);
-                // A final intermediate picture still gets a slot if motion stops.
-                assert_eq!(oink_video_fresh_slot(deadline, last, fps), deadline);
-            }
-            for (clock, fps) in [(60, 60), (60, 45), (144, 60)] {
-                let at = 1_000_000 + oink_video_retry_interval(clock, fps, 1_000_000, 1_000_000);
-                assert_eq!(oink_video_fresh_slot(at - 1, 1_000_000, fps), 0);
-                assert_ne!(oink_video_fresh_slot(at, 1_000_000, fps), 0);
+        for (clock, fps) in [(60, 60), (60, 45), (144, 60)] {
+            let at = plan(clock, fps, last + 1, last, last).retry_at;
+            assert_eq!(plan(clock, fps, at - 1, last, last).slot, 0);
+            assert_ne!(plan(clock, fps, at, last, last).slot, 0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn aligned_retries_never_drift_into_the_previous_panel_picture() {
+        for (clock, fps) in [(120, 60), (180, 60), (180, 45), (240, 120)] {
+            let start = 1_000_000;
+            let mut previous = start;
+            for frame in 1..=60 * u64::from(fps) {
+                let aligned = start + frame * 1_000_000 / u64::from(fps);
+                let intermediate = aligned - 1_000_000 / u64::from(clock);
+                let wait = plan(clock, fps, intermediate, previous, previous);
+                assert_eq!(wait.slot, 0);
+                assert!((aligned..=aligned + 1).contains(&wait.retry_at));
+                previous = plan(clock, fps, aligned, previous, previous).slot;
+                assert_eq!(previous, aligned);
             }
         }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn late_drag_callbacks_do_not_move_the_next_refresh_deadline() {
-        unsafe extern "C" {
-            fn oink_video_fresh_slot(pts_us: u64, previous_slot_us: u64, fps: u32) -> u64;
-            fn oink_video_retry_interval(clock: u32, fps: u32, previous: u64, submitted: u64) -> u64;
+    fn a_missed_180_hz_update_recovers_without_a_burst_or_replaying_a_pause() {
+        let start = 1_000_000;
+        let mut last = start;
+        let mut slot = start;
+        // One 33.33 ms gap followed by three 11.11 ms gaps. Resetting the
+        // phase at the long gap coalesces updates despite 60 fps of demand.
+        for cycle in 0..60 {
+            for offset in [6, 8, 10, 12] {
+                let at = start + (cycle * 12 + offset) * 1_000_000 / 180;
+                let decision = plan(180, 60, at, slot, last);
+                assert_ne!(decision.slot, 0, "lost fresh picture at {at}");
+                assert!(decision.slot >= slot + 16_666);
+                (slot, last) = (decision.slot, at);
+            }
         }
-        // SAFETY: Pure timing logic.
-        let reserve = |now, previous| unsafe { oink_video_fresh_slot(now, previous, 60) };
+        let late = last + 33_334;
+        slot = plan(180, 60, late, slot, last).slot;
+        let wait = plan(180, 60, late + 5_556, slot, late);
+        assert_eq!(wait.slot, 0);
+        assert_eq!(wait.retry_at, late + 12_500);
+        assert_eq!(plan(180, 60, late + 11_110, slot, late).slot, 0);
+        assert_ne!(plan(180, 60, late + 11_111, slot, late).slot, 0);
+        assert_ne!(plan(180, 60, wait.retry_at, slot, late).slot, 0);
+        let resumed = late + 250_000;
+        assert_eq!(plan(180, 60, resumed, slot, late).slot, resumed);
+        assert!(plan(180, 60, resumed + 11_111, resumed, resumed).retry_at > resumed + 11_111);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn catch_up_is_limited_to_one_slot_on_integer_downsamples() {
+        let start = 1_000_000;
+        for (clock, fps) in [(60, 30), (180, 45), (180, 60), (240, 120)] {
+            let period = 1_000_000 / u64::from(fps);
+            let late = start + 3 * period - 1;
+            let next = plan(clock, fps, late, start, start);
+            assert_eq!(next.slot, late - period);
+            assert_eq!(plan(clock, fps, late + 1, start, start).slot, late + 1);
+            // A second callback gap of two periods is not a three-period
+            // pause simply because the first submission was one slot late.
+            let second = late + 2 * period;
+            let continued = plan(clock, fps, second, next.slot, late);
+            assert_eq!(continued.slot, second - period);
+            let paused = late + 3 * period;
+            assert_eq!(plan(clock, fps, paused, next.slot, late).slot, paused);
+        }
+        for clock in [60, 144] {
+            let late = start + 33_334;
+            assert_eq!(plan(clock, 60, late, start, start).slot, late);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn late_drag_callbacks_do_not_move_the_next_refresh_deadline() {
         let mut previous = 1_000_000;
+        let mut submitted = previous;
         for i in 1..=300 {
             let at = 1_000_000 + i * 1_000_000 / 60 + if i % 8 == 0 { 4000 } else { 0 };
-            previous = reserve(at, previous);
-            assert_ne!(previous, 0, "missed refresh {i}");
+            let next = plan(60, 60, at, previous, submitted);
+            assert_ne!(next.slot, 0, "missed refresh {i}");
+            (previous, submitted) = (next.slot, at);
         }
         // A 13 ms stall must not turn into a permanent 8 ms phase shift.
-        // Space the next submission out, then catch the following refresh.
         let stalled = previous + 16_666 + 13_000;
-        let slot = reserve(stalled, previous);
-        assert_eq!(slot, previous + 16_666);
-        // SAFETY: Pure timing arithmetic on the two separate clocks.
-        let retry = slot + unsafe { oink_video_retry_interval(60, 60, slot, stalled) };
+        let slot = plan(60, 60, stalled, previous, submitted).slot;
+        assert!((previous + 16_666..=previous + 16_667).contains(&slot));
+        let retry = plan(60, 60, stalled + 1, slot, stalled).retry_at;
         assert_eq!(retry - stalled, 9166);
-        let next = reserve(retry, slot);
-        assert_eq!(next, slot + 16_666);
-        assert_eq!(reserve(next + 16_666, next), next + 16_666);
+        let next = plan(60, 60, retry, slot, stalled).slot;
+        assert!((slot + 16_666..=slot + 16_667).contains(&next));
+        assert_eq!(plan(60, 60, next + 16_666, next, retry).slot, next + 16_666);
         let after_idle = previous + 250_000;
-        assert_eq!(reserve(after_idle, previous), after_idle);
-        assert_eq!(reserve(after_idle + 8333, after_idle), 0);
+        assert_eq!(plan(60, 60, after_idle, previous, submitted).slot, after_idle);
+        assert_eq!(plan(60, 60, after_idle + 8333, after_idle, after_idle).slot, 0);
     }
 
     #[cfg(target_os = "macos")]

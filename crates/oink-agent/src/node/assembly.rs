@@ -23,9 +23,15 @@ impl Node {
 
     pub(super) async fn start_sharing_with_profile(
         &self,
-        profile: oink_network::negotiation::OfferProfile,
+        mut profile: oink_network::negotiation::OfferProfile,
     ) -> anyhow::Result<()> {
         let components = self.inner.profile.components();
+        let drop_enabled = components.content && self.inner.clipboard_backend.is_some();
+        if !drop_enabled {
+            profile
+                .capabilities
+                .retain(|c| c != oink_protocol::v1::registry::DIRECT_DROP);
+        }
         // The caller serializes first start/reset. Check before LinkLayer::start: even
         // a bound socket would violate the IPC-only unreadable-state contract.
         crate::config_module::group_store::load(
@@ -83,6 +89,7 @@ impl Node {
                 links.register(crate::streams::dnd::KINDS),
             )
         });
+        let drop_port = drop_enabled.then(|| links.register(&[oink_protocol::frame::StreamKind::DirectDrop]));
         let audio_port = components.audio.then(|| links.register(crate::streams::audio::KINDS));
         let companions = components.companions.then(|| {
             (
@@ -271,6 +278,9 @@ impl Node {
                     .context("start clipboard owner")?,
             );
         }
+        if let Some(port) = drop_port {
+            tasks.push(crate::direct_drop::start(self.clone(), port)?);
+        }
         if let Some(audio_port) = audio_port {
             let (audio, audio_task) =
                 crate::audio::start_link_runtime(self.clone(), audio_port).context("start audio owner")?;
@@ -395,6 +405,7 @@ fn offer_profile(components: super::Components) -> oink_network::negotiation::Of
     }
     let mut removed: Vec<&str> = Vec::new();
     if !components.content {
+        removed.push(oink_protocol::v1::registry::DIRECT_DROP);
         removed.extend(
             oink_clipboard::negotiation::CAPABILITIES
                 .iter()
@@ -496,6 +507,7 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
                 "oink.layout.preview/1",
                 "oink.diagnostics.collect/1",
                 "oink.diagnostics.layout/1",
+                oink_protocol::v1::registry::DIRECT_DROP,
             ])
             .map(str::to_owned),
     );

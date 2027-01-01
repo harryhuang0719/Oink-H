@@ -13,6 +13,7 @@
 mod arrangement;
 mod info;
 mod origin_helper;
+mod physical;
 pub use origin_helper::dispatch as run_arrangement_helper;
 mod wallpaper;
 mod watch;
@@ -51,6 +52,24 @@ struct MacDisplays {
 }
 
 impl DisplayBackend for MacDisplays {
+    fn physical_desktop(&self) -> Result<crate::physical::Desktop, DisplayError> {
+        physical::desktop()
+    }
+    fn physical_strategy(
+        &self,
+        current: &crate::physical::Desktop,
+        target: &[crate::physical::Screen],
+    ) -> Result<crate::physical::Strategy, DisplayError> {
+        physical::strategy(current, target)
+    }
+    fn apply_physical_step(
+        &self,
+        expected: &crate::physical::Desktop,
+        step: crate::physical::Step<'_>,
+        authorized: &dyn Fn() -> bool,
+    ) -> Result<(), DisplayError> {
+        physical::apply(expected, step, authorized)
+    }
     fn native_configuration(&self) -> Result<crate::arrangement::NativeConfiguration, DisplayError> {
         arrangement::configuration()
     }
@@ -176,7 +195,7 @@ fn describe(id: CGDirectDisplayID) -> DisplayInfo {
             }
         });
     // CoreDisplay can omit both the product name and the virtual flag.
-    let is_virtual = (vendor == 0x4f4844 && model == 0x5753)
+    let is_virtual = matches!((vendor, model), (0x4f4844 | 0x4d454c, 0x5753) | (0x4f494e, 0x5653))
         || extra.is_virtual.unwrap_or(false)
         || (!is_builtin && vendor == 0 && model == 0 && reference_extent.is_none())
         || looks_virtual(&name);

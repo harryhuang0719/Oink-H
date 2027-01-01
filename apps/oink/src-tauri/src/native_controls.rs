@@ -60,6 +60,15 @@ pub fn initialize(app: &AppHandle) {
     }
 }
 pub fn invoke(app: &AppHandle, id: &str) {
+    #[cfg(windows)]
+    if id == "drop-target" {
+        // A tray gesture only, never exposed through --native-control or IPC.
+        crate::app::on_main(app, |_| {
+            let language = SNAPSHOT.lock().unwrap().language;
+            crate::tray_windows::open_drop_target(resolve_language(language));
+        });
+        return;
+    }
     let app = app.clone();
     let id = id.to_owned();
     tauri::async_runtime::spawn(async move {
@@ -116,18 +125,17 @@ async fn route_shell_action<O, Q>(
     }
 }
 
+fn resolve_language(language: UiLanguage) -> UiLanguage {
+    if language == UiLanguage::Auto {
+        crate::system_locale::auto_language()
+    } else {
+        language
+    }
+}
+
 fn refresh(app: &AppHandle) {
     let mut snapshot = SNAPSHOT.lock().unwrap();
-    let language = if snapshot.language == UiLanguage::Auto {
-        UiLanguage::Auto.resolve(
-            crate::system_locale::preferred_languages()
-                .first()
-                .map(String::as_str)
-                .unwrap_or(""),
-        )
-    } else {
-        snapshot.language
-    };
+    let language = resolve_language(snapshot.language);
     let model = snapshot
         .view
         .as_ref()

@@ -18,6 +18,7 @@ pub mod layout;
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{display_key_for_id as macos_display_key, run_arrangement_helper as run_macos_arrangement_helper};
+pub mod physical;
 pub mod projection;
 pub mod wallpaper;
 #[cfg(windows)]
@@ -75,6 +76,29 @@ impl DisplayReconnections {
 }
 
 pub trait DisplayBackend: Send + Sync {
+    /// Active, identifiable physical displays plus a transient fence for the
+    /// whole desktop. Never use the catalog of disabled targets for this.
+    fn physical_desktop(&self) -> Result<physical::Desktop, DisplayError> {
+        Err(DisplayError::Unsupported)
+    }
+    /// Capability check only. It must not launch a helper or change a display.
+    fn physical_strategy(
+        &self,
+        _current: &physical::Desktop,
+        _target: &[physical::Screen],
+    ) -> Result<physical::Strategy, DisplayError> {
+        Err(DisplayError::Unsupported)
+    }
+    /// One fenced stage of `physical::restore`. Implementations reject stale
+    /// baselines before writing and check authority again at submission.
+    fn apply_physical_step(
+        &self,
+        _expected: &physical::Desktop,
+        _step: physical::Step<'_>,
+        _authorized: &dyn Fn() -> bool,
+    ) -> Result<(), DisplayError> {
+        Err(DisplayError::Unsupported)
+    }
     /// Full baseline including mirror followers and mode identity for stale-write fencing.
     fn native_configuration(&self) -> Result<arrangement::NativeConfiguration, DisplayError> {
         Err(DisplayError::Unsupported)

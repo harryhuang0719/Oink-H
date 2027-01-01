@@ -8,6 +8,8 @@ pub(crate) fn decode(request: serde_json::Value) -> Result<oink_agent::api::Requ
         Some("save_auto_unlock") => Some("invalid password request"),
         Some("clipboard_history") => Some("invalid clipboard history request"),
         Some("clipboard_transfers") => Some("invalid clipboard transfer request"),
+        Some("oink_drop") => Some("drop_unavailable"),
+        Some("oink_doctor" | "screen_guard") => Some("invalid tool request"),
         _ => None,
     };
     let updating = method == Some("update");

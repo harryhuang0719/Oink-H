@@ -10,7 +10,7 @@ use objc2_core_graphics::{
 };
 use std::collections::BTreeMap;
 
-fn read() -> Result<(NativeConfiguration, BTreeMap<String, CGDirectDisplayID>), DisplayError> {
+pub(super) fn read() -> Result<(NativeConfiguration, BTreeMap<String, CGDirectDisplayID>), DisplayError> {
     let ids = online_display_ids()?;
     // Keep the arrangement writer entirely on display-configuration/query APIs.
     // Product names and private CoreDisplay metadata are unnecessary here.
@@ -66,6 +66,15 @@ trait TransactionApi {
 }
 
 struct Quartz(CGDisplayConfigRef);
+
+pub(super) fn configure(
+    stage: impl FnOnce(CGDisplayConfigRef) -> Result<(), DisplayError>,
+) -> Result<(), DisplayError> {
+    let mut quartz = Quartz(std::ptr::null_mut());
+    quartz.begin()?;
+    stage(quartz.0)?;
+    quartz.complete()
+}
 impl TransactionApi for Quartz {
     fn begin(&mut self) -> Result<(), DisplayError> {
         // SAFETY: the out-pointer is valid and owned by this transaction.

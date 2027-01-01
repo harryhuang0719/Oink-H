@@ -74,7 +74,9 @@ impl Node {
         if let Some(display) = &self.inner.display_backend {
             let changed = dirty.clone();
             let observer = observer.clone();
+            let guard = self.inner.screen_guard.clone();
             if let Err(error) = display.watch(Arc::new(move || {
+                guard.invalidate();
                 display_changed(&changed, &observer);
             })) {
                 tracing::warn!(%error, "display observation unavailable");
@@ -569,6 +571,7 @@ impl Node {
     fn sample_rtt(&self, sampled_at: Instant) {
         if let Some(links) = self.inner.links.get() {
             let table = links.links();
+            crate::doctor::sample_links(self, &table);
             // The existing ordinary-thread sample timer records the published
             // owner snapshots even with no UI subscriber or diagnostic export.
             // Otherwise the recorder retains only join-time RTT/scheduler values.

@@ -69,7 +69,7 @@ impl Node {
     /// A shared slot presents a single physical destination. Never let an
     /// automatic compact, a stale preview or an old undo commit the temporary
     /// overlap. The source registration spans native open through teardown.
-    pub(super) fn display_position_locked(&self) -> bool {
+    pub(crate) fn display_position_locked(&self) -> bool {
         #[cfg(test)]
         if let Some(view) = crate::node::lock(&self.inner.profiles.extension_fixture).as_ref() {
             return view.state == WindowState::Reconnecting

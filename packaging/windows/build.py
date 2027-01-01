@@ -57,8 +57,10 @@ def run_native_tests(output):
     output.mkdir(parents=True, exist_ok=True)
     for test in ('RecoveryTests', 'AuthorizationTests', 'QuiescenceTests', 'MaintenanceCleanupTests',
                  'CloudFilesCleanupTests', 'FinishInstallTests', 'GracefulStopTests', 'RelaunchTests',
-                 'UserDataCleanupTests', 'EmbeddedPowerShellTests', 'MicrophoneRestartTests', 'ManualRecoveryTests'):
-        extra_libs = ('ole32.lib', 'oleaut32.lib', 'uuid.lib') if test == 'RecoveryTests' else ()
+                 'UserDataCleanupTests', 'EmbeddedPowerShellTests', 'MicrophoneRestartTests', 'ManualRecoveryTests',
+                 'DropCommandTests'):
+        extra_libs = {'RecoveryTests': ('ole32.lib', 'oleaut32.lib', 'uuid.lib'),
+                      'DropCommandTests': ('shell32.lib',)}.get(test, ())
         run('cl.exe', '/nologo', '/EHsc', '/std:c++17', '/W4', '/WX', '/MT', '/utf-8', ROOT / f'packaging/windows/{test}.cpp',
             f'/Fo{output}/{test}.obj', f'/Fe{output}/{test}.exe', 'advapi32.lib', 'user32.lib', *extra_libs)
         run(output / f'{test}.exe')
@@ -284,10 +286,11 @@ def main():
         f'/fo{a.output}/PasteMenu.res', ROOT / 'packaging/windows/PasteMenu.rc')
     run('cl.exe', '/nologo', '/LD', '/Z7', '/experimental:deterministic', f'/pathmap:{ROOT}=oink',
         '/EHsc', '/std:c++17', '/W4', '/WX', '/MT', '/DUNICODE', '/D_UNICODE',
-        ROOT / 'packaging/windows/PasteMenu.cpp', a.output / 'PasteMenu.res', f'/Fo{a.output}/PasteMenu.obj', '/link',
+        f'/I{a.output}', ROOT / 'packaging/windows/PasteMenu.cpp', a.output / 'PasteMenu.res',
+        f'/Fo{a.output}/PasteMenu.obj', '/link',
         '/DEBUG:FULL', f'/PDB:{symbols}/OinkPasteMenu.pdb', '/PDBALTPATH:%_PDB%',
         f'/OUT:{payload}/OinkPasteMenu.dll', f'/IMPLIB:{a.output}/PasteMenu.lib',
-        f'/DEF:{ROOT}/packaging/windows/PasteMenu.def', 'user32.lib', 'uuid.lib')
+        f'/DEF:{ROOT}/packaging/windows/PasteMenu.def', 'user32.lib', 'uuid.lib', 'ole32.lib')
     (a.output / 'installed-digests.h').write_text(
         '#pragma once\ninline constexpr struct { const wchar_t* path; const char* sha256; } installed_digests[] = {\n' +
         ''.join('    {L' + json.dumps(name.replace('/', '\\')) + ', "' + digest(payload / name) + '"},\n'

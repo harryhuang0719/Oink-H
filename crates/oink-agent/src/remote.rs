@@ -972,6 +972,15 @@ impl AgentApi for RemoteApi {
     ) -> ApiResult<crate::clip::transfers::TransferQueue> {
         self.call(Request::ClipboardTransfers { action })
     }
+    fn oink_drop(&self, action: crate::direct_drop::Action) -> ApiResult<crate::direct_drop::Snapshot> {
+        self.call(Request::OinkDrop { action })
+    }
+    fn oink_doctor(&self, action: crate::doctor::Action) -> ApiResult<crate::doctor::Snapshot> {
+        self.call(Request::OinkDoctor { action })
+    }
+    fn screen_guard(&self, action: crate::screen_guard::Action) -> ApiResult<crate::screen_guard::Snapshot> {
+        self.call(Request::ScreenGuard { action })
+    }
     fn clipboard_transfer(&self) -> ApiResult<Option<FileTransferStatus>> {
         self.call(Request::ClipboardTransfer)
     }

@@ -177,6 +177,9 @@ pub(crate) struct Inner {
     pub(crate) prelogin_export: OnceLock<Arc<crate::prelogin::ExportTrigger>>,
     pub clip: std::sync::OnceLock<ClipHandle>,
     pub(crate) cache: crate::cache::State,
+    pub(crate) direct_drop: crate::direct_drop::State,
+    pub(crate) doctor: crate::doctor::State,
+    pub(crate) screen_guard: crate::screen_guard::State,
     #[cfg(target_os = "macos")]
     pub(crate) file_provider: Mutex<crate::file_provider::State>,
     #[cfg(target_os = "macos")]
@@ -414,6 +417,9 @@ impl Node {
                 prelogin_export: OnceLock::new(),
                 clip: OnceLock::new(),
                 cache: crate::cache::State::new(native),
+                direct_drop: Default::default(),
+                doctor: Default::default(),
+                screen_guard: Default::default(),
                 input_backend: opts.input,
                 identity,
                 boot,

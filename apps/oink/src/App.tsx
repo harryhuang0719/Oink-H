@@ -42,6 +42,7 @@ import { FileProviderDialog, useFileProviderExplainer } from './permissions/File
 import { LocalNetworkHelp } from './permissions/LocalNetworkHelp';
 import { ClipboardButton } from './window/ClipboardButton';
 import { ClipboardHistory } from './clipboard-history/ClipboardHistory';
+import { DeviceTools } from './device-tools/DeviceTools';
 import { QuitDialog } from './window/QuitDialog';
 import { AboutWindow } from './window/AboutWindow';
 import { UpgradeButton, UpgradeDialog } from './window/Upgrade';
@@ -629,7 +630,7 @@ export function App() {
     };
     useEffect(() => {
         const key = (event: KeyboardEvent) => {
-            if (onboarding || packageDrag || event.defaultPrevented || event.isComposing || navMode === 'settings' || pairing.dialog.open || quitAsk || blockedOpen || createOpen || leaveId || address.device || canvas.current?.querySelector('[data-interacting]') || !(event.metaKey || event.ctrlKey) || event.altKey || (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable=true]'))) return;
+            if (onboarding || packageDrag || event.defaultPrevented || event.isComposing || navMode === 'settings' || pairing.dialog.open || quitAsk || blockedOpen || createOpen || leaveId || address.device || canvas.current?.querySelector('[data-interacting]') || !(event.metaKey || event.ctrlKey) || event.altKey || (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable=true],.ok-dialog__panel'))) return;
             if (event.key.toLowerCase() === 'z') { event.preventDefault(); void travel(event.shiftKey ? 'redo' : 'undo'); }
             else if (event.ctrlKey && event.key.toLowerCase() === 'y') { event.preventDefault(); void travel('redo'); }
         };
@@ -778,6 +779,9 @@ export function App() {
                         setNavOpen(true);
                         setNavMode(navMode === action ? 'devices' : action);
                     } }} version={state.boot?.version ?? version} sideExtra={navMode === 'add' ? <SelfInfo container={winEl}/> : null}
+        sideTools={view === 'main' && inTauri && winEl && state.overview && state.overview.service !== 'stopped' && !remotePaused && !onboarding && !packageDrag &&
+          <DeviceTools container={winEl} devices={devices} expanded={navOpen} paused={!!(self?.paused || state.overview.pause?.paused)}
+            key={`${state.cards?.stream}:${state.cards?.group}:${state.overview.group?.id}:${state.overview.this_device.id}:${state.overview.pause?.paused}:${self?.paused}`}/>}
         titleEnd={<>{!remotePaused && !self?.paused && !state.overview?.pause?.paused && !onboarding && <ClipboardButton/>}<UpgradeButton/><PromoArea sponsor={!prefs.presentation.hide_sponsor} container={winEl}/></>} titleCenter={self?.paused ? <span className="win__paused"><PauseGlyph/>{tr('共享已暂停')}</span> : null} navBack={!remotePaused && platform === 'win' && navMode !== 'devices' ? { title: navMode === 'add' ? tr('添加设备') : tr('设置'), label: tr('返回设备列表'), onBack: () => setNavMode('devices') } : null} nav={collapsed => remotePaused ? null : <>
           <div className="nav-stack">
             {platform === 'win' && <RequestsGroup pairing={pairing} collapsed={collapsed} onExpand={() => setNavOpen(true)} hidden={navMode === 'settings'}/>}

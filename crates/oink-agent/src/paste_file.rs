@@ -6,6 +6,9 @@ use std::{
     process::Command,
 };
 
+#[cfg(any(windows, test))]
+mod drop_windows;
+
 pub fn language(value: UiLanguage) -> &'static str {
     #[cfg(target_os = "macos")]
     let system = objc2_foundation::NSLocale::preferredLanguages()
@@ -102,15 +105,12 @@ pub(crate) fn apply(settings: &Settings) -> io::Result<()> {
         let value = serde_json::json!({"enabled":settings.paste_as_file,"language":language(settings.ui_language)});
         oink_foundation::storage::atomic_write(&root.join("paste-as-file.json"), &serde_json::to_vec(&value)?)?;
         checked(Command::new("/usr/bin/pluginkit").arg("-a").arg(extension))?;
-        // Finder Sync is an explicit PlugInKit election. Registration alone is
-        // insufficient; elect this exact extension without opening System Settings.
-        // The independent signed probe checks actual host startup, not only '+'.
-        checked(Command::new("/usr/bin/pluginkit").args([
-            "-e",
-            if settings.paste_as_file { "use" } else { "ignore" },
-            "-i",
-            "com.hachiwii.oink.findersync",
-        ]))?;
+        // The Finder extension also serves Drop. Turning off Paste hides just
+        // that item via the App Group preference; never vote to disable Drop
+        // or turn the shared extension on merely because Drop exists.
+        if settings.paste_as_file {
+            checked(Command::new("/usr/bin/pluginkit").args(["-e", "use", "-i", "com.hachiwii.oink.findersync"]))?;
+        }
     }
     #[cfg(windows)]
     {
@@ -119,6 +119,11 @@ pub(crate) fn apply(settings: &Settings) -> io::Result<()> {
         // tree as the user's production verb when it is run with isolated data.
         if !agent.exists() || !exe.with_file_name("installed.json").is_file() {
             return Ok(());
+        }
+        // Do not let a registration failure affect Paste as File. Its normal
+        // association-change notification below covers both verbs.
+        if let Err(error) = drop_windows::apply(&agent) {
+            tracing::warn!(code = ?error.raw_os_error(), "could not register Oink Drop");
         }
         register_windows(
             &agent,

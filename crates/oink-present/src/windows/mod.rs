@@ -288,7 +288,7 @@ impl<'a> Pipeline<'a> {
                 break;
             }
             let Some((newest, replaced)) = ready.select(next.is_some(), |first, latest| {
-                self.show(first, Some(latest.picture.meta.first_packet))
+                self.show(first, Some(&latest.picture.meta))
             })?
             else {
                 continue;
@@ -402,7 +402,7 @@ impl<'a> Pipeline<'a> {
 
     /// `newer` is present only for the optional first picture of a pair.
     /// Refused optional swaps do not become current or produce events.
-    fn show(&mut self, decoded: Decoded, newer: Option<Instant>) -> Result<bool> {
+    fn show(&mut self, decoded: Decoded, newer: Option<&Meta>) -> Result<bool> {
         let Decoded { picture, ready } = decoded;
         let window = self.window.client_size().ok_or(WindowGone)?;
         let drawn = drawable(window);
@@ -414,7 +414,15 @@ impl<'a> Pipeline<'a> {
         });
         let started = Instant::now();
         let swap = if let Some(newest) = newer {
-            if !target.is_some_and(|target| self.budget.allows(target, picture.meta.first_packet, newest, started)) {
+            if !target.is_some_and(|target| {
+                self.budget.allows(
+                    target,
+                    picture.meta.first_packet,
+                    newest.first_packet,
+                    (picture.meta.rtp_timestamp, newest.rtp_timestamp),
+                    started,
+                )
+            }) {
                 return Ok(false);
             }
             Swap::SpareRefresh

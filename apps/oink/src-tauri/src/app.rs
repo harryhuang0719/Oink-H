@@ -198,6 +198,41 @@ fn boot_info(window: tauri::WebviewWindow, state: State<'_, Backend>) -> BootInf
     boot
 }
 
+/// Only a native picker or the local shell can introduce source paths.
+#[tauri::command]
+async fn pick_drop_files(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    folders: bool,
+) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("drop_permission".into());
+    }
+    state.startup.wait().await.map_err(|_| "drop_unavailable")?;
+    let api = state.api.clone().ok_or("drop_unavailable")?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .run_on_main_thread(move || {
+            #[cfg(target_os = "macos")]
+            let files = crate::drop_picker_macos::pick_files(folders);
+            #[cfg(windows)]
+            let files = crate::drop_picker_windows::pick_files(folders);
+            let _ = tx.send(files);
+        })
+        .map_err(|_| "drop_unavailable")?;
+    let paths = rx.await.map_err(|_| "drop_unavailable")?.map_err(|_| "drop_source")?;
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        api.oink_drop(oink_agent::direct_drop::Action::Stage { paths })
+            .map(|_| true)
+            .map_err(|_| "drop_source".to_owned())
+    })
+    .await
+    .map_err(|_| "drop_unavailable")?
+}
+
 /// 执行一次 API 调用。放到阻塞线程池里：部分命令（如 `connect_by_ip`）会等待网络。
 #[tauri::command]
 async fn api_call(
@@ -421,6 +456,7 @@ pub fn run() {
             let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
                 boot_info, identity_rebuilt_notice, startup_status, startup_retry, startup_details, startup_open_logs, startup_open_services,
                 open_diagnostics_folder,
+                pick_drop_files,
                 frontend_error,
                 frontend_notice,
                 api_call,

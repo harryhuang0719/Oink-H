@@ -53,6 +53,11 @@ enum DiagnosticsCmd {
 enum Cmd {
     /// Save the current local clipboard into a folder.
     PasteAsFile { destination: PathBuf },
+    /// Stage a local selection for confirmation. No recipient is selected by the shell.
+    OinkDrop {
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<PathBuf>,
+    },
     /// Internal continuation; requires the installed elevated executable on Windows.
     #[cfg(windows)]
     #[command(hide = true)]
@@ -366,6 +371,10 @@ fn execute() -> anyhow::Result<ExitCode> {
         // SAFETY: 单线程启动阶段，尚未创建其他线程。
         unsafe { std::env::set_var("OINK_HOME", home) };
     }
+    if let Cmd::OinkDrop { paths } = cli.cmd {
+        oink_agent::direct_drop::stage_paths(paths).map_err(anyhow::Error::msg)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     #[cfg(target_os = "macos")]
     let replacing = matches!(cli.cmd, Cmd::CompleteLocalUpdate { .. });
     #[cfg(not(target_os = "macos"))]
@@ -419,6 +428,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
     let mut cfg = AgentConfig::load()?;
     match cli.cmd {
+        Cmd::OinkDrop { .. } => unreachable!("handled before CLI state initialization"),
         Cmd::PasteAsFile { destination } => {
             print(&oink_agent::paste_file::save(&destination, &cfg.settings)?)?;
         }

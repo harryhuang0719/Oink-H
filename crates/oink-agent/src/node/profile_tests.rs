@@ -37,6 +37,11 @@ fn prelogin_offer_keeps_the_v1_baseline_and_drops_components_it_does_not_install
     let user = Node::offer_profile_for(Profile::User);
     assert_eq!(user.capabilities, Node::offer_profile().capabilities);
     assert!(user.capabilities.iter().any(|c| c == "oink.sync-lock/1"));
+    assert!(
+        user.capabilities
+            .iter()
+            .any(|c| c == oink_protocol::v1::registry::DIRECT_DROP)
+    );
     let offer = Node::offer_profile_for(Profile::Prelogin);
     for required in oink_protocol::v1::registry::BASELINE.iter().chain(&[
         "oink.relay/1",
@@ -53,6 +58,7 @@ fn prelogin_offer_keeps_the_v1_baseline_and_drops_components_it_does_not_install
         .chain(&[
             "oink.pairing/1",
             "oink.sync-lock/1",
+            oink_protocol::v1::registry::DIRECT_DROP,
             "oink.wallpaper/1",
             "oink.layout.projection/1",
             "oink.layout.profiles/3",

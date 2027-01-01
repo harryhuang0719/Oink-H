@@ -275,6 +275,32 @@ impl Node {
             display: display.key.clone(),
         })
     }
+    /// Never forward an incoming file prompt to the pointer's remote screen,
+    /// include a name supplied by the sender, or activate the main window.
+    pub(crate) fn notify_drop_offer(&self) {
+        use crate::config::UiLanguage;
+        let Ok(screen) = self.owner_notification_screen() else {
+            return;
+        };
+        let description = match self.notification_language() {
+            UiLanguage::SimplifiedChinese | UiLanguage::TraditionalChinese => {
+                "有文件待接收。请打开 Oink Drop 查看并确认。"
+            }
+            _ => "Files are waiting. Open Oink Drop to review and accept.",
+        };
+        let _ = self.raise_notification(
+            Notification {
+                title: "Oink Drop".into(),
+                description: description.into(),
+                level: NotificationLevel::Notice,
+                screen: Some(screen),
+                persistent: false,
+            },
+            None,
+            0,
+        );
+    }
+
     /// Source filtering happens before any native creation, screen lookup or send.
     pub(crate) fn raise_notification(
         &self,

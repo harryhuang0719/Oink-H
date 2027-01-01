@@ -20,7 +20,9 @@ pub mod config_module;
 mod connection_quality;
 pub mod device_cards;
 pub mod device_controls;
+pub mod direct_drop;
 mod dnd;
+pub mod doctor;
 mod event_delivery;
 #[cfg(target_os = "macos")]
 mod file_provider;
@@ -39,6 +41,7 @@ pub mod paste_file;
 pub mod prelogin;
 mod projection;
 pub mod remote;
+pub mod screen_guard;
 pub mod telemetry;
 mod usage_days;
 mod wallpaper;

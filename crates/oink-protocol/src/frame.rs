@@ -57,6 +57,8 @@ pub enum StreamKind {
     LayoutProfilesV3 = 15,
     /// Window sharing signaling and terminal window input.
     WindowShare = 16,
+    /// Explicit paired file delivery and bounded synthetic checks, Low only.
+    DirectDrop = 17,
 }
 
 impl StreamKind {
@@ -77,6 +79,7 @@ impl StreamKind {
             14 => Self::LayoutProfilesV2,
             15 => Self::LayoutProfilesV3,
             16 => Self::WindowShare,
+            17 => Self::DirectDrop,
             _ => return None,
         })
     }

@@ -89,6 +89,12 @@ jobs:
             unrelated_input_preferences_preserve_saved_hotkeys clipboard_history_reserves_only_saved_shortcuts
           cargo test --locked -p oink-input --lib -- jitter:: cursor_reconciliation::
           cargo test --locked -p oink-network --test link_transport simultaneous_dials_and_all_direct_modes_have_complementary_roles
+      - name: Check Oink Drop, Doctor and physical display protection
+        shell: bash
+        run: |
+          cargo test --locked -p oink-agent --lib -- direct_drop:: doctor:: screen_guard:: paste_file::drop_windows:: node::profile_tests:: --test-threads=3
+          cargo test --locked -p oink-display --lib -- physical::
+          cargo test --locked -p oink-ui --lib -- drop_picker_windows:: tray_windows:: --test-threads=1
       - name: Check display negotiation, WebRTC receiver, native viewer and input withdrawal
         shell: bash
         run: |

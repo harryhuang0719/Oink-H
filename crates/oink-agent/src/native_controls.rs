@@ -436,6 +436,17 @@ fn label(language: UiLanguage, id: &str) -> &'static str {
             "返回延伸螢幕",
             "Voltar à tela estendida",
         ],
+        "drop-target" => {
+            let english = "Open Oink Drop window…";
+            [
+                english,
+                "打开 Oink Drop 拖放窗口…",
+                english,
+                english,
+                "開啟 Oink Drop 拖放視窗…",
+                english,
+            ]
+        }
         "show" => [
             "Show main window",
             "显示主界面",
@@ -724,6 +735,8 @@ pub fn model(view: &DeviceCardsView, language: UiLanguage, rate: Option<EventFre
                 None,
                 invokable(pause.map(|p| &p.action)) && pause.is_none_or(|p| !p.paused || p.can_resume),
             ),
+            #[cfg(windows)]
+            entry("drop-target", None, true),
             entry("show", None, true),
             entry("quit", None, true),
         ],
@@ -1208,7 +1221,7 @@ mod tests {
 
     #[test]
     fn every_menu_label_is_translated_in_every_language() {
-        const IDS: [&str; 43] = [
+        let ids = [
             "move-window",
             "snap-window-left",
             "snap-window-right",
@@ -1251,6 +1264,7 @@ mod tests {
             "show-screens",
             "pause",
             "resume",
+            "drop-target",
             "show",
         ];
         // Every id the model can emit must be in the list above.
@@ -1261,7 +1275,7 @@ mod tests {
             .flat_map(|g| std::iter::once(g.id).chain(g.items.iter().map(|i| i.id)))
             .chain(menu.tasks.iter().map(|i| i.id))
         {
-            assert!(IDS.contains(&id) || ["about", "quit"].contains(&id), "{id}");
+            assert!(ids.contains(&id) || ["about", "quit"].contains(&id), "{id}");
         }
         for language in [
             UiLanguage::English,
@@ -1271,11 +1285,14 @@ mod tests {
             UiLanguage::Korean,
             UiLanguage::BrazilianPortuguese,
         ] {
-            for id in IDS.into_iter().chain(["about", "quit"]) {
+            for id in ids.into_iter().chain(["about", "quit"]) {
                 let text = label(language, id);
                 assert!(!text.trim().is_empty(), "{language:?} {id}");
-                // Portuguese spells "Mouse" and "Local" like English.
-                let same = language == UiLanguage::BrazilianPortuguese && (id == "mouse" || id.ends_with("-local"));
+                // Oink Drop supports Chinese and English. Portuguese also
+                // spells "Mouse" and "Local" like English.
+                let same = language == UiLanguage::BrazilianPortuguese && (id == "mouse" || id.ends_with("-local"))
+                    || id == "drop-target"
+                        && !matches!(language, UiLanguage::SimplifiedChinese | UiLanguage::TraditionalChinese);
                 if language != UiLanguage::English && !same {
                     assert_ne!(text, label(UiLanguage::English, id), "{language:?} {id}");
                 }
@@ -1307,6 +1324,7 @@ mod launch_tests {
             vec![],
             vec![ARGUMENT],
             vec![ARGUMENT, "arbitrary"],
+            vec![ARGUMENT, "drop-target"],
             vec![ARGUMENT, "show", "extra"],
             vec!["--background", "show"],
         ] {
