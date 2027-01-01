@@ -192,7 +192,11 @@ Desktop switching, window movement and the three tiling actions take no global s
 
 ## Performance and troubleshooting
 
-In **Settings**, the latency chart keeps up to five minutes of measurements from the same group through a brief disconnect. Missing readings are gaps, not zero latency. Changing group membership clears the previous window. If a direct connection stops answering, Oink-H checks once more within the two-second timeout. A two-computer group does not wait for a nonexistent third device to relay the connection. Groups with three or more members keep relay support. Active keyboard, pointer and audio traffic take priority over background file transfers.
+In **Settings**, the latency chart keeps up to five minutes of measurements from the same group through a brief disconnect. Missing readings are gaps, not zero latency. Changing group membership clears the previous window. Active keyboard, pointer and audio traffic take priority over background file transfers.
+
+If an established direct connection stops answering, Oink-H makes up to two extra checks **within the same two-second timeout**. When both ends support it, the final check uses a separate control stream on the same connection so it need not wait for earlier lost messages.
+
+Two computers retry directly, without waiting for a relay. For the first 30 seconds after a network drop, Oink-H waits at most one second between a full unanswered attempt and the next automatic retry. That is the retry interval, not a guarantee of reconnection. Groups with three or more members keep relay support.
 
 ### Windows is visible but offline after a Mac restart
 

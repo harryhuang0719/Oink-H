@@ -10,6 +10,7 @@
     "oink.core/1",
     "oink.group/1",
     "oink.config.fork-repair/1",
+    "oink.core.direct-recheck/1",
     "oink.input/1",
     "oink.clipboard/1",
     "oink.low/1",

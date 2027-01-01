@@ -79,10 +79,14 @@ pub const BASELINE: &[&str] = &[
 /// Optional behavior on the existing C0 messages. Absence uses the shipped
 /// roster-only request and leaves legacy opaque group extensions alone.
 pub const REGISTER_FORK_REPAIR: &str = "oink.config.fork-repair/1";
+/// A final direct Pulse/Pong may use the selected connection's existing N0
+/// instead of waiting behind missing bytes on the path's N0.
+pub const DIRECT_RECHECK: &str = "oink.core.direct-recheck/1";
 pub const CAPABILITIES: &[&str] = &[
     "oink.core/1",
     "oink.group/1",
     REGISTER_FORK_REPAIR,
+    DIRECT_RECHECK,
     "oink.input/1",
     "oink.clipboard/1",
     "oink.low/1",

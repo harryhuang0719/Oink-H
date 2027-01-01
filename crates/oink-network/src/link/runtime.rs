@@ -1722,8 +1722,12 @@ impl Network {
                 }
                 self.physical.get_mut(&uid).expect("candidate").id = Some(selected.connection);
                 self.connections.insert(selected.connection, uid);
-                self.core
-                    .authenticated(selected.peer_boot, selected.connection, Instant::now());
+                self.core.authenticated(
+                    selected.peer_boot,
+                    selected.connection,
+                    selected.agreement.contains(v1::registry::DIRECT_RECHECK),
+                    Instant::now(),
+                );
             }
             return;
         }

@@ -57,17 +57,23 @@ enum Choice {
 #[derive(Debug)]
 struct Candidate {
     boot: Boot,
+    direct_recheck: bool,
     arrival: u64,
     started: Instant,
     choice: Choice,
     deadline: Instant,
 }
+const FINAL_RECHECK_LEAD: Duration = Duration::from_millis(100);
+
 #[derive(Debug)]
 struct Heartbeat {
     next: Instant,
     nonce: u64,
     scheduled: u64,
     pending: VecDeque<(u64, Instant)>,
+    // Bind the one connection-level challenge to its lane. Only a newer
+    // matched path Pong can rearm it, so a dead path stream can't hide forever.
+    connection_probe: Option<u64>,
     progress: Instant,
     rtt: Option<Duration>,
     received: Option<Instant>,
@@ -79,6 +85,7 @@ impl Heartbeat {
             nonce: 0,
             scheduled: 0,
             pending: VecDeque::new(),
+            connection_probe: None,
             progress: now,
             rtt: None,
             received: None,
@@ -140,20 +147,37 @@ impl Link {
         self.heartbeat.rtt.map(|_| self.heartbeat.progress)
     }
 
-    /// After several unanswered pulses, cover the last half-interval of a
-    /// previously healthy direct path. No deadline extension, no extra idle
-    /// traffic, and no second attempt once the pending tail reaches this slot.
-    fn next_pulse(&self) -> Instant {
+    /// Return the deadline and N0 route tag. Both recheck slots are anchored
+    /// to the last matching Pong, never to a retry or a peer's incoming Pulse.
+    fn next_pulse(&self, candidates: &HashMap<ConnectionId, Candidate>) -> (Instant, u64) {
         let h = &self.heartbeat;
+        let path = self.hop.route_tag;
         if h.pending.len() >= 2 && h.rtt.is_some() && self.state == LinkState::Ready && self.path() == LinkPath::Direct
         {
-            let check = h.progress + HEARTBEAT_TIMEOUT - HEARTBEAT_INTERVAL / 2;
-            let spacing = HEARTBEAT_INTERVAL / 4;
-            if check + spacing <= h.next && h.pending.back().is_some_and(|&(_, sent)| sent + spacing <= check) {
-                return check;
+            let expiry = h.progress + HEARTBEAT_TIMEOUT;
+            let sent = h.pending.back().expect("pending pulses").1;
+            for lead in [Duration::from_millis(250), FINAL_RECHECK_LEAD] {
+                let check = expiry - lead;
+                if check >= h.next {
+                    break;
+                }
+                // A regular pulse nearby covers the same stream, but can't
+                // replace the independent check if that stream is blocked.
+                if lead == FINAL_RECHECK_LEAD
+                    && h.connection_probe.is_none()
+                    && candidates
+                        .get(&self.hop.connection_id)
+                        .is_some_and(|c| c.direct_recheck)
+                {
+                    return (check, 0);
+                }
+                let spacing = lead / 2;
+                if sent + spacing <= check && check + spacing <= h.next {
+                    return (check, path);
+                }
             }
         }
-        h.next
+        (h.next, path)
     }
 }
 #[derive(Debug)]
@@ -415,7 +439,7 @@ impl Core {
             }
         }
     }
-    pub fn authenticated(&mut self, boot: Boot, connection: ConnectionId, now: Instant) {
+    pub fn authenticated(&mut self, boot: Boot, connection: ConnectionId, direct_recheck: bool, now: Instant) {
         if boot.device_id == self.boot.device_id || self.candidates.contains_key(&connection) {
             return;
         }
@@ -438,6 +462,7 @@ impl Core {
             connection,
             Candidate {
                 boot,
+                direct_recheck,
                 arrival,
                 started: now,
                 choice: Choice::Candidate,
@@ -1026,6 +1051,27 @@ impl Core {
             })
             .map(|l| l.id)
     }
+    /// Tag zero is the connection's ordered N0, never a logical or transit
+    /// route. Only the admitted direct neighbour may use it for a recheck.
+    fn heartbeat_link(&self, connection: ConnectionId, tag: u64) -> Option<LinkId> {
+        if tag != 0 {
+            return self.route(connection, tag);
+        }
+        let candidate = self.candidates.get(&connection)?;
+        if !candidate.direct_recheck || !matches!(candidate.choice, Choice::Selected(_)) {
+            return None;
+        }
+        self.links
+            .values()
+            .find(|link| {
+                link.installed
+                    && link.state == LinkState::Ready
+                    && link.path() == LinkPath::Direct
+                    && link.hop.connection_id == connection
+                    && link.peer == candidate.boot
+            })
+            .map(|link| link.id)
+    }
     fn migration_control_trace(
         &self,
         wire: Migration,
@@ -1158,11 +1204,18 @@ impl Core {
             }
             LinkMsg::Pulse(pulse) | LinkMsg::Pong(pulse) => {
                 let pong = matches!(message, LinkMsg::Pong(_));
-                let Some(id) = self.route(connection, tag) else {
+                let Some(id) = self.heartbeat_link(connection, tag) else {
                     return;
                 };
                 let link = self.links.get_mut(&id).expect("link");
-                if pulse.path_id != link.wire.path_id || pulse.route_revision != link.wire.route_revision {
+                // A read turn can straddle expiry even if tick ran first.
+                if pulse.path_id != link.wire.path_id
+                    || pulse.route_revision != link.wire.route_revision
+                    || now >= link.heartbeat.progress + HEARTBEAT_TIMEOUT
+                {
+                    return;
+                }
+                if pong && (tag == 0) != (link.heartbeat.connection_probe == Some(pulse.nonce)) {
                     return;
                 }
                 link.heartbeat.received = Some(now);
@@ -1175,9 +1228,21 @@ impl Core {
                     {
                         let (_, sent) = link.heartbeat.pending[index];
                         link.heartbeat.pending.drain(..=index);
+                        if link.heartbeat.connection_probe.is_some_and(|probe| pulse.nonce > probe) {
+                            link.heartbeat.connection_probe = None;
+                        }
+                        let rtt = now.saturating_duration_since(sent);
+                        let gap = now.saturating_duration_since(link.heartbeat.progress);
+                        if gap >= HEARTBEAT_TIMEOUT - HEARTBEAT_INTERVAL {
+                            tracing::info!(target: "oink_link_diagnostics", kind = "heartbeat_resume", link_id = id.0,
+                                elapsed_ms = gap.as_millis() as u64, rtt_ms = rtt.as_millis() as u64, independent = tag == 0,
+                                "Matching Pong after a heartbeat gap");
+                        }
                         link.heartbeat.progress = now;
-                        link.heartbeat.rtt = Some(now.saturating_duration_since(sent));
+                        link.heartbeat.rtt = Some(rtt);
                     }
+                } else if tag == 0 {
+                    self.send(connection, 0, LinkMsg::Pong(pulse));
                 } else {
                     self.path_send(id, LinkMsg::Pong(pulse));
                 }
@@ -1587,7 +1652,7 @@ impl Core {
             }
             if l.installed {
                 include(l.heartbeat.progress + HEARTBEAT_TIMEOUT);
-                include(l.next_pulse());
+                include(l.next_pulse(&self.candidates).0);
             }
             if l.installed
                 && l.wire.reservation.is_some()
@@ -1649,18 +1714,30 @@ impl Core {
                 lost.push((id, reason));
                 continue;
             }
-            if link.installed && now >= link.next_pulse() {
+            if !link.installed {
+                continue;
+            }
+            let (at, mut tag) = link.next_pulse(&self.candidates);
+            if now >= at {
                 let h = &mut link.heartbeat;
+                h.nonce += 1;
                 let heartbeat = if now >= h.next {
+                    // Always preserve the periodic path send, including its
+                    // input/audio cadence. A coincident recheck stays due.
+                    tag = link.hop.route_tag;
                     h.next = now + HEARTBEAT_INTERVAL;
                     h.scheduled += 1;
                     Some((id, h.scheduled))
                 } else {
+                    let remaining = h.progress + HEARTBEAT_TIMEOUT - now;
+                    if tag == 0 {
+                        h.connection_probe = Some(h.nonce);
+                    }
                     tracing::info!(target: "oink_link_diagnostics", kind = "heartbeat_recheck", link_id = id.0,
+                        remaining_ms = remaining.as_millis() as u64, independent = tag == 0,
                         "Checking a stalled direct path before expiry");
                     None
                 };
-                h.nonce += 1;
                 h.pending.push_back((h.nonce, now));
                 let pulse = Pulse {
                     path_id: link.wire.path_id,
@@ -1669,7 +1746,7 @@ impl Core {
                 };
                 self.effects.push_back(Effect::Control {
                     connection: link.hop.connection_id,
-                    tag: link.hop.route_tag,
+                    tag,
                     message: Box::new(LinkMsg::Pulse(pulse)),
                     heartbeat,
                 });

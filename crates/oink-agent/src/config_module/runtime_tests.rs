@@ -1612,7 +1612,7 @@ async fn wake_preserves_healthy_links_and_reconnects_across_queued_sleep_teardow
             owner.wake();
             assert!(owner.sessions[&original].ready);
             assert_eq!(owner.network_deadline(), owner.network_checked + NETWORK_INTERVAL);
-            assert!(!owner.dials[&peer].active);
+            assert!(owner.dials[&peer].active_since.is_none());
             assert_eq!(owner.dials[&peer].after, None);
 
             // No Lost can be processed by the config actor between these calls.
@@ -1719,11 +1719,10 @@ async fn local_network_grant_advances_only_paired_unreachable_dials() {
             assert!(owner.dials[&stranger].after.unwrap() > retry);
 
             let dial = owner.dials.get_mut(&peer).unwrap();
-            dial.active = true;
-            dial.after = None;
+            dial.reserved(DialMode::DirectOnly, now);
             owner.resume_unreachable(retry);
             let dial = owner.dials.get_mut(&peer).unwrap();
-            assert!(dial.active);
+            assert!(dial.active_since.is_some());
             dial.failed(DialFailure::Unreachable, retry);
             assert_eq!(dial.after, Some(retry));
             dial.failed(DialFailure::Unreachable, retry);
@@ -1770,7 +1769,7 @@ fn wake_during_an_active_dial_retries_a_stale_timeout_once_but_not_a_rejection()
         DialFailure::IdentityChanged,
     ] {
         let mut dial = Dial {
-            active: true,
+            active_since: Some(now),
             started: true,
             failures: 5,
             ..Default::default()
@@ -1781,8 +1780,7 @@ fn wake_during_an_active_dial_retries_a_stale_timeout_once_but_not_a_rejection()
         assert_eq!(dial.due(local, peer, now), reason == DialFailure::Unreachable);
         if reason == DialFailure::Unreachable {
             assert_eq!(dial.origin(), DialOrigin::Initial);
-            dial.active = true;
-            dial.after = None;
+            dial.reserved(DialMode::DirectOnly, now);
             dial.failed(reason, now);
             assert!(!dial.due(local, peer, now), "normal backoff resumes");
         }
@@ -2202,7 +2200,7 @@ async fn two_member_timeout_enters_backoff_without_an_empty_relay_round() {
             source
                 .call(move |owner| {
                     let dial = &owner.dials[&peer];
-                    Ok(!dial.active && dial.unreachable && dial.after.is_some())
+                    Ok(dial.active_since.is_none() && dial.unreachable && dial.after.is_some())
                 })
                 .unwrap()
         }),
@@ -2260,10 +2258,91 @@ fn member_retry_clock_picks_up_reachability_within_five_seconds_after_many_timeo
         assert!(next - reachable <= Duration::from_secs(5));
         // Match tick's successful reservation. An active dial with a deadline
         // means a new recovery signal arrived during this attempt.
-        dial.active = true;
-        dial.after = None;
+        dial.reserved(DialMode::DirectOnly, next);
         assert!(!dial.due(local, peer, next));
         now = next + oink_network::link::DIAL_BUDGET;
+    }
+}
+
+#[test]
+fn recently_lost_direct_link_retries_full_timeouts_inside_a_fixed_recovery_window() {
+    let start = Instant::now();
+    let local = DeviceId([2; 32]);
+    let peer = DeviceId([1; 32]);
+    for reason in [LinkLost::HeartbeatTimeout, LinkLost::ConnectionLost] {
+        let mut dial = Dial {
+            ready_link: Some(LinkId(1)),
+            ..Default::default()
+        };
+        dial.lost(LinkId(1), reason, start);
+        // Seven full timeouts used to place the eighth attempt at 43.5 s,
+        // beyond desktop retention. Another timeout must not renew the window.
+        for ms in [0, 3500, 7500, 11500, 15500, 19500, 23500, 27500, 35500, 43500] {
+            let now = start + Duration::from_millis(ms);
+            assert!(!dial.due(local, peer, now - Duration::from_nanos(1)));
+            assert!(dial.due(local, peer, now));
+            dial.reserved(DialMode::DirectOnly, now);
+            assert!(!dial.due(local, peer, now + DIAL_BUDGET));
+            dial.failed(DialFailure::Unreachable, now + DIAL_BUDGET);
+            assert_eq!(dial.origin(), DialOrigin::BackgroundRetry);
+        }
+    }
+}
+
+#[test]
+fn direct_recovery_does_not_accelerate_other_routes_rejections_or_quick_failures() {
+    let now = Instant::now();
+    let mut dial = Dial {
+        ready_link: Some(LinkId(1)),
+        ..Default::default()
+    };
+    dial.lost(LinkId(1), LinkLost::HeartbeatTimeout, now);
+    for delay in [500, 1000, 2000, 4000, 5000] {
+        let at = dial.after.unwrap();
+        dial.reserved(DialMode::DirectOnly, at);
+        dial.failed(DialFailure::Unreachable, at);
+        assert_eq!(dial.after, Some(at + Duration::from_millis(delay)));
+    }
+    let lost = |reason, last_relayed| {
+        let mut dial = Dial {
+            ready_link: Some(LinkId(2)),
+            last_relayed,
+            ..Default::default()
+        };
+        dial.lost(LinkId(2), reason, now);
+        dial.failures = 4;
+        dial
+    };
+    let direct = || lost(LinkLost::ConnectionLost, false);
+    let mut manual = direct();
+    manual.requested = true;
+    let removed = lost(LinkLost::Local(Disconnect::MemberRemoved), false);
+    let relay = lost(LinkLost::ConnectionLost, true);
+    for (mut dial, mode) in [
+        (relay, DialMode::DirectOnly),
+        (direct(), DialMode::All),
+        (direct(), DialMode::PreferDirect),
+        (manual, DialMode::DirectOnly),
+        (removed, DialMode::DirectOnly),
+    ] {
+        dial.reserved(mode, now);
+        dial.failed(DialFailure::Unreachable, now + DIAL_BUDGET);
+        assert_eq!(dial.after, Some(now + DIAL_BUDGET + Duration::from_secs(5)));
+    }
+    for (failure, wait) in [
+        (DialFailure::Refused, 5),
+        (DialFailure::Stopped, 5),
+        (DialFailure::IdentityChanged, 300),
+    ] {
+        let mut dial = direct();
+        dial.reserved(DialMode::DirectOnly, now);
+        let failed = now + DIAL_BUDGET;
+        dial.failed(failure, failed);
+        assert_eq!(dial.after, Some(failed + Duration::from_secs(wait)));
+        let retry = dial.after.unwrap();
+        dial.reserved(DialMode::DirectOnly, retry);
+        dial.failed(DialFailure::Unreachable, retry + DIAL_BUDGET);
+        assert_eq!(dial.after, Some(retry + DIAL_BUDGET + Duration::from_secs(5)));
     }
 }
 
@@ -2318,7 +2397,7 @@ async fn pre_ready_losses_preserve_admission_backoff() {
                 // Connected can succeed at TLS/path installation while the peer
                 // rejects C0 (e.g. its config owner is sleeping). close() may
                 // already have removed the session before Lost is delivered.
-                owner.dials.entry(peer).or_default().active = true;
+                owner.dials.entry(peer).or_default().active_since = Some(Instant::now());
                 let before = Instant::now();
                 owner.network(ConfigEvent::Lost {
                     link: LinkId(100 + attempt as u64),
@@ -2523,9 +2602,11 @@ async fn own_retry_recovery(peer_owner_delay: Duration) {
         until(|| nodes.iter().all(|node| node.links.links().links.is_empty()
             && node
                 .group
-                .call(|owner| Ok(
-                    owner.sessions.is_empty() && owner.dials.values().all(|dial| dial.after.is_some() && !dial.active)
-                ))
+                .call(|owner| Ok(owner.sessions.is_empty()
+                    && owner
+                        .dials
+                        .values()
+                        .all(|dial| dial.after.is_some() && dial.active_since.is_none())))
                 .unwrap()))
         .await
     );
@@ -2537,7 +2618,7 @@ async fn own_retry_recovery(peer_owner_delay: Duration) {
             // The returned peer can accept incoming connections, but cannot
             // originate one. Recovery must come from the source's own retry.
             owner.sleeping = false;
-            owner.dials.entry(source).or_default().active = true;
+            owner.dials.entry(source).or_default().active_since = Some(Instant::now());
             owner.network_checked = Instant::now() + Duration::from_secs(60);
             Ok(())
         })
@@ -2833,7 +2914,7 @@ async fn full_trust_unknown_announcement_does_not_dial_and_refused_peer_retries_
             // Model delivery of the addition by a locally trusted member. Prevent
             // A's outbound dial so this assertion specifically exercises C's retry.
             owner.commit(joined)?;
-            owner.dials.entry(c).or_default().active = true;
+            owner.dials.entry(c).or_default().active_since = Some(Instant::now());
             Ok(())
         })
         .unwrap();
@@ -3144,7 +3225,7 @@ fn only_timed_retries_after_a_failure_are_background_dials() {
     dial.failed(DialFailure::Unreachable, now);
     assert_eq!(dial.origin(), DialOrigin::BackgroundRetry);
     // A path that fails admission before Ready is a failure too.
-    dial.lost(LinkId(1), now);
+    dial.lost(LinkId(1), LinkLost::ConnectionLost, now);
     assert_eq!(dial.failures, 2);
     assert_eq!(dial.origin(), DialOrigin::BackgroundRetry);
     // The user entered an address for the member.
@@ -3157,7 +3238,7 @@ fn only_timed_retries_after_a_failure_are_background_dials() {
     // A ready link was lost: the immediate reconnect is not a background retry.
     dial.failed(DialFailure::Unreachable, now);
     dial.ready_link = Some(LinkId(2));
-    dial.lost(LinkId(2), now);
+    dial.lost(LinkId(2), LinkLost::ConnectionLost, now);
     assert_eq!(dial.origin(), DialOrigin::Initial);
 }
 

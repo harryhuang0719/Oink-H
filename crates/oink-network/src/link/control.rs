@@ -15,8 +15,8 @@ pub struct PathInstall {
     pub next_hop_binding: NextHopBinding,
 }
 
-/// End-to-end heartbeat, every 250 ms; the link is lost when no matching `Pong` arrived
-/// for 1500 ms. On a relayed link the relay only carries it.
+/// End-to-end heartbeat. Only a matching `Pong` before `HEARTBEAT_TIMEOUT`
+/// advances liveness. A relay only carries the messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pulse {
     pub path_id: PathId,

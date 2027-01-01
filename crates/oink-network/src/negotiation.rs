@@ -28,7 +28,12 @@ impl Default for OfferProfile {
             capabilities: v1::registry::BASELINE
                 .iter()
                 .copied()
-                .chain(["oink.pairing/1", "oink.relay/1", v1::registry::REGISTER_FORK_REPAIR])
+                .chain([
+                    "oink.pairing/1",
+                    "oink.relay/1",
+                    v1::registry::REGISTER_FORK_REPAIR,
+                    v1::registry::DIRECT_RECHECK,
+                ])
                 .map(str::to_owned)
                 .collect(),
             required_capabilities: Vec::new(),
@@ -264,7 +269,30 @@ mod tests {
         assert!(a.complete() && b.complete());
         assert_eq!(a.selected().unwrap().negotiated, b.selected().unwrap().negotiated);
         assert!(a.selected().unwrap().agreement.contains("oink.pairing/1"));
+        assert!(a.selected().unwrap().agreement.contains(v1::registry::DIRECT_RECHECK));
         assert!(!a.selected().unwrap().agreement.contains("oink.calibration/1"));
+    }
+    #[test]
+    fn direct_recheck_is_disabled_on_both_ends_with_a_legacy_peer() {
+        let now = Instant::now();
+        let id = ConnectionId {
+            initiator_boot: boot(1),
+            random: [3; 16],
+        };
+        let mut old = OfferProfile::default();
+        old.capabilities.retain(|cap| cap != v1::registry::DIRECT_RECHECK);
+        let (mut a, offer) =
+            Bootstrap::new(boot(1), boot(2).device_id, Some(id), OfferProfile::default(), now).unwrap();
+        let (mut b, _) = Bootstrap::new(boot(2), boot(1).device_id, None, old, now).unwrap();
+        let replies = b.receive(&offer.unwrap(), now).unwrap();
+        let agree = a.receive(&replies[0], now).unwrap();
+        a.receive(&replies[1], now).unwrap();
+        b.receive(&agree[0], now).unwrap();
+        for end in [a, b] {
+            let agreement = &end.selected().unwrap().agreement;
+            assert!(agreement.contains("oink.core/1"));
+            assert!(!agreement.contains(v1::registry::DIRECT_RECHECK));
+        }
     }
     #[test]
     fn wrong_identity_duplicate_offer_and_expired_bootstrap_are_rejected() {

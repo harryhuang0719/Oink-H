@@ -10,7 +10,10 @@ use oink_network::{
     admission,
     discovery::{Advert, Discovery, DiscoveryConfig, Sighting},
     group_state::State,
-    link::{ConfigEvent, DialFailure, DialMode, DialOrigin, Direction, Disconnect, LinkId, LinkPath, PostError},
+    link::{
+        ConfigEvent, DIAL_BUDGET, DialFailure, DialMode, DialOrigin, Direction, Disconnect, LinkId, LinkLost, LinkPath,
+        PostError,
+    },
     pair_journal::Journal,
     pair_merge::Transactions,
     pairing::{self, Sessions},
@@ -46,6 +49,9 @@ mod state_owner;
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 const NETWORK_INTERVAL: Duration = Duration::from_secs(2);
+// Keep the first few retries inside the desktop's brief-loss window. This
+// schedules dials only; it never preserves a session or extends its lifetime.
+const DIRECT_RECOVERY_WINDOW: Duration = Duration::from_secs(30);
 // Wi-Fi can rejoin after the power callback, even with the same IP.
 // Only missing members need the extra observations and announcements.
 const WAKE_CHECKS: [Duration; 3] = [
@@ -163,7 +169,8 @@ struct Dial {
     released_query: bool,
     after: Option<Instant>,
     failures: usize,
-    active: bool,
+    active_since: Option<Instant>,
+    recovery_until: Option<Instant>,
     // A permission change can shorten network backoff, never identity or admission backoff.
     #[cfg(any(target_os = "macos", test))]
     unreachable: bool,
@@ -175,9 +182,12 @@ struct Dial {
     ready_link: Option<LinkId>,
 }
 impl Dial {
-    fn lost(&mut self, link: LinkId, now: Instant) {
+    fn lost(&mut self, link: LinkId, reason: LinkLost, now: Instant) {
         if self.ready_link.take() == Some(link) {
             self.reset(now);
+            if !self.last_relayed && matches!(reason, LinkLost::HeartbeatTimeout | LinkLost::ConnectionLost) {
+                self.recovery_until = Some(now + DIRECT_RECOVERY_WINDOW);
+            }
         } else {
             // TLS/path installation is not successful admission. In particular,
             // a sleeping peer can accept TLS and reject C0 repeatedly; resetting
@@ -186,14 +196,22 @@ impl Dial {
             self.failed(DialFailure::Refused, now);
         }
     }
+    fn reserved(&mut self, mode: DialMode, now: Instant) {
+        if mode != DialMode::DirectOnly || self.requested {
+            self.recovery_until = None;
+        }
+        self.active_since = Some(now);
+        self.after = None;
+        self.requested = false;
+    }
     fn failed(&mut self, reason: DialFailure, now: Instant) {
+        let started = self.active_since.take();
         // A wake or a new interface can race the previous round's result.
         // Consume its pending retry once, never for identity/admission failures.
-        if self.active && self.after.is_some() && reason == DialFailure::Unreachable {
+        if started.is_some() && self.after.is_some() && reason == DialFailure::Unreachable {
             self.reset(now);
             return;
         }
-        self.active = false;
         self.started = true;
         #[cfg(any(target_os = "macos", test))]
         {
@@ -210,10 +228,24 @@ impl Dial {
         } else {
             &RECONNECT_BACKOFF[..]
         };
-        self.after = Some(now + backoff[(self.failures - 1).min(backoff.len() - 1)]);
+        let mut delay = backoff[(self.failures - 1).min(backoff.len() - 1)];
+        // Don't stack a long idle backoff on top of a full direct timeout.
+        // Quick failures (including an empty address list) retain normal pacing.
+        if reason != DialFailure::Unreachable || self.recovery_until.is_some_and(|until| now >= until) {
+            self.recovery_until = None;
+        } else if self.recovery_until.is_some()
+            && started.is_some_and(|at| now.saturating_duration_since(at) >= DIAL_BUDGET)
+            && delay > REDIAL_INTERVAL
+        {
+            delay = REDIAL_INTERVAL;
+            tracing::info!(target: "oink_link_diagnostics", kind = "recovery_backoff",
+                failures = self.failures, retry_after_ms = delay.as_millis() as u64,
+                "Retrying a recently lost direct connection after a full timeout");
+        }
+        self.after = Some(now + delay);
     }
     fn refresh(&mut self, now: Instant) {
-        if self.active {
+        if self.active_since.is_some() {
             // N0 still owns this attempt. Don't reserve a duplicate or lose
             // the recovery signal if the previous attempt is already failing.
             self.after = Some(now);
@@ -228,7 +260,8 @@ impl Dial {
             self.unreachable = false;
         }
         self.after = Some(now);
-        self.active = false;
+        self.active_since = None;
+        self.recovery_until = None;
         // The larger-ID delay only applies to the initial round, never to an
         // explicit recovery signal such as Lost, interface change or wake.
         self.started = true;
@@ -243,7 +276,7 @@ impl Dial {
         }
     }
     fn due(&mut self, local: DeviceId, peer: DeviceId, now: Instant) -> bool {
-        if self.active {
+        if self.active_since.is_some() {
             return false;
         }
         if !self.started {
@@ -860,7 +893,7 @@ impl Owner {
         if !self.sleeping {
             deadline = deadline.min(self.network_deadline());
             for (peer, dial) in &self.dials {
-                if !dial.active
+                if dial.active_since.is_none()
                     && self.state.roster().contains(*peer)
                     && !self
                         .sessions
@@ -907,7 +940,8 @@ impl Owner {
                 let id = event.link;
                 let peer = event.peer_boot;
                 let dial = self.dials.entry(peer.device_id).or_default();
-                dial.active = false;
+                dial.active_since = None;
+                dial.recovery_until = None;
                 dial.after = None;
                 if self.sleeping {
                     self.links.disconnect(id, Disconnect::Sleeping);
@@ -1030,16 +1064,16 @@ impl Owner {
                 let dial = self.dials.entry(peer).or_default();
                 dial.last_relayed = matches!(path, LinkPath::Relayed { .. });
                 let now = Instant::now();
-                if reason == oink_network::link::LinkLost::Local(Disconnect::Sleeping) {
+                if reason == LinkLost::Local(Disconnect::Sleeping) {
                     // Wake may already have reserved the next round by the
                     // time the sleep disconnect reaches the config queue.
                     dial.ready_link = None;
-                    if !dial.active {
+                    if dial.active_since.is_none() {
                         dial.reset(now);
                     }
                     return;
                 }
-                dial.lost(link, now);
+                dial.lost(link, reason, now);
                 // Keep an ordinary diagnostic at exponential count intervals;
                 // verbose link records have their own bounded recorder. This
                 // remains bounded even when an old peer redials us while asleep.
@@ -2036,7 +2070,7 @@ impl Owner {
             return;
         }
         for (peer, dial) in &mut self.dials {
-            if (dial.active || dial.unreachable)
+            if (dial.active_since.is_some() || dial.unreachable)
                 && self.state.roster().contains(*peer)
                 && !self
                     .sessions
@@ -2081,10 +2115,7 @@ impl Owner {
             tracing::debug!(?error, "pointer shortcut allocation deferred");
         }
         let now = Instant::now();
-        if self
-            .resumed
-            .is_some_and(|wake| now >= wake + oink_network::link::DIAL_BUDGET)
-        {
+        if self.resumed.is_some_and(|wake| now >= wake + DIAL_BUDGET) {
             self.resumed = None;
         }
         if !self.sleeping && now >= self.network_deadline() {
@@ -2213,11 +2244,7 @@ impl Owner {
                     DialMode::PreferDirect
                 };
                 match self.links.dial(peer, addresses, mode, dial.origin()) {
-                    Ok(()) => {
-                        dial.active = true;
-                        dial.after = None;
-                        dial.requested = false;
-                    }
+                    Ok(()) => dial.reserved(mode, now),
                     Err(_) => dial.after = Some(now + REDIAL_INTERVAL),
                 }
             }
@@ -2296,7 +2323,7 @@ impl Owner {
             // The old round's failure may already be queued when N0 gets
             // the hint. Metadata changes and reorderings aren't new routes.
             let dial = self.dials.entry(peer).or_default();
-            if new_address && (dial.active || dial.failures > 0) {
+            if new_address && (dial.active_since.is_some() || dial.failures > 0) {
                 dial.refresh(Instant::now());
             }
         }
@@ -2309,10 +2336,7 @@ impl Owner {
     }
     pub(super) fn wake(&mut self) {
         let now = Instant::now();
-        if self
-            .resumed
-            .is_some_and(|wake| now < wake + oink_network::link::DIAL_BUDGET)
-        {
+        if self.resumed.is_some_and(|wake| now < wake + DIAL_BUDGET) {
             return;
         }
         // A whole sleep/wake cycle may have elapsed between sensor samples.

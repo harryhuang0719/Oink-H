@@ -33,7 +33,7 @@ impl Rig {
         self.connections.insert(id, (a, b));
         for (local, remote) in [(a, b), (b, a)] {
             let boot = self.nodes[remote].boot;
-            self.nodes[local].authenticated(boot, id, self.now);
+            self.nodes[local].authenticated(boot, id, false, self.now);
         }
         id
     }
@@ -190,64 +190,265 @@ fn only_matching_pong_advances_heartbeat() {
     )));
 }
 
-#[test]
-fn stalled_direct_heartbeat_rechecks_once_without_extending_authority_or_replaying_input() {
-    for replies in [false, true] {
-        let mut r = Rig::new(2);
-        let c = r.connect(0, 1);
-        r.pump();
-        r.ready(0, 1);
-        let link = r.link(0, 1);
-        let start = r.now;
-        r.nodes[0].tick(start);
-        r.pump();
-        let mut lost = Vec::new();
-        for n in 1..=3 {
-            r.now = start + HEARTBEAT_INTERVAL * n;
-            assert_eq!(r.nodes[0].next_deadline(), Some(r.now));
-            r.nodes[0].tick(r.now);
-            r.pump_holding(&mut lost, |_, e| {
-                matches!(e,
-                Effect::Control { message, .. } if matches!(message.as_ref(), LinkMsg::Pong(_)))
-            });
-        }
-        assert_eq!(lost.len(), 3);
-        let check = r.nodes[0].next_deadline().unwrap();
-        let expiry = start + HEARTBEAT_TIMEOUT;
-        assert!(r.now < check && check < expiry);
-        r.nodes[0].tick(check);
-        r.nodes[0].tick(check);
-        assert_eq!(r.nodes[0].effects.len(), 1);
-        let Effect::Control {
-            message,
-            tag,
-            heartbeat: None,
-            ..
-        } = r.nodes[0].effects.pop_front().unwrap()
-        else {
-            panic!("recheck must not request a periodic input/audio snapshot")
-        };
-        let LinkMsg::Pulse(pulse) = *message else {
-            panic!("expected a new challenge")
-        };
-        assert_eq!(r.nodes[0].next_deadline(), Some(expiry));
-        let received = check + Duration::from_millis(12);
-        // Seeing a valid incoming request is not proof that our own path works.
-        r.nodes[0].receive(c, tag, LinkMsg::Pulse(pulse), received);
-        if replies {
-            r.nodes[0].receive(c, tag, LinkMsg::Pong(pulse), received);
-        }
-        r.nodes[0].tick(expiry);
-        if replies {
-            assert_eq!(r.nodes[0].links[&link].rtt(), Some(received - check));
-            assert!(r.nodes[0].effects.iter().any(|e| matches!(e,
-                Effect::Control { heartbeat: Some((id, 5)), .. } if *id == link)));
-            assert_eq!(r.nodes[0].next_deadline(), Some(expiry + HEARTBEAT_INTERVAL));
-        } else {
-            assert!(r.nodes[0].effects.iter().any(|e| matches!(e,
-                Effect::Lost { link: id, reason: LinkLost::HeartbeatTimeout, .. } if *id == link)));
-        }
+fn stalled_direct(initial_rtt: Duration) -> (Rig, ConnectionId, LinkId) {
+    let mut r = Rig::new(2);
+    let c = r.connect(0, 1);
+    r.pump();
+    r.ready(0, 1);
+    let link = r.link(0, 1);
+    let start = r.now;
+    r.nodes[0].tick(start);
+    r.now += initial_rtt;
+    r.pump();
+    let mut lost = Vec::new();
+    for n in 1..=3 {
+        r.now = start + HEARTBEAT_INTERVAL * n;
+        assert_eq!(r.nodes[0].next_deadline(), Some(r.now));
+        r.nodes[0].tick(r.now);
+        r.pump_holding(&mut lost, |_, e| {
+            matches!(e,
+            Effect::Control { message, .. } if matches!(message.as_ref(), LinkMsg::Pong(_)))
+        });
     }
+    assert_eq!(lost.len(), 3);
+    (r, c, link)
+}
+
+fn take_recheck(node: &mut Core, check: Instant) -> (u64, Pulse) {
+    assert_eq!(node.next_deadline(), Some(check));
+    node.tick(check);
+    node.tick(check);
+    assert_eq!(node.effects.len(), 1);
+    let Effect::Control {
+        message,
+        tag,
+        heartbeat: None,
+        ..
+    } = node.effects.pop_front().unwrap()
+    else {
+        panic!("recheck must not request a periodic input/audio snapshot")
+    };
+    let LinkMsg::Pulse(pulse) = *message else {
+        panic!("expected a new challenge")
+    };
+    (tag, pulse)
+}
+
+#[test]
+fn stalled_direct_heartbeat_recovers_in_either_slot_without_replaying_input() {
+    for answer_first in [true, false] {
+        let (mut r, c, link) = stalled_direct(Duration::ZERO);
+        let node = &mut r.nodes[0];
+        let expiry = node.links[&link].heartbeat.progress + HEARTBEAT_TIMEOUT;
+        let first = expiry - Duration::from_millis(250);
+        let last = expiry - Duration::from_millis(100);
+        let (tag, mut pulse) = take_recheck(node, first);
+        let mut sent = first;
+        if !answer_first {
+            let (fallback, second) = take_recheck(node, last);
+            assert_ne!(fallback, 0);
+            assert_eq!(fallback, tag, "legacy peer needs the original path");
+            assert_ne!(second.nonce, pulse.nonce);
+            assert_eq!(node.next_deadline(), Some(expiry));
+            pulse = second;
+            sent = last;
+        }
+        let received = sent + Duration::from_millis(12);
+        node.receive(c, tag, LinkMsg::Pong(pulse), received);
+        assert_eq!(node.next_deadline(), Some(expiry));
+        node.tick(expiry);
+        assert_eq!(node.links[&link].rtt(), Some(received - sent));
+        assert!(node.effects.iter().any(|e| matches!(e,
+            Effect::Control { heartbeat: Some((id, 5)), .. } if *id == link)));
+        assert_eq!(node.next_deadline(), Some(expiry + HEARTBEAT_INTERVAL));
+    }
+}
+
+#[test]
+fn negotiated_final_recheck_can_pass_a_blocked_path_but_cannot_mask_a_dead_one() {
+    let (mut r, c, link) = stalled_direct(Duration::ZERO);
+    let expiry = r.nodes[0].links[&link].heartbeat.progress + HEARTBEAT_TIMEOUT;
+    let (path, first) = take_recheck(&mut r.nodes[0], expiry - Duration::from_millis(250));
+    assert_ne!(path, 0);
+    r.nodes[1].receive(c, 0, LinkMsg::Pulse(first), expiry - Duration::from_millis(220));
+    assert!(r.nodes[1].effects.is_empty(), "tag zero requires mutual support");
+    for node in &mut r.nodes {
+        node.candidates.get_mut(&c).unwrap().direct_recheck = true;
+    }
+    let last = expiry - FINAL_RECHECK_LEAD;
+    let (lane, pulse) = take_recheck(&mut r.nodes[0], last);
+    assert_eq!(lane, 0);
+    let before = r.nodes[0].links[&link].rtt_measured_at();
+    r.nodes[0].receive(c, lane, LinkMsg::Pong(first), last);
+    r.nodes[0].receive(c, path, LinkMsg::Pong(pulse), last);
+    assert_eq!(r.nodes[0].links[&link].rtt_measured_at(), before);
+    // Only the connection N0 is delivering; the previous path Pongs stay held.
+    r.nodes[1].receive(c, lane, LinkMsg::Pulse(pulse), last);
+    r.now = last + Duration::from_millis(12);
+    r.pump();
+    let node = &mut r.nodes[0];
+    assert_eq!(node.links[&link].rtt_measured_at(), Some(r.now));
+    node.receive(c, path, LinkMsg::Pong(first), expiry);
+    let deadline = r.now + HEARTBEAT_TIMEOUT;
+    while let Some(at) = node.next_deadline().filter(|at| *at < deadline) {
+        node.tick(at);
+        let Effect::Control { tag, .. } = node.effects.pop_front().unwrap() else {
+            panic!("expected heartbeat")
+        };
+        assert_eq!(
+            tag, path,
+            "a fresh path reply is required before the next independent check"
+        );
+    }
+    node.tick(deadline);
+    assert!(!node.links.contains_key(&link));
+}
+
+#[test]
+fn nearby_periodic_send_does_not_replace_an_independent_check() {
+    // A slow last round trip can put the ordinary heartbeat just before,
+    // exactly at, or just after the final recheck. Neither may eat the other.
+    for ms in [70, 100, 120] {
+        let (mut r, c, id) = stalled_direct(Duration::from_millis(ms));
+        let node = &mut r.nodes[0];
+        node.candidates.get_mut(&c).unwrap().direct_recheck = true;
+        let expiry = node.links[&id].heartbeat.progress + HEARTBEAT_TIMEOUT;
+        let final_check = expiry - FINAL_RECHECK_LEAD;
+        let regular = node.links[&id].heartbeat.next;
+        let (path, _) = take_recheck(node, expiry - Duration::from_millis(250));
+        let scheduled = |node: &mut Core| {
+            assert_eq!(node.next_deadline(), Some(regular));
+            node.tick(regular);
+            assert!(matches!(node.effects.pop_front(),
+                Some(Effect::Control { tag, heartbeat: Some((link, 5)), .. }) if tag == path && link == id));
+        };
+        if regular <= final_check {
+            scheduled(node);
+        }
+        let (tag, _) = take_recheck(node, final_check);
+        assert_eq!(tag, 0);
+        if regular > final_check {
+            scheduled(node);
+        }
+        assert_eq!(node.next_deadline(), Some(expiry));
+    }
+}
+
+#[test]
+fn fresh_primary_round_trip_rearms_the_next_independent_check() {
+    let (mut r, c, id) = stalled_direct(Duration::ZERO);
+    let node = &mut r.nodes[0];
+    node.candidates.get_mut(&c).unwrap().direct_recheck = true;
+    let expiry = node.links[&id].heartbeat.progress + HEARTBEAT_TIMEOUT;
+    let (path, _) = take_recheck(node, expiry - Duration::from_millis(250));
+    let (tag, probe) = take_recheck(node, expiry - FINAL_RECHECK_LEAD);
+    node.receive(c, tag, LinkMsg::Pong(probe), expiry - Duration::from_millis(10));
+    node.tick(expiry);
+    let Effect::Control { message, .. } = node.effects.pop_front().unwrap() else {
+        panic!("expected pulse")
+    };
+    let LinkMsg::Pulse(primary) = *message else {
+        panic!("expected pulse")
+    };
+    let fresh = expiry + Duration::from_millis(10);
+    node.receive(c, path, LinkMsg::Pong(primary), fresh);
+    for n in 1..=3 {
+        node.tick(expiry + HEARTBEAT_INTERVAL * n);
+        node.effects.pop_front().unwrap();
+    }
+    let deadline = fresh + HEARTBEAT_TIMEOUT;
+    take_recheck(node, deadline - Duration::from_millis(250));
+    let (lane, next) = take_recheck(node, deadline - FINAL_RECHECK_LEAD);
+    assert_eq!(lane, 0);
+    assert_ne!(next.nonce, probe.nonce);
+    node.receive(c, lane, LinkMsg::Pong(probe), deadline - Duration::from_millis(20));
+    node.tick(deadline);
+    assert!(
+        !node.links.contains_key(&id),
+        "a previous rescue cannot answer a new challenge"
+    );
+}
+
+#[test]
+fn connection_recheck_rejects_retired_and_relayed_paths() {
+    let (mut r, c, link) = stalled_direct(Duration::ZERO);
+    let node = &mut r.nodes[0];
+    node.candidates.get_mut(&c).unwrap().direct_recheck = true;
+    let expiry = node.links[&link].heartbeat.progress + HEARTBEAT_TIMEOUT;
+    take_recheck(node, expiry - Duration::from_millis(250));
+    let (tag, pulse) = take_recheck(node, expiry - FINAL_RECHECK_LEAD);
+    node.retire_authority(link);
+    node.receive(c, tag, LinkMsg::Pong(pulse), expiry - Duration::from_millis(20));
+    node.tick(expiry);
+    assert!(!node.links.contains_key(&link));
+
+    let mut r = Rig::new(3);
+    r.relay();
+    r.ready(0, 2);
+    let relay = r.link(0, 2);
+    let node = &mut r.nodes[0];
+    let link = &node.links[&relay];
+    let c = link.hop.connection_id;
+    let pulse = Pulse {
+        path_id: link.wire.path_id,
+        route_revision: link.wire.route_revision,
+        nonce: 1,
+    };
+    node.candidates.get_mut(&c).unwrap().direct_recheck = true;
+    node.receive(c, 0, LinkMsg::Pulse(pulse), r.now);
+    assert!(node.effects.is_empty(), "a neighbour is not the other endpoint");
+}
+
+#[test]
+fn stalled_direct_never_renews_on_one_way_traffic_stale_or_late_replies() {
+    let (mut r, c, link) = stalled_direct(Duration::ZERO);
+    let node = &mut r.nodes[0];
+    let expiry = node.links[&link].heartbeat.progress + HEARTBEAT_TIMEOUT;
+    take_recheck(node, expiry - Duration::from_millis(250));
+    let (tag, pulse) = take_recheck(node, expiry - Duration::from_millis(100));
+    let before = expiry - Duration::from_millis(1);
+    node.peer_data_received(link, before);
+    node.receive(c, tag, LinkMsg::Pulse(pulse), before);
+    node.receive(c, tag + 1, LinkMsg::Pong(pulse), before);
+    node.receive(c, tag, LinkMsg::Pong(Pulse { nonce: 1, ..pulse }), before);
+    node.receive(
+        c,
+        tag,
+        LinkMsg::Pong(Pulse {
+            route_revision: RouteRevision(1),
+            ..pulse
+        }),
+        before,
+    );
+    // The owner began a read before expiry but processed the matching reply too late.
+    node.receive(c, tag, LinkMsg::Pong(pulse), expiry);
+    node.tick(expiry);
+    assert!(!node.links.contains_key(&link));
+    assert!(node.effects.iter().any(|e| matches!(e,
+        Effect::Lost { link: id, reason: LinkLost::HeartbeatTimeout, .. } if *id == link)));
+}
+
+#[test]
+fn regular_pulse_covers_the_last_slot_and_retirement_cancels_rechecks() {
+    let (mut r, _, link) = stalled_direct(Duration::from_millis(100));
+    let node = &mut r.nodes[0];
+    let expiry = node.links[&link].heartbeat.progress + HEARTBEAT_TIMEOUT;
+    take_recheck(node, expiry - Duration::from_millis(250));
+    let regular = expiry - Duration::from_millis(100);
+    assert_eq!(node.next_deadline(), Some(regular));
+    node.tick(regular);
+    assert!(matches!(node.effects.pop_front(),
+        Some(Effect::Control { heartbeat: Some((id, 5)), .. }) if id == link));
+    assert_eq!(node.next_deadline(), Some(expiry));
+
+    let (mut r, _, link) = stalled_direct(Duration::ZERO);
+    let node = &mut r.nodes[0];
+    let expiry = node.links[&link].heartbeat.progress + HEARTBEAT_TIMEOUT;
+    take_recheck(node, expiry - Duration::from_millis(250));
+    node.retire_authority(link);
+    assert_eq!(node.next_deadline(), Some(expiry));
+    node.tick(expiry - Duration::from_millis(100));
+    assert!(node.effects.is_empty());
 }
 
 #[test]
@@ -637,7 +838,7 @@ fn loser_authentication_and_close_callbacks_in_both_orders_never_notify() {
             if close_first {
                 r.nodes[local].connection_lost(loser, r.now);
             }
-            r.nodes[local].authenticated(boot, loser, r.now);
+            r.nodes[local].authenticated(boot, loser, false, r.now);
             if !close_first {
                 r.nodes[local].connection_lost(loser, r.now);
             }
@@ -768,7 +969,7 @@ fn changed_peer_boot_retires_old_link_and_starts_selection_at_one() {
         initiator_boot: boot,
         random: rand::random(),
     };
-    r.nodes[0].authenticated(boot, connection, r.now);
+    r.nodes[0].authenticated(boot, connection, false, r.now);
     assert!(!r.nodes[0].links.contains_key(&old));
     assert!(
         r.nodes[0]
