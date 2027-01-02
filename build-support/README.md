@@ -1,12 +1,22 @@
 # Package compilation
 
+## Oink-H builds
+
+The [install guide](../README.md#install-or-upgrade) links the current Windows package to its exact source commit and corresponding source archives. `main` can move after a build. The public manifest version inherited from Oink and this fork’s `inhouse_version` in [identity.json](../packaging/identity.json) serve different purposes.
+
+- [Build and test](../.github/workflows/ci.yml) runs on Apple silicon macOS and Windows x64. It does not publish installers.
+- [Oink-H Windows x64](../.github/workflows/oink-h-windows.yml) runs Windows compatibility tests. Sequence `0` runs tests only. A positive, unused sequence on the default branch also builds and audits an unsigned MSI. The sequence is scoped to the in-house version: `0.9.9` with sequence `4` gives `0.9.9-inhouse.4` / build `909004`. Do not reuse a distributed build number.
+- The Windows installer archive contains an MSI, `SHA256SUMS` and `release.json`. The separate `sources` artifact includes this fork and the pinned WiX source. Verify the archive digest against the Actions record, then check the MSI digest, build number, upgrade family and `source_commit` before installing.
+- Mac 909004 was assembled locally with a private signing identity and matching app group and File Provider domain. It is not a notarized public distribution. A generic build with different identifiers is not a drop-in upgrade. Keep signing credentials and local profiles out of source archives.
+
+## Compilation and caching
+
 `package.py` calls `build.py`, which retains Tauri's frontend hook and merged
 configuration. Its single Cargo build selects `oink-ui`, `oink-agent`,
 `oink-crash` and, on Windows, `oink-winsvc`. Tauri adds `--bins`; all shipped
 executables therefore share one feature resolution. `custom-protocol` embeds
-the frontend and macOS additionally enables `oink-agent/sparkle`. The payload
-role list still decides which executables ship (the Windows build also produces
-an unused `oink-backend` executable).
+the frontend. The payload role list still decides which executables ship
+(the Windows build also produces an unused `oink-backend` executable).
 
 The release builder still cleans all workspace packages and `opusic-sys` before
 compiling. Source checks, native/Rust path remapping, private symbols and package

@@ -26,6 +26,16 @@ Browser previews render the interface; native capabilities require the Tauri she
 Use oink-ui components and `--ok-*` theme variables for shared styling, and add
 interface text through `src/i18n/` for all supported languages.
 
+## Preview the device tools
+
+With the dev server running, open the [English example](http://127.0.0.1:1440/?fixture=sharing&tools&lang=en) or the [Chinese example](http://127.0.0.1:1440/?fixture=sharing&tools&lang=zh-Hans). The browser-only fixture uses generated data and in-memory interactions. It does not contact a backend, select real files, change the clipboard or reconfigure monitors.
+
+- Open **Oink Drop** to review a simulated incoming offer and choose a recipient for a staged selection.
+- Open **Oink Doctor**, select the online peer and choose **Analyze last 30s**. The two-way test in the preview is simulated.
+- Open **Physical display protection** to compare a landscape monitor with the saved portrait layout. Cancel or confirm to exercise both paths.
+
+Append `&dark`, `&platform=win`, `&empty`, `&legacy`, `&inactive`, `&blocked` or `&error` to exercise themes, platforms and unavailable states. The [user guide](../../README.md#device-tools) explains what the installed tools do.
+
 ## Main window behavior
 
 - Removing a device during an individual screen drag cancels the drag and ends

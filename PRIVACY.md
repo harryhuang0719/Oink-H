@@ -18,6 +18,16 @@ The incoming file queue in 0.9.7 keeps progress, the source device name and up t
 
 On macOS 15 and later, after unlock the backend may check local access for an offline paired computer using an on-link address already retained for that member. The check connects a UDP socket without sending a payload. macOS owns the consent prompt; the app does not edit the privacy database or change firewall rules. The latency chart retains up to five minutes of per-device timing samples across short link losses in the same group. These in-memory samples are cleared on a group or roster change.
 
+## Device tools in Oink-H
+
+**Oink Drop.** Picking or dragging files stages a local selection for up to five minutes. Local shell helpers and the backend use the original paths. After you choose a paired device and click **Send**, the recipient can see the top-level names, item counts and total size **before** accepting. The offer also includes a digest to verify the file list. Acceptance allows the transfer of the relative directory tree, file sizes, checksums and contents. The sender’s absolute paths are not part of the offer or manifest.
+
+Drop is separate from clipboard history. Its in-memory list shows device and file names. **Clear finished** hides completed rows; the backend may retain a receipt in memory to recognize a repeated request. Accepted files remain in `Downloads/Oink Drop` until you delete them yourself. Clearing the clipboard cache does not remove them.
+
+**Oink Doctor.** The recent analysis uses up to 30 seconds of in-memory connection and display measurements. These samples contain no screen images, file contents, window titles or typed input. A health check does not initiate a file transfer. If either paired device starts **Two-way file test**, the other may respond without a file prompt when both devices allow sending and receiving. Only a fixed test tree generated from a fresh challenge is accepted. The test uses temporary folders, not your files, Downloads or the system clipboard.
+
+**Physical display protection.** Saving a layout or starting an extended display can store a local record of monitor names, hardware identifiers, modes, positions, rotations and the primary monitor. It contains no screenshots. The protection record is not sent to peers. Restore requires local confirmation. If a Mac restore needs rotation, Oink-H sends the selected display UUID and the requested angle to the locally installed BetterDisplay command-line tool.
+
 ## Extended displays
 
 Screen Recording access on macOS is optional. The display feature captures the new virtual desktop, not a physical monitor, and does not capture audio. Anything shown on that desktop can be seen on the receiving PC. The paired connection carries session setup; encrypted WebRTC video travels directly between devices. Oink-H does not save a recording or upload the stream. The viewer sends keyboard and pointer input back to the Mac. Audio routing and clipboard sharing have separate controls.

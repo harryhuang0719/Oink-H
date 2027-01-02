@@ -1,5 +1,7 @@
 # Oink-H
 
+**Oink-H downloads and checksums:** [English](README.md#install-or-upgrade) · [简体中文](README.zh-CN.md#安装与升级). The upstream installers below are not Oink-H upgrades.
+
 **공식 배포판이 아닌 독립 수정판입니다.** Hachiwii와 기여자들의 [Oink v0.3.8](https://github.com/oinkvm/oink/tree/28899575d79074fdd14900156616517710142b63)을 기반으로 harryhuang0719가 2026-12-28부터 수정했습니다. 원 저자의 보증을 받지 않았습니다. [저작권 고지](NOTICE)와 [추가 약관](LICENSE-ADDITIONAL-TERMS.md)을 확인하세요. 아래 설치, 지원 및 후원 링크는 모두 원본 프로젝트를 가리킵니다.
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | **한국어**

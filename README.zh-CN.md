@@ -6,9 +6,9 @@
 
 这是基于 [Oink v0.3.8](https://github.com/oinkvm/oink/tree/28899575d79074fdd14900156616517710142b63) 的**非官方修改版**，扩展屏改编自 [Meldow v0.4.9](https://github.com/musterkill007/meldow/tree/d520b1fd828c580e6f79855b675b00ff0a2fccbc)。两个上游项目均未为本项目背书。
 
-**0.9.9 版本说明：** [Windows x64 `0.9.9-inhouse.1`](#安装与升级) 可从 GitHub Actions 下载。Mac `0.9.9-inhouse.2` 仅为本机构建。两个安装包都不含 [main 分支的后续优化](#不同版本配合使用)。
+**当前双端版本：`0.9.9-inhouse.4`（909004）。** [下载并校验 Windows x64 安装包](#安装与升级) · Apple Silicon Mac 仅提供本机构建。要在不改写剪贴板的情况下投递文件或进行双向自检，请将两端都更新到这一版或更高版本。
 
-[功能全览](#功能全览) · [安装与升级](#安装与升级) · [首次配对](#首次配对) · [快捷键](#快捷键) · [性能与排障](#性能与排障)
+[功能全览](#功能全览) · [首次配对](#首次配对) · [设备工具](#设备工具) · [快捷键](#快捷键) · [性能与排障](#性能与排障) · [版本兼容](#不同版本配合使用)
 
 ![Mac 的设备卡片中展开了工作场景。左侧 Windows 屏幕正作为扩展屏，右侧是 Mac 的三块显示器。](.github/assets/work-scenes-zh-CN.png)
 
@@ -20,13 +20,15 @@
 | --- | --- | --- |
 | 在几台电脑之间切换操作 | [排列屏幕](#键鼠与屏幕布局)，指针跨边，键盘跟随；可锁定或召回 | 双向，无固定主机 |
 | 把文件从 Finder 送到资源管理器 | [普通复制粘贴或拖放](#剪贴板与文件)，也能传文字、链接和图片 | 双向，接收端应用需支持对应格式 |
+| 发送文件，但保留刚复制的内容 | [Oink Drop](#oink-drop) → 选择接收设备 → 发送 | 对方核对后接收或拒绝 |
 | 找回之前复制过的内容 | 标题栏打开[剪贴板历史](#剪贴板历史) | 本机最近收发的共享内容，不会自动粘贴 |
 | 管理接收中的文件 | [剪贴板历史 → 文件传输队列](#文件传输队列) | 按批次查看进度、下载或取消 |
 | 一副耳机听多台电脑，会议借用另一台的麦克风 | [设置音频出口和麦克风收发](#音频与麦克风) | 独立于扩展屏，按需开启 |
 | 让 Windows 显示另一个 Mac 桌面 | 在 Mac 的 Windows 设备卡点[开启扩展屏](#把-windows-用作-mac-扩展屏) | Mac 提供桌面，Windows 显示并回传键鼠 |
 | 一次摆好几个 Mac 窗口 | [工作场景 → 智能排列](#智能排列) | 在 Mac 上选 2 到 4 个窗口，排到扩展屏 |
 | 一键换回整套窗口位置 | [工作场景](#窗口与工作场景)保存多屏摆位，也可撤销上次切换 | 从 Mac 开启扩展屏；只重排仍打开的窗口 |
-| 判断卡在网络、采集还是显示 | [扩展屏性能](#性能与排障)看实时链路，设置里看最近 5 分钟曲线 | 旧版对端可能缺少部分读数 |
+| 排查连接或画面卡顿 | [Oink Doctor](#oink-doctor) → 选择对端 → 分析最近 30 秒 | 仅分析已有数据；文件自检需单独启动 |
+| 竖屏意外变横屏或主屏错位 | [实体屏幕保护](#实体屏幕保护) → 对照当前和保存的布局 | 只处理本机实体屏，确认后才还原 |
 
 原版 Oink 提供局域网键鼠、布局、剪贴板、拖放和音频共享。Oink-H 在此基础上增加了菜单栏与托盘快捷操作、跨屏输入和网络抖动处理、Mac 扩展屏、两端性能诊断，以及 Mac 窗口管理。Windows 默认将[远控软件模拟的键鼠输入](#在-windows-上使用-uu-远程)留在本机。
 
@@ -36,26 +38,26 @@
 
 | 平台 | 系统与依赖 | 安装方式 |
 | --- | --- | --- |
-| Mac | Apple Silicon，macOS 14.2 及以上。未验证 Intel Mac | 使用可信的 Oink-H 本机构建。本次为 Apple Development 签名，未经公证；下方 Windows 构建不含通用 Mac 安装包 |
-| Windows | x64，Windows 11 或 Windows 10 1809（17763）及以上；早于 22H2 的 Windows 10 未实测。部分 LTSC 需另装 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) | 登录 GitHub 下载 [Windows x64 安装包](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml)，解压并校验 MSI。双击安装，让安装器申请授权，不要用「以管理员身份运行」。保留登录启动选项。开始菜单可能仍显示 `Oink` |
+| Mac | Apple Silicon，macOS 14.2 及以上 | 使用可信的 Oink-H 本机构建。909004 使用 Apple Development 签名，未经公证。本版没有公开 Mac 安装包或 Intel Mac 构建 |
+| Windows | x64，Windows 11 或 Windows 10 1809（17763）及以上；早于 22H2 的 Windows 10 未实测。部分 LTSC 需另装 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) | 登录 GitHub 下载下方 ZIP。校验后正常双击 MSI，让安装器申请授权，不要用「以管理员身份运行」。保留原登录启动选项。开始菜单可能仍显示 `Oink` |
 
-**Windows 构建 909001** · [安装包 ZIP](https://github.com/harryhuang0719/Oink-H/actions/runs/52884780150/artifacts/18298226341) · [项目与 WiX 源码](https://github.com/harryhuang0719/Oink-H/actions/runs/52884780150/artifacts/18296999638) · [构建记录](https://github.com/harryhuang0719/Oink-H/actions/runs/52884780150) · [源码 `886fa34`](https://github.com/harryhuang0719/Oink-H/tree/886fa34205a83e6041ee381eec649b9bde16f8fb)
+**Windows 构建 909004** · [安装包 ZIP](https://github.com/harryhuang0719/Oink-H/actions/runs/53160593544/artifacts/18410688357) · [项目与 WiX 源码](https://github.com/harryhuang0719/Oink-H/actions/runs/53160593544/artifacts/18411496434) · [构建与测试记录](https://github.com/harryhuang0719/Oink-H/actions/runs/53160593544) · [源码 `4449878`](https://github.com/harryhuang0719/Oink-H/tree/444987869e4b1a372ebb5dd32633fba0d08c1c8a)
 
-MSI 未签名。先校验下载的 ZIP，再解压并单独校验 MSI。在两个文件各自所在的目录中，分别运行对应的 PowerShell 命令：
+**MSI 未签名。** 909004 应用内的部分链接仍指向上游，请从本仓库获取安装包，不要混装原版。先校验原始 ZIP，再解压并单独校验 MSI。在两个文件各自所在的目录中，分别运行对应的 PowerShell 命令：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath 'Oink-H-0.9.9-inhouse.1-windows-x64.zip'
-Get-FileHash -Algorithm SHA256 -LiteralPath 'Oink-0.9.9-inhouse.1-windows-x64.msi'
+Get-FileHash -Algorithm SHA256 -LiteralPath 'Oink-H-0.9.9-inhouse.4-windows-x64.zip'
+Get-FileHash -Algorithm SHA256 -LiteralPath 'Oink-0.9.9-inhouse.4-windows-x64.msi'
 ```
 
 | 文件 | SHA-256 |
 | --- | --- |
-| `Oink-H-0.9.9-inhouse.1-windows-x64.zip` | `1dddd49bbe8032b3cfd696652f4bc4802acfb7d9c9ce7df3f9c18f63e60bb15c` |
-| `Oink-0.9.9-inhouse.1-windows-x64.msi` | `229e310c7ffd74379307578fe8b79dd26c2e0db7b9f4347149e9b548d4f663d2` |
+| `Oink-H-0.9.9-inhouse.4-windows-x64.zip` | `e8a04dcd91e3ac3387d350522544b585f7d06cc9677f22b44d5204749a2ff5a9` |
+| `Oink-0.9.9-inhouse.4-windows-x64.msi` | `17ef7b34c015f0af93ea97719420cb9dc978d67d7a47abe712b6883dd41ba718` |
 
-MSI 的校验值还应与 `SHA256SUMS` 和 `release.json` 一致。核对 `source_commit` 与构建记录中的提交。安装向导应显示 `Oink-H: modified build of Oink`；来源或校验值不一致时不要安装。
+MSI 的校验值还应与 `SHA256SUMS` 和 `release.json` 一致。核对 `build`（909004）和 `source_commit`，以该次构建记录为准，**不是** `main` 的最新提交。Windows Installer 内部版本号是 `0.13.57036`，安装向导应显示 `Oink-H: modified build of Oink`。任一信息不符就停止安装。
 
-本次产物预计于 2027-03-31（UTC）到期。若失效，请选择成功生成安装包的 [Oink-H Windows x64 构建](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml)，使用**该次运行**的校验值和 `sources` 源码包，不要改装上游版本。
+本次产物预计于 **2027-04-01（UTC）** 到期。若失效，请选择成功生成安装包的 [Oink-H Windows x64 构建](https://github.com/harryhuang0719/Oink-H/actions/workflows/oink-h-windows.yml)，使用**该次运行**的校验值和 `sources` 源码包。另见[构建说明](build-support/README.md)。
 
 ## 首次配对
 
@@ -108,14 +110,36 @@ MSI 的校验值还应与 `SHA256SUMS` 和 `release.json` 一致。核对 `sourc
 - 重新复制本机来源的记录，会按正常共享设置再次同步；从其他设备收到的记录只恢复到本机。对端不能浏览整份列表，不会额外同步历史库。
 - 文件只记录原有选择，不额外备份文件内容。一次最多支持 64 个顶层项目。原文件被移动或替换、授权过期、数据尚未实际送达时会显示不可用。查看历史不会主动下载文件；原传输完成后可点「刷新」。
 
-## 设备工具（开发版）
+## 设备工具
 
-主窗口侧栏的以下工具不包含在 `0.9.9-inhouse.3` 及更早的安装包中。旧版仍可照常复制粘贴、拖放。直接投递和双向自检需要两端都支持 Oink Drop。
+三个入口都在主窗口侧栏底部。点击下图可放大。截图使用**内置示例数据**，不代表真实设备或实测性能。
 
-- **Oink Drop**：选择文件或文件夹，指定已配对设备，再点「发送」。也可以从 Finder 右键菜单、Mac 菜单栏图标、资源管理器右键菜单（Windows 11 在「显示更多选项」里）或 Windows 托盘打开的拖放窗口加入待发送列表。这些入口不会自动发送。Finder 右键入口需要已启用 Finder 扩展。
-- **收件**：先核对发送设备、名称、数量和大小，再确认接收。请求五分钟后过期，沿用原有共享和收发权限。文件保存在「下载/Oink Drop」下的新批次文件夹，不进剪贴板缓存。请保留原文件；两端应用未重启时，短暂断线可以续传。校验通过并保存后才显示完成，清除记录不会删除文件。每批最多选择 64 项，递归合计最多 4,096 个文件和目录、256 GiB。不接收链接和不兼容的文件名。
-- **Oink Doctor**：选择对端检查连接和共享状态，或分析最近 30 秒可用的网络、扩展屏指标。缺少读数不代表零延迟。「双向文件自检」需单独点击，两端只在临时目录生成并校验样本，不读取真实文件或改写剪贴板。
-- **实体屏幕保护**：保存正常布局。开启扩展屏前也会在本机记录实体屏幕快照。位置、分辨率、方向或主屏改变时，可对照后保留新布局或确认还原，不会自动改屏。还原要求显示器匹配且允许同步系统排列；Mac 旋转还需 BetterDisplay。不支持的变更不会执行。
+<p>
+  <a href=".github/assets/oink-drop-zh-CN.png"><img src=".github/assets/oink-drop-zh-CN.png" width="32%" alt="Oink Drop：确认收件、选择目标设备和查看进度"></a>
+  <a href=".github/assets/oink-doctor-zh-CN.png"><img src=".github/assets/oink-doctor-zh-CN.png" width="32%" alt="Oink Doctor：网络、采集与编码耗时的示例诊断"></a>
+  <a href=".github/assets/screen-guard-zh-CN.png"><img src=".github/assets/screen-guard-zh-CN.png" width="32%" alt="实体屏幕保护：对照当前横屏与保存的竖屏方向"></a>
+</p>
+
+### Oink Drop
+
+1. **发送端**：选择文件或文件夹，指定已配对的设备，再点「发送」。Finder 右键菜单（需启用扩展）、Mac 菜单栏图标、资源管理器右键菜单（Windows 11 在「显示更多选项」里）及 Windows 托盘打开的拖放窗口都只会加入待发送列表，不会自动发送。
+2. **接收端**：核对发送设备、名称、数量和大小，在五分钟内点「接收文件」或「拒绝接收」。发送端须允许发送，接收端须允许接收。投递不改写剪贴板。
+3. **查看结果**：传完前请保留原文件。两端应用未重启时，短暂断线可以续传。接收端校验通过后，点「在文件夹中显示」打开「下载/Oink Drop」下的新批次目录。这里的文件不进剪贴板缓存，清除记录不会删除文件。
+
+每批最多选择 64 项，递归合计最多 4,096 个文件和目录、256 GiB。不接收链接和不兼容的文件名。对端版本较旧时，仍可使用[普通复制粘贴](#剪贴板与文件)。
+
+### Oink Doctor
+
+- **健康检查**默认只读本机状态。选中对端后可查看连接、版本和双方支持的功能。「分析最近 30 秒」分别显示网络、采集、编码、发送、接收、解码、呈现和输入反馈。排查画面问题时，请让扩展屏内的内容持续变化。缺少读数不代表零延迟。
+- **双向文件自检**需单独点击，两端都要允许发送和接收。每台电脑各生成两份测试文件，一份单独发送，另一份放进文件夹。双方在临时目录校验收到的样本，不使用剪贴板。
+
+一组运行 909004 的 Mac 和 Windows 实机已完成自检，**双向共校验 531,080 字节**，Mac 剪贴板变更计数未变化。自检只验证文件通道，不代表 Finder 或资源管理器粘贴、大文件吞吐量或扩展屏延迟已实测。
+
+### 实体屏幕保护
+
+显示器排列正确时，点「保存当前布局」。Mac 开启扩展屏前也会在本机记录实体屏快照，不会覆盖已确认的布局。检测到变化时，可对照位置、分辨率、刷新率、方向和主屏。
+
+如果是主动调整，选「保留此更改」；如果竖屏意外变成横屏，核对差异后选「还原保存的布局」并确认。工具不会自动还原。还原要求显示器匹配且允许同步系统排列；若扩展屏已停靠，请先停止扩展屏。Mac 旋转还需 BetterDisplay。换了显示器时，请接回原屏幕或明确保留新布局。
 
 ## 音频与麦克风
 
@@ -220,6 +244,7 @@ MSI 的校验值还应与 `SHA256SUMS` 和 `release.json` 一致。核对 `sourc
 | --- | --- |
 | 指针过不去或找不到 | 先召回指针，检查暂停、锁定、边缘接触、隐藏屏幕和输入权限。发现不到设备时检查本地网络与防火墙，再试 IP 配对 |
 | 文件粘贴不了 | 先试纯文字，检查双方剪贴板收发；再确认源文件在线、接收端文件服务可用。用普通本地文件测试；Windows 目标优先选本地 NTFS 文件夹 |
+| 无法投递或双向自检按钮不可用 | 在 [Oink Doctor](#oink-doctor) 选择在线对端，核对双方版本、共享状态及收发权限。网络检查通过不等于已获文件授权 |
 | 没有扩展屏或工作场景 | 确认两端为兼容的 Oink-H 且直连。按系统提示完全退出并重开已获录屏权限的 Mac 端。场景需从 Mac 发起，查看器可见并有辅助功能权限 |
 | 画面卡顿 | 对比显示帧率、发送帧率与上限、码率、往返延迟、编码、解码和呈现耗时；菜单栏或托盘会区分直连与中继。设置 → 诊断可查看最近 5 分钟的连接与音频质量 |
 | 发送跟不上 | 看 Mac 的 SCK 新帧、提交编码的新帧、重复帧、帧间隔和回调延迟。连续滚动时看超过 25 ms 的间隔占比，超过 125 ms 的空闲停顿不计入 |
@@ -241,7 +266,8 @@ MSI 的校验值还应与 `SHA256SUMS` 和 `release.json` 一致。核对 `sourc
 | 0.9.8 | 构建 908001 默认将 Windows 模拟输入留在本机。构建 908002 修复接收端取消状态，双向传文件建议两端都更新。无需重新配对 |
 | 0.9.9-inhouse.1 · 909001 | Mac 短暂断线后可复用[已完成的小文件传输](#文件传输队列)。Windows 查看器改进视频缺包处理。收帧变慢且网络延迟上升时，Mac 可更早降低码率 |
 | [0.9.9-inhouse.2 · 909002](https://github.com/harryhuang0719/Oink-H/commit/96ec23596c68e5d06986879feffdb0cc4abf2dab) | 仅 Mac 本机构建。减少视频发包等待，静止画面收到请求时及时刷新，限制文件服务失败后的后台清理重试。可与 Windows 909001 配合使用 |
-| [尚未发布的源码](https://github.com/harryhuang0719/Oink-H/commit/c03bd7c53f3cf579505183100ee2caabd38fdd08) | Mac 区分采集帧合并与编码器过载，减少低流量下仅因 RTT 尖峰导致的降帧，仍会应对持续高延迟和丢包。Windows 收到几乎同时抵达的两帧时优先显示较新的一帧。已做隔离测试，尚未双机实测 |
+| [0.9.9-inhouse.3 · 909003](https://github.com/harryhuang0719/Oink-H/commit/a1ec2255866d05e313849c671ef831845199f62b) | 两端支持时，最后一次直连补查走独立控制流。双机组超时后更快重试。Mac 区分采集帧合并与编码器过载，Windows 在两帧几乎同时到达时优先显示较新的一帧 |
+| [0.9.9-inhouse.4 · 909004](https://github.com/harryhuang0719/Oink-H/commit/444987869e4b1a372ebb5dd32633fba0d08c1c8a) | 新增[设备工具](#设备工具)，调整采集、发包节奏和查看器呈现。投递和双向自检需要两端更新；与 909003 仍可共享键鼠和剪贴板，无需重新配对 |
 
 如需反馈，请在[本仓库 Issues](https://github.com/harryhuang0719/Oink-H/issues)注明两端版本、系统、连接方式、分辨率和复现步骤。「设置 → 诊断 → 保存诊断包」可导出本地记录，公开前先检查敏感信息。崩溃与性能上报默认关闭，详见[隐私说明](PRIVACY.md)。
 
